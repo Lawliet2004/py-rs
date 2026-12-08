@@ -21,17 +21,33 @@ from pyrs.ir import (
     ConstExpr,
     ContinueStmt,
     DeclLocalStmt,
+    DictLitExpr,
+    DictType,
     Expr,
     ExprStmt,
+    ForDictItemsStmt,
+    ForEachStmt,
     ForRangeStmt,
     FunctionIR,
     IfExpExpr,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
+    ListLitExpr,
+    ListType,
+    MathCallExpr,
+    MathConstExpr,
+    MethodCallExpr,
     ModuleIR,
     ParamIR,
     PassStmt,
+    PyrsType,
     ReturnStmt,
+    SliceExpr,
     Stmt,
+    TupleLitExpr,
+    TupleType,
+    TupleUnpackStmt,
     Type,
     UnaryOpExpr,
     UnaryOpKind,
@@ -65,6 +81,25 @@ TYPE_MAP: dict[str, Type] = {
     "None": Type.VOID,
 }
 
+MATH_CONSTANTS = frozenset({"pi", "e", "inf"})
+
+# math function name -> (arity, return_type)
+MATH_FUNCTIONS: dict[str, tuple[int, PyrsType]] = {
+    "sqrt": (1, Type.FLOAT),
+    "sin": (1, Type.FLOAT),
+    "cos": (1, Type.FLOAT),
+    "tan": (1, Type.FLOAT),
+    "exp": (1, Type.FLOAT),
+    "log": (1, Type.FLOAT),
+    "log10": (1, Type.FLOAT),
+    "floor": (1, Type.INT),
+    "ceil": (1, Type.INT),
+    "fabs": (1, Type.FLOAT),
+    "pow": (2, Type.FLOAT),
+    "isnan": (1, Type.BOOL),
+    "isinf": (1, Type.BOOL),
+}
+
 BINOP_MAP: dict[type[ast.operator], BinOpKind] = {
     ast.Add: BinOpKind.ADD,
     ast.Sub: BinOpKind.SUB,
@@ -94,14 +129,164 @@ CMPOP_MAP: dict[type[ast.cmpop], CmpOpKind] = {
     ast.LtE: CmpOpKind.LT_E,
     ast.Gt: CmpOpKind.GT,
     ast.GtE: CmpOpKind.GT_E,
+    ast.In: CmpOpKind.IN,
+    ast.NotIn: CmpOpKind.NOT_IN,
 }
 
 
 @dataclass(frozen=True)
 class FuncSig:
     name: str
-    params: tuple[tuple[str, Type], ...]
-    return_ty: Type
+    params: tuple[tuple[str, PyrsType], ...]
+    return_ty: PyrsType
+
+
+@dataclass(frozen=True)
+class MathImports:
+    module_aliases: frozenset[str] = frozenset({"math"})
+    direct_symbols: dict[str, str] | None = None
+
+    def resolve_direct(self, name: str) -> str | None:
+        if self.direct_symbols is None:
+            return None
+        return self.direct_symbols.get(name)
+
+
+def _source_line_for(parsed: ParsedSource, lineno: int | None) -> str | None:
+    if lineno is None or lineno < 1:
+        return None
+    lines = parsed.source.splitlines()
+    if lineno <= len(lines):
+        return lines[lineno - 1]
+    return None
+
+
+def _make_compile_error(
+    parsed: ParsedSource,
+    node: ast.AST | None,
+    message: str,
+    *,
+    hint: str | None = None,
+) -> PyrsCompileError:
+    lineno = getattr(node, "lineno", None) if node is not None else None
+    col = getattr(node, "col_offset", None) if node is not None else None
+    end_col = getattr(node, "end_col_offset", None) if node is not None else None
+    end_lineno = getattr(node, "end_lineno", None) if node is not None else None
+    if end_lineno is not None and lineno is not None and end_lineno != lineno:
+        end_col = None
+    actual_line = (lineno + parsed.line_offset) if lineno is not None else None
+    return PyrsCompileError(
+        message,
+        filename=parsed.filename,
+        lineno=actual_line,
+        col_offset=col,
+        end_col_offset=end_col,
+        source_line=_source_line_for(parsed, lineno),
+        hint=hint,
+    )
+
+
+def _parse_type_annotation(
+    node: ast.expr | None,
+    *,
+    parsed: ParsedSource,
+    fallback_node: ast.AST,
+    allow_none: bool = False,
+) -> PyrsType:
+    if node is None:
+        raise _make_compile_error(
+            parsed,
+            fallback_node,
+            "Missing required type annotation",
+            hint=(
+                "Annotate all parameters and return types "
+                "(int, float, bool, str, list[T], tuple[...], dict[K, V], None)"
+            ),
+        )
+
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            if allow_none:
+                return Type.VOID
+            raise _make_compile_error(
+                parsed, node, "Variables and parameters cannot have type None"
+            )
+        if isinstance(node.value, str):
+            try:
+                expr_ast = ast.parse(node.value, mode="eval").body
+            except SyntaxError as exc:
+                raise _make_compile_error(
+                    parsed, node, f"Invalid stringified type annotation: {node.value!r}"
+                ) from exc
+            return _parse_type_annotation(
+                expr_ast, parsed=parsed, fallback_node=node, allow_none=allow_none
+            )
+
+    if isinstance(node, ast.Name) and node.id in TYPE_MAP:
+        ty = TYPE_MAP[node.id]
+        if ty == Type.VOID and not allow_none:
+            raise _make_compile_error(
+                parsed, node, "Variables and parameters cannot have type None"
+            )
+        return ty
+
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        container = node.value.id
+        if container == "list":
+            elem_ty = _parse_type_annotation(
+                node.slice, parsed=parsed, fallback_node=node, allow_none=False
+            )
+            return ListType(elem_ty)
+        if container == "tuple":
+            if isinstance(node.slice, ast.Tuple):
+                if not node.slice.elts:
+                    raise _make_compile_error(
+                        parsed, node, "Empty tuple type 'tuple[()]' is not supported"
+                    )
+                elems = tuple(
+                    _parse_type_annotation(e, parsed=parsed, fallback_node=e, allow_none=False)
+                    for e in node.slice.elts
+                )
+                return TupleType(elems)
+            single = _parse_type_annotation(
+                node.slice, parsed=parsed, fallback_node=node, allow_none=False
+            )
+            return TupleType((single,))
+        if container == "dict":
+            if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) != 2:
+                raise _make_compile_error(
+                    parsed,
+                    node,
+                    "dict type annotation requires exactly 2 type arguments: dict[K, V]",
+                )
+            key_ty = _parse_type_annotation(
+                node.slice.elts[0],
+                parsed=parsed,
+                fallback_node=node.slice.elts[0],
+                allow_none=False,
+            )
+            if not key_ty.is_hashable:
+                raise _make_compile_error(
+                    parsed,
+                    node.slice.elts[0],
+                    f"Dictionary key type '{key_ty}' is not hashable",
+                    hint="Use int, bool, str, or tuples of hashable types as dict keys",
+                )
+            val_ty = _parse_type_annotation(
+                node.slice.elts[1],
+                parsed=parsed,
+                fallback_node=node.slice.elts[1],
+                allow_none=False,
+            )
+            return DictType(key_ty, val_ty)
+
+    raise _make_compile_error(
+        parsed,
+        node,
+        f"Unsupported type annotation: {ast.unparse(node)}",
+        hint="Supported types: int, float, bool, str, list[T], tuple[...], dict[K, V]"
+        + (", None" if allow_none else ""),
+    )
 
 
 def _is_docstring_stmt(stmt: ast.stmt) -> bool:
@@ -133,15 +318,17 @@ class _FunctionLowerer:
         module_sigs: dict[str, FuncSig],
         parsed: ParsedSource,
         checked_overflow: bool,
+        math_imports: MathImports,
     ) -> None:
         self.func = func
         self.sig = sig
         self.module_sigs = module_sigs
         self.parsed = parsed
         self.checked_overflow = checked_overflow
+        self.math_imports = math_imports
 
-        # Function-wide symbol table: name -> Type
-        self.var_types: dict[str, Type] = {name: ty for name, ty in sig.params}
+        # Function-wide symbol table: name -> PyrsType
+        self.var_types: dict[str, PyrsType] = {name: ty for name, ty in sig.params}
         self.param_names: set[str] = {name for name, _ in sig.params}
         self.mutated_vars: set[str] = set()
         self.hoisted_vars: set[str] = set()
@@ -154,41 +341,11 @@ class _FunctionLowerer:
         *,
         hint: str | None = None,
     ) -> PyrsCompileError:
-        lineno = getattr(node, "lineno", None)
-        col = getattr(node, "col_offset", None)
-        actual_line = (lineno + self.parsed.line_offset) if lineno is not None else None
-        return PyrsCompileError(
-            message,
-            filename=self.parsed.filename,
-            lineno=actual_line,
-            col_offset=col,
-            hint=hint,
-        )
+        return _make_compile_error(self.parsed, node, message, hint=hint)
 
-    def _parse_annotation(self, node: ast.expr | None, *, allow_none: bool = False) -> Type:
-        if node is None:
-            raise self._err(
-                self.func,
-                "Missing required type annotation",
-                hint="Annotate all parameters and return types (int, float, bool, str, None)",
-            )
-        if isinstance(node, ast.Constant):
-            if node.value is None and allow_none:
-                return Type.VOID
-            if isinstance(node.value, str) and node.value in TYPE_MAP:
-                ty = TYPE_MAP[node.value]
-                if ty == Type.VOID and not allow_none:
-                    raise self._err(node, "Variables and parameters cannot have type None")
-                return ty
-        if isinstance(node, ast.Name) and node.id in TYPE_MAP:
-            ty = TYPE_MAP[node.id]
-            if ty == Type.VOID and not allow_none:
-                raise self._err(node, "Variables and parameters cannot have type None")
-            return ty
-        raise self._err(
-            node,
-            f"Unsupported type annotation: {ast.unparse(node)}",
-            hint="Supported types: int, float, bool, str" + (", None" if allow_none else ""),
+    def _parse_annotation(self, node: ast.expr | None, *, allow_none: bool = False) -> PyrsType:
+        return _parse_type_annotation(
+            node, parsed=self.parsed, fallback_node=self.func, allow_none=allow_none
         )
 
     def _validate_ident(self, name: str, node: ast.AST) -> None:
@@ -218,8 +375,7 @@ class _FunctionLowerer:
         if self.sig.return_ty != Type.VOID and not definitely_returns:
             raise self._err(
                 self.func,
-                f"Function '{self.sig.name}' may exit without returning "
-                f"'{self.sig.return_ty.value}'",
+                f"Function '{self.sig.name}' may exit without returning '{self.sig.return_ty}'",
                 hint="Ensure every control-flow path ends with a return statement",
             )
 
@@ -257,15 +413,18 @@ class _FunctionLowerer:
 
         for node in nodes:
             if def_returns:
-                # Unreachable code after an unconditional return/break/continue; still validate?
-                # Skip emitting dead statements so Rust doesn't emit unreachable_code warnings.
                 continue
 
             if isinstance(node, ast.Assign):
                 stmt = self._lower_assign(node, cur_init, cur_declared)
                 stmts.append(stmt)
-                cur_init.add(stmt.target)
-                cur_declared.add(stmt.target)
+                if isinstance(stmt, AssignStmt):
+                    cur_init.add(stmt.target)
+                    cur_declared.add(stmt.target)
+                elif isinstance(stmt, TupleUnpackStmt):
+                    for t in stmt.targets:
+                        cur_init.add(t)
+                        cur_declared.add(t)
             elif isinstance(node, ast.AnnAssign):
                 stmt = self._lower_ann_assign(node, cur_init, cur_declared)
                 stmts.append(stmt)
@@ -279,7 +438,6 @@ class _FunctionLowerer:
                     node, cur_init, cur_declared, in_nested_branch
                 )
                 stmts.extend(if_stmts)
-                # Variables hoisted before the `if` are now declared in this enclosing scope.
                 for s in if_stmts:
                     if isinstance(s, DeclLocalStmt):
                         cur_declared.add(s.name)
@@ -317,8 +475,8 @@ class _FunctionLowerer:
                     node,
                     f"Unsupported statement '{type(node).__name__}'",
                     hint=(
-                        "Supported Day-1 statements: assignments, if/elif/else, "
-                        "while, for range(), return, break, continue"
+                        "Supported statements: assignments, tuple unpacking, index assignments, "
+                        "if/elif/else, while, for, return, break, continue"
                     ),
                 )
 
@@ -329,16 +487,115 @@ class _FunctionLowerer:
         node: ast.Assign,
         cur_init: set[str],
         cur_declared: set[str],
-    ) -> AssignStmt:
-        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+    ) -> AssignStmt | IndexAssignStmt | TupleUnpackStmt:
+        if len(node.targets) != 1:
             raise self._err(
                 node,
-                "Only simple single-variable assignments are supported",
+                "Chained assignments (a = b = value) are not supported",
+                hint="Assign one target per statement",
+            )
+        target_node = node.targets[0]
+
+        # Index assignment: xs[i] = val or d[k] = val
+        if isinstance(target_node, ast.Subscript):
+            if not isinstance(target_node.value, ast.Name):
+                raise self._err(
+                    target_node,
+                    "Index assignment target must be a simple variable name (e.g. xs[i] = v)",
+                )
+            var_name = target_node.value.id
+            if var_name not in cur_init or var_name not in self.var_types:
+                raise self._err(
+                    target_node.value, f"Variable '{var_name}' referenced before assignment"
+                )
+            container_ty = self.var_types[var_name]
+            if isinstance(container_ty, ListType):
+                idx = self._lower_expr(target_node.slice, cur_init)
+                if idx.ty != Type.INT:
+                    raise self._err(
+                        target_node.slice,
+                        f"List index must be 'int', got '{idx.ty}'",
+                    )
+                val = self._lower_expr(node.value, cur_init, expected_ty=container_ty.elem)
+                val = self._coerce_assign(val, container_ty.elem, node)
+                self.mutated_vars.add(var_name)
+                return IndexAssignStmt(
+                    target=var_name, index=idx, value=val, container_ty=container_ty
+                )
+            if isinstance(container_ty, DictType):
+                idx = self._lower_expr(target_node.slice, cur_init, expected_ty=container_ty.key)
+                idx = self._coerce_assign(idx, container_ty.key, target_node.slice)
+                val = self._lower_expr(node.value, cur_init, expected_ty=container_ty.value)
+                val = self._coerce_assign(val, container_ty.value, node)
+                self.mutated_vars.add(var_name)
+                return IndexAssignStmt(
+                    target=var_name, index=idx, value=val, container_ty=container_ty
+                )
+            raise self._err(
+                target_node,
+                f"Type '{container_ty}' does not support item assignment",
+            )
+
+        # Tuple unpacking: a, b = expr
+        if isinstance(target_node, (ast.Tuple, ast.List)):
+            if not target_node.elts or not all(isinstance(e, ast.Name) for e in target_node.elts):
+                raise self._err(
+                    target_node,
+                    "Tuple unpacking targets must be simple variable names",
+                )
+            val = self._lower_expr(node.value, cur_init)
+            if not isinstance(val.ty, TupleType):
+                raise self._err(
+                    node.value,
+                    f"Cannot unpack non-tuple type '{val.ty}'",
+                    hint="Tuple unpacking requires a fixed-size tuple value",
+                )
+            if len(target_node.elts) != len(val.ty.elems):
+                raise self._err(
+                    target_node,
+                    f"Tuple unpacking arity mismatch: expected {len(val.ty.elems)} "
+                    f"target(s), got {len(target_node.elts)}",
+                )
+            names: list[str] = []
+            tys: list[PyrsType] = []
+            is_decls: list[bool] = []
+            for elt, elem_ty in zip(target_node.elts, val.ty.elems, strict=True):
+                assert isinstance(elt, ast.Name)
+                name = elt.id
+                self._validate_ident(name, elt)
+                if name in self.var_types:
+                    if self.var_types[name] != elem_ty:
+                        raise self._err(
+                            elt,
+                            f"Type mismatch unpacking into '{name}': expected "
+                            f"'{self.var_types[name]}', got '{elem_ty}'",
+                        )
+                    if name in cur_declared:
+                        self.mutated_vars.add(name)
+                    is_decls.append(name not in cur_declared)
+                else:
+                    self.var_types[name] = elem_ty
+                    is_decls.append(True)
+                names.append(name)
+                tys.append(elem_ty)
+            return TupleUnpackStmt(
+                targets=tuple(names),
+                target_tys=tuple(tys),
+                value=val,
+                is_declarations=tuple(is_decls),
+                is_muts=tuple(False for _ in names),
+            )
+
+        if not isinstance(target_node, ast.Name):
+            raise self._err(
+                node,
+                "Only simple variable, tuple unpacking, or index assignments are supported",
                 hint="Assign one variable per statement (e.g. x = value)",
             )
-        target = node.targets[0].id
-        self._validate_ident(target, node.targets[0])
-        val = self._lower_expr(node.value, cur_init)
+        target = target_node.id
+        self._validate_ident(target, target_node)
+        expected = self.var_types.get(target)
+        val = self._lower_expr(node.value, cur_init, expected_ty=expected)
         if val.ty == Type.VOID:
             raise self._err(node, f"Cannot assign None/void expression to variable '{target}'")
 
@@ -381,15 +638,15 @@ class _FunctionLowerer:
         target = node.target.id
         self._validate_ident(target, node.target)
         ann_ty = self._parse_annotation(node.annotation, allow_none=False)
-        val = self._lower_expr(node.value, cur_init)
+        val = self._lower_expr(node.value, cur_init, expected_ty=ann_ty)
         val = self._coerce_assign(val, ann_ty, node)
 
         if target in self.var_types:
             if self.var_types[target] != ann_ty:
                 raise self._err(
                     node,
-                    f"Cannot redeclare variable '{target}' with type '{ann_ty.value}' "
-                    f"(previously '{self.var_types[target].value}')",
+                    f"Cannot redeclare variable '{target}' with type '{ann_ty}' "
+                    f"(previously '{self.var_types[target]}')",
                 )
             if target in cur_declared:
                 self.mutated_vars.add(target)
@@ -430,9 +687,9 @@ class _FunctionLowerer:
         if result_ty != target_ty:
             raise self._err(
                 node,
-                f"Augmented assignment '{target} {op.value}= ...' produces '{result_ty.value}' "
-                f"which does not match variable type '{target_ty.value}'",
-                hint=f"Declare '{target}' as '{result_ty.value}' or use an explicit cast",
+                f"Augmented assignment '{target} {op.value}= ...' produces '{result_ty}' "
+                f"which does not match variable type '{target_ty}'",
+                hint=f"Declare '{target}' as '{result_ty}' or use an explicit cast",
             )
         self.mutated_vars.add(target)
         return AugAssignStmt(target=target, op=op, value=rhs, target_ty=target_ty)
@@ -459,7 +716,6 @@ class _FunctionLowerer:
             in_nested_branch=True,
         )
 
-        # Compute post-branch definite initialization.
         if body_returns and else_returns:
             post_init = set(cur_init)
             both_return = True
@@ -473,15 +729,11 @@ class _FunctionLowerer:
             post_init = body_init & else_init
             both_return = False
 
-        # Any variable newly definitely initialized across the if/else and not yet declared in
-        # the enclosing scope must be hoisted before the `if` so code after the `if` can read it.
         newly_defined = sorted(post_init - cur_declared)
         prefix_decls: list[Stmt] = []
         for name in newly_defined:
             self.hoisted_vars.add(name)
-            prefix_decls.append(
-                DeclLocalStmt(name=name, ty=self.var_types[name], is_mut=False)
-            )
+            prefix_decls.append(DeclLocalStmt(name=name, ty=self.var_types[name], is_mut=False))
 
         if_stmt = IfStmt(test=test, body=tuple(body_stmts), orelse=tuple(else_stmts))
         return [*prefix_decls, if_stmt], post_init, both_return
@@ -507,7 +759,6 @@ class _FunctionLowerer:
         finally:
             self._loop_depth -= 1
 
-        # Any outer variable assigned inside a loop may be written across multiple iterations.
         for name in self._assigned_targets(body_stmts):
             if name in cur_declared:
                 self.mutated_vars.add(name)
@@ -519,54 +770,175 @@ class _FunctionLowerer:
         node: ast.For,
         cur_init: set[str],
         cur_declared: set[str],
-    ) -> ForRangeStmt:
+    ) -> ForRangeStmt | ForEachStmt | ForDictItemsStmt:
         if node.orelse:
             raise self._err(node, "'for ... else' is not supported")
+
+        # 1. `for k, v in d.items():`
+        if (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Attribute)
+            and node.iter.func.attr == "items"
+            and not node.iter.args
+            and not node.iter.keywords
+        ):
+            dict_expr = self._lower_expr(node.iter.func.value, cur_init)
+            if not isinstance(dict_expr.ty, DictType):
+                raise self._err(
+                    node.iter,
+                    f"'.items()' is only supported on dict, got '{dict_expr.ty}'",
+                )
+            if (
+                not isinstance(node.target, (ast.Tuple, ast.List))
+                or len(node.target.elts) != 2
+                or not all(isinstance(e, ast.Name) for e in node.target.elts)
+            ):
+                raise self._err(
+                    node.target,
+                    "for ... in dict.items() requires two loop variables "
+                    "(e.g. for k, v in d.items():)",
+                )
+            k_node, v_node = node.target.elts
+            assert isinstance(k_node, ast.Name) and isinstance(v_node, ast.Name)
+            k_name, v_name = k_node.id, v_node.id
+            self._validate_ident(k_name, k_node)
+            self._validate_ident(v_name, v_node)
+            if k_name in self.var_types and self.var_types[k_name] != dict_expr.ty.key:
+                raise self._err(
+                    k_node,
+                    f"Loop variable '{k_name}' conflicts with existing type "
+                    f"'{self.var_types[k_name]}'",
+                )
+            if v_name in self.var_types and self.var_types[v_name] != dict_expr.ty.value:
+                raise self._err(
+                    v_node,
+                    f"Loop variable '{v_name}' conflicts with existing type "
+                    f"'{self.var_types[v_name]}'",
+                )
+            self.var_types[k_name] = dict_expr.ty.key
+            self.var_types[v_name] = dict_expr.ty.value
+
+            loop_init = cur_init | {k_name, v_name}
+            loop_declared = cur_declared | {k_name, v_name}
+            self._loop_depth += 1
+            try:
+                body_stmts, _, _ = self._lower_block(
+                    node.body,
+                    init_vars=loop_init,
+                    declared_in_scope=loop_declared,
+                    in_nested_branch=True,
+                )
+            finally:
+                self._loop_depth -= 1
+
+            assigned_in_body = self._assigned_targets(body_stmts)
+            for name in assigned_in_body:
+                if name in cur_declared:
+                    self.mutated_vars.add(name)
+
+            return ForDictItemsStmt(
+                key_target=k_name,
+                val_target=v_name,
+                key_ty=dict_expr.ty.key,
+                val_ty=dict_expr.ty.value,
+                dict_expr=dict_expr,
+                body=tuple(body_stmts),
+                key_is_mut=(k_name in assigned_in_body),
+                val_is_mut=(v_name in assigned_in_body),
+            )
+
         if not isinstance(node.target, ast.Name):
             raise self._err(node, "Loop target must be a simple variable name")
-        if not (
+
+        # 2. `for i in range(...):`
+        if (
             isinstance(node.iter, ast.Call)
             and isinstance(node.iter.func, ast.Name)
             and node.iter.func.id == "range"
             and not node.iter.keywords
         ):
-            raise self._err(
-                node.iter,
-                "Only 'for i in range(...)' loops are supported in Day-1 py-rs",
-                hint="Use range(stop), range(start, stop), or range(start, stop, step)",
+            args = node.iter.args
+            if not (1 <= len(args) <= 3):
+                raise self._err(node.iter, f"range() expects 1 to 3 arguments, got {len(args)}")
+
+            lowered_args = [self._lower_expr(arg, cur_init) for arg in args]
+            for idx, arg_ir in enumerate(lowered_args):
+                if arg_ir.ty != Type.INT:
+                    raise self._err(
+                        args[idx],
+                        f"range() argument {idx + 1} must be 'int', got '{arg_ir.ty}'",
+                    )
+
+            if len(lowered_args) == 1:
+                start_ir: Expr = ConstExpr(0, Type.INT)
+                stop_ir = lowered_args[0]
+                step_ir: Expr | None = None
+            elif len(lowered_args) == 2:
+                start_ir, stop_ir = lowered_args
+                step_ir = None
+            else:
+                start_ir, stop_ir, step_ir = lowered_args
+
+            target = node.target.id
+            self._validate_ident(target, node.target)
+            if target in self.var_types and self.var_types[target] != Type.INT:
+                raise self._err(
+                    node.target,
+                    f"Loop variable '{target}' conflicts with existing variable of type "
+                    f"'{self.var_types[target]}'",
+                )
+            self.var_types[target] = Type.INT
+
+            loop_init = cur_init | {target}
+            loop_declared = cur_declared | {target}
+
+            self._loop_depth += 1
+            try:
+                body_stmts, _, _ = self._lower_block(
+                    node.body,
+                    init_vars=loop_init,
+                    declared_in_scope=loop_declared,
+                    in_nested_branch=True,
+                )
+            finally:
+                self._loop_depth -= 1
+
+            assigned_in_body = self._assigned_targets(body_stmts)
+            for name in assigned_in_body:
+                if name in cur_declared:
+                    self.mutated_vars.add(name)
+
+            return ForRangeStmt(
+                target=target,
+                start=start_ir,
+                stop=stop_ir,
+                step=step_ir,
+                body=tuple(body_stmts),
+                is_mut=(target in assigned_in_body),
             )
 
-        args = node.iter.args
-        if not (1 <= len(args) <= 3):
-            raise self._err(node.iter, f"range() expects 1 to 3 arguments, got {len(args)}")
-
-        lowered_args = [self._lower_expr(arg, cur_init) for arg in args]
-        for idx, arg_ir in enumerate(lowered_args):
-            if arg_ir.ty != Type.INT:
-                raise self._err(
-                    args[idx],
-                    f"range() argument {idx + 1} must be 'int', got '{arg_ir.ty.value}'",
-                )
-
-        if len(lowered_args) == 1:
-            start_ir: Expr = ConstExpr(0, Type.INT)
-            stop_ir = lowered_args[0]
-            step_ir: Expr | None = None
-        elif len(lowered_args) == 2:
-            start_ir, stop_ir = lowered_args
-            step_ir = None
+        # 3. `for x in xs:` (list or dict keys)
+        iterable = self._lower_expr(node.iter, cur_init)
+        if isinstance(iterable.ty, ListType):
+            elem_ty = iterable.ty.elem
+        elif isinstance(iterable.ty, DictType):
+            elem_ty = iterable.ty.key
         else:
-            start_ir, stop_ir, step_ir = lowered_args
+            raise self._err(
+                node.iter,
+                f"Cannot iterate over type '{iterable.ty}'",
+                hint="Supported iterables: range(...), list[T], dict[K, V], and dict.items()",
+            )
 
         target = node.target.id
         self._validate_ident(target, node.target)
-        if target in self.var_types and self.var_types[target] != Type.INT:
+        if target in self.var_types and self.var_types[target] != elem_ty:
             raise self._err(
                 node.target,
                 f"Loop variable '{target}' conflicts with existing variable of type "
-                f"'{self.var_types[target].value}'",
+                f"'{self.var_types[target]}'",
             )
-        self.var_types[target] = Type.INT
+        self.var_types[target] = elem_ty
 
         loop_init = cur_init | {target}
         loop_declared = cur_declared | {target}
@@ -587,14 +959,12 @@ class _FunctionLowerer:
             if name in cur_declared:
                 self.mutated_vars.add(name)
 
-        target_mutated = target in assigned_in_body
-        return ForRangeStmt(
+        return ForEachStmt(
             target=target,
-            start=start_ir,
-            stop=stop_ir,
-            step=step_ir,
+            target_ty=elem_ty,
+            iterable=iterable,
             body=tuple(body_stmts),
-            is_mut=target_mutated,
+            is_mut=(target in assigned_in_body),
         )
 
     def _lower_return(self, node: ast.Return, cur_init: set[str]) -> ReturnStmt:
@@ -602,18 +972,17 @@ class _FunctionLowerer:
             if self.sig.return_ty != Type.VOID:
                 raise self._err(
                     node,
-                    f"Function '{self.sig.name}' must return '{self.sig.return_ty.value}', "
-                    "not None",
+                    f"Function '{self.sig.name}' must return '{self.sig.return_ty}', not None",
                 )
             return ReturnStmt(None)
 
-        val = self._lower_expr(node.value, cur_init)
+        val = self._lower_expr(node.value, cur_init, expected_ty=self.sig.return_ty)
         if self.sig.return_ty == Type.VOID:
             if val.ty == Type.VOID:
                 return ReturnStmt(None)
             raise self._err(
                 node,
-                f"Function '{self.sig.name}' is annotated '-> None' but returns '{val.ty.value}'",
+                f"Function '{self.sig.name}' is annotated '-> None' but returns '{val.ty}'",
             )
         val = self._coerce_assign(val, self.sig.return_ty, node)
         return ReturnStmt(val)
@@ -626,11 +995,17 @@ class _FunctionLowerer:
             return CompareExpr(expr, (CmpOpKind.NOT_EQ,), (ConstExpr(0, Type.INT),), Type.BOOL)
         if expr.ty == Type.FLOAT:
             return CompareExpr(expr, (CmpOpKind.NOT_EQ,), (ConstExpr(0.0, Type.FLOAT),), Type.BOOL)
-        if expr.ty == Type.STR:
+        if expr.ty == Type.STR or isinstance(expr.ty, (ListType, DictType)):
             return CallExpr("bool", (expr,), Type.BOOL, is_builtin=True)
-        raise self._err(node, f"Cannot use '{expr.ty.value}' as a boolean condition")
+        raise self._err(node, f"Cannot use '{expr.ty}' as a boolean condition")
 
-    def _lower_expr(self, node: ast.expr, cur_init: set[str]) -> Expr:
+    def _lower_expr(
+        self,
+        node: ast.expr,
+        cur_init: set[str],
+        *,
+        expected_ty: PyrsType | None = None,
+    ) -> Expr:
         if isinstance(node, ast.Constant):
             val = node.value
             if isinstance(val, bool):
@@ -640,7 +1015,7 @@ class _FunctionLowerer:
                     raise self._err(
                         node,
                         f"Integer literal {val} overflows 64-bit signed integer (i64)",
-                        hint="Day-1 py-rs integers map to i64",
+                        hint="py-rs integers map to i64",
                     )
                 return ConstExpr(val, Type.INT)
             if isinstance(val, float):
@@ -653,15 +1028,120 @@ class _FunctionLowerer:
 
         if isinstance(node, ast.Name):
             name = node.id
-            if name not in cur_init or name not in self.var_types:
-                if name in self.var_types:
-                    raise self._err(
-                        node,
-                        f"Variable '{name}' may be uninitialized when read here",
-                        hint=f"Initialize '{name}' before the branch or loop",
-                    )
-                raise self._err(node, f"Undefined variable '{name}'")
-            return VarExpr(name=name, ty=self.var_types[name])
+            if name in cur_init and name in self.var_types:
+                return VarExpr(name=name, ty=self.var_types[name])
+            if name in self.var_types:
+                raise self._err(
+                    node,
+                    f"Variable '{name}' may be uninitialized when read here",
+                    hint=f"Initialize '{name}' before the branch or loop",
+                )
+            direct_math = self.math_imports.resolve_direct(name)
+            if direct_math in MATH_CONSTANTS:
+                return MathConstExpr(name=direct_math, ty=Type.FLOAT)
+            raise self._err(node, f"Undefined variable '{name}'")
+
+        if isinstance(node, ast.Attribute):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in self.math_imports.module_aliases
+                and node.value.id not in self.var_types
+            ):
+                if node.attr in MATH_CONSTANTS:
+                    return MathConstExpr(name=node.attr, ty=Type.FLOAT)
+                raise self._err(
+                    node,
+                    f"Unsupported math attribute 'math.{node.attr}'",
+                    hint=f"Supported math constants: {', '.join(sorted(MATH_CONSTANTS))}",
+                )
+            raise self._err(
+                node,
+                f"Unsupported attribute access '{ast.unparse(node)}'",
+            )
+
+        if isinstance(node, ast.List):
+            if not node.elts:
+                if isinstance(expected_ty, ListType):
+                    return ListLitExpr(elements=(), ty=expected_ty)
+                raise self._err(
+                    node,
+                    "Empty list literal '[]' requires an explicit type annotation",
+                    hint="Annotate the variable, e.g. 'items: list[int] = []'",
+                )
+            elem_expected = expected_ty.elem if isinstance(expected_ty, ListType) else None
+            elems = [self._lower_expr(e, cur_init, expected_ty=elem_expected) for e in node.elts]
+            elem_ty = elems[0].ty
+            if elem_ty == Type.VOID:
+                raise self._err(node, "List elements cannot have type None")
+            coerced: list[Expr] = []
+            # Allow int + float -> float widening inside numeric list literals.
+            if all(e.ty.is_numeric for e in elems) and any(e.ty == Type.FLOAT for e in elems):
+                elem_ty = Type.FLOAT
+            elif elem_expected == Type.FLOAT and all(e.ty.is_numeric for e in elems):
+                elem_ty = Type.FLOAT
+            for raw_e, e in zip(node.elts, elems, strict=True):
+                coerced.append(self._coerce_assign(e, elem_ty, raw_e))
+            return ListLitExpr(elements=tuple(coerced), ty=ListType(elem_ty))
+
+        if isinstance(node, ast.Tuple):
+            if not node.elts:
+                raise self._err(node, "Empty tuple '()' is not supported")
+            exp_elems = (
+                expected_ty.elems
+                if isinstance(expected_ty, TupleType) and len(expected_ty.elems) == len(node.elts)
+                else None
+            )
+            elems_out: list[Expr] = []
+            for idx, raw_e in enumerate(node.elts):
+                exp_i = exp_elems[idx] if exp_elems is not None else None
+                e = self._lower_expr(raw_e, cur_init, expected_ty=exp_i)
+                if e.ty == Type.VOID:
+                    raise self._err(raw_e, "Tuple elements cannot have type None")
+                if exp_i is not None:
+                    e = self._coerce_assign(e, exp_i, raw_e)
+                elems_out.append(e)
+            return TupleLitExpr(
+                elements=tuple(elems_out), ty=TupleType(tuple(e.ty for e in elems_out))
+            )
+
+        if isinstance(node, ast.Dict):
+            if not node.keys:
+                if isinstance(expected_ty, DictType):
+                    return DictLitExpr(keys=(), values=(), ty=expected_ty)
+                raise self._err(
+                    node,
+                    "Empty dict literal '{}' requires an explicit type annotation",
+                    hint="Annotate the variable, e.g. 'counts: dict[str, int] = {}'",
+                )
+            exp_k = expected_ty.key if isinstance(expected_ty, DictType) else None
+            exp_v = expected_ty.value if isinstance(expected_ty, DictType) else None
+            raw_keys: list[ast.expr] = []
+            for k in node.keys:
+                if k is None:
+                    raise self._err(node, "Dict unpacking (**d) is not supported")
+                raw_keys.append(k)
+            keys = [self._lower_expr(k, cur_init, expected_ty=exp_k) for k in raw_keys]
+            vals = [self._lower_expr(v, cur_init, expected_ty=exp_v) for v in node.values]
+            key_ty = exp_k or keys[0].ty
+            if not key_ty.is_hashable:
+                raise self._err(
+                    raw_keys[0],
+                    f"Dictionary key type '{key_ty}' is not hashable",
+                    hint="Use int, bool, str, or tuples of hashable types as dict keys",
+                )
+            val_ty = exp_v or vals[0].ty
+            if all(v.ty.is_numeric for v in vals) and any(v.ty == Type.FLOAT for v in vals):
+                val_ty = Type.FLOAT
+            coerced_keys = tuple(
+                self._coerce_assign(k, key_ty, rk) for rk, k in zip(raw_keys, keys, strict=True)
+            )
+            coerced_vals = tuple(
+                self._coerce_assign(v, val_ty, rv) for rv, v in zip(node.values, vals, strict=True)
+            )
+            return DictLitExpr(keys=coerced_keys, values=coerced_vals, ty=DictType(key_ty, val_ty))
+
+        if isinstance(node, ast.Subscript):
+            return self._lower_subscript(node, cur_init)
 
         if isinstance(node, ast.UnaryOp):
             if (
@@ -683,14 +1163,12 @@ class _FunctionLowerer:
                 if not operand.ty.is_numeric:
                     raise self._err(
                         node,
-                        f"Unary '{op.value}' requires numeric operand, got '{operand.ty.value}'",
+                        f"Unary '{op.value}' requires numeric operand, got '{operand.ty}'",
                     )
                 return UnaryOpExpr(op=op, operand=operand, ty=operand.ty)
             if op == UnaryOpKind.INVERT:
                 if operand.ty != Type.INT:
-                    raise self._err(
-                        node, f"Bitwise '~' requires 'int', got '{operand.ty.value}'"
-                    )
+                    raise self._err(node, f"Bitwise '~' requires 'int', got '{operand.ty}'")
                 return UnaryOpExpr(op=op, operand=operand, ty=Type.INT)
 
         if isinstance(node, ast.BinOp):
@@ -728,16 +1206,15 @@ class _FunctionLowerer:
 
         if isinstance(node, ast.IfExp):
             test = self._lower_bool_condition(node.test, cur_init)
-            body = self._lower_expr(node.body, cur_init)
-            orelse = self._lower_expr(node.orelse, cur_init)
+            body = self._lower_expr(node.body, cur_init, expected_ty=expected_ty)
+            orelse = self._lower_expr(node.orelse, cur_init, expected_ty=expected_ty)
             if body.ty == orelse.ty:
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=body.ty)
             if body.ty.is_numeric and orelse.ty.is_numeric:
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=Type.FLOAT)
             raise self._err(
                 node,
-                "Ternary branches must have compatible types, "
-                f"got '{body.ty.value}' and '{orelse.ty.value}'",
+                f"Ternary branches must have compatible types, got '{body.ty}' and '{orelse.ty}'",
             )
 
         if isinstance(node, ast.Call):
@@ -746,17 +1223,97 @@ class _FunctionLowerer:
         raise self._err(
             node,
             f"Unsupported expression '{type(node).__name__}'",
-            hint="Use typed primitives, arithmetic/comparisons, or supported built-ins",
+            hint=(
+                "Use typed primitives, collections, arithmetic/comparisons, or supported built-ins"
+            ),
         )
 
-    def _lower_call(self, node: ast.Call, cur_init: set[str]) -> CallExpr:
+    def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> IndexExpr | SliceExpr:
+        container = self._lower_expr(node.value, cur_init)
+
+        # Slicing: xs[start:stop] or s[start:stop]
+        if isinstance(node.slice, ast.Slice):
+            if node.slice.step is not None:
+                raise self._err(node.slice.step, "Slice step is not supported yet")
+            if not isinstance(container.ty, ListType) and container.ty != Type.STR:
+                raise self._err(
+                    node, f"Slicing is only supported on list and str, got '{container.ty}'"
+                )
+            start_ir: Expr | None = None
+            stop_ir: Expr | None = None
+            if node.slice.lower is not None:
+                start_ir = self._lower_expr(node.slice.lower, cur_init)
+                if start_ir.ty != Type.INT:
+                    raise self._err(
+                        node.slice.lower, f"Slice start must be 'int', got '{start_ir.ty}'"
+                    )
+            if node.slice.upper is not None:
+                stop_ir = self._lower_expr(node.slice.upper, cur_init)
+                if stop_ir.ty != Type.INT:
+                    raise self._err(
+                        node.slice.upper, f"Slice stop must be 'int', got '{stop_ir.ty}'"
+                    )
+            return SliceExpr(value=container, start=start_ir, stop=stop_ir, ty=container.ty)
+
+        # Indexing
+        if isinstance(container.ty, ListType):
+            idx = self._lower_expr(node.slice, cur_init)
+            if idx.ty != Type.INT:
+                raise self._err(node.slice, f"List index must be 'int', got '{idx.ty}'")
+            return IndexExpr(value=container, index=idx, ty=container.ty.elem)
+
+        if isinstance(container.ty, DictType):
+            idx = self._lower_expr(node.slice, cur_init, expected_ty=container.ty.key)
+            idx = self._coerce_assign(idx, container.ty.key, node.slice)
+            return IndexExpr(value=container, index=idx, ty=container.ty.value)
+
+        if isinstance(container.ty, TupleType):
+            if not (
+                isinstance(node.slice, ast.Constant)
+                and type(node.slice.value) is int
+                and 0 <= node.slice.value < len(container.ty.elems)
+            ):
+                raise self._err(
+                    node.slice,
+                    f"Tuple index must be a constant integer in 0..{len(container.ty.elems) - 1}",
+                )
+            idx_val = node.slice.value
+            return IndexExpr(
+                value=container,
+                index=ConstExpr(idx_val, Type.INT),
+                ty=container.ty.elems[idx_val],
+            )
+
+        if container.ty == Type.STR:
+            idx = self._lower_expr(node.slice, cur_init)
+            if idx.ty != Type.INT:
+                raise self._err(node.slice, f"String index must be 'int', got '{idx.ty}'")
+            return IndexExpr(value=container, index=idx, ty=Type.STR)
+
+        raise self._err(node, f"Type '{container.ty}' is not subscriptable")
+
+    def _lower_call(
+        self, node: ast.Call, cur_init: set[str]
+    ) -> CallExpr | MethodCallExpr | MathCallExpr:
+        if node.keywords:
+            raise self._err(node, "Keyword arguments are not supported yet")
+
+        # Attribute calls: math.fn(...) or receiver.method(...)
+        if isinstance(node.func, ast.Attribute):
+            # math.fn(...)
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.math_imports.module_aliases
+                and node.func.value.id not in self.var_types
+            ):
+                return self._lower_math_call(node.func.attr, node.args, node, cur_init)
+            return self._lower_method_call(node, cur_init)
+
         if not isinstance(node.func, ast.Name):
             raise self._err(
                 node,
-                "Only direct function calls are supported (no method calls or lambdas yet)",
+                "Only direct function calls and supported method calls are allowed",
             )
-        if node.keywords:
-            raise self._err(node, "Keyword arguments are not supported yet")
 
         name = node.func.id
         if name in FORBIDDEN_CALLS:
@@ -765,9 +1322,20 @@ class _FunctionLowerer:
                 f"Call to '{name}()' is forbidden in py-rs for memory and execution safety",
             )
 
+        # Direct `from math import sqrt` calls
+        direct_math = self.math_imports.resolve_direct(name)
+        if direct_math is not None and name not in self.module_sigs:
+            return self._lower_math_call(direct_math, node.args, node, cur_init)
+
         args = tuple(self._lower_expr(a, cur_init) for a in node.args)
 
-        # Safe built-in conversions and numeric helpers.
+        # Safe built-in conversions and helpers.
+        if name == "len":
+            if len(args) != 1 or not (
+                args[0].ty == Type.STR or isinstance(args[0].ty, (ListType, DictType, TupleType))
+            ):
+                raise self._err(node, "len() expects 1 argument of type str, list, dict, or tuple")
+            return CallExpr("len", args, Type.INT, is_builtin=True)
         if name == "int":
             if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL):
                 raise self._err(node, "int() expects 1 argument of type int, float, or bool")
@@ -809,8 +1377,7 @@ class _FunctionLowerer:
                 else:
                     raise self._err(
                         node.args[idx],
-                        f"Argument {idx + 1} to '{name}' expects '{param_ty.value}', "
-                        f"got '{arg_expr.ty.value}'",
+                        f"Argument {idx + 1} to '{name}' expects '{param_ty}', got '{arg_expr.ty}'",
                     )
             return CallExpr(name, tuple(coerced_args), callee.return_ty, is_builtin=False)
 
@@ -818,23 +1385,155 @@ class _FunctionLowerer:
             node,
             f"Unknown or unsupported function '{name}'",
             hint=(
-                "Supported built-ins: int, float, bool, abs, min, max, "
+                "Supported built-ins: len, int, float, bool, abs, min, max, math.*, "
                 "or functions defined in the same module"
             ),
         )
 
-    def _coerce_assign(self, val: Expr, target_ty: Type, node: ast.AST) -> Expr:
+    def _lower_math_call(
+        self,
+        fn_name: str,
+        raw_args: list[ast.expr],
+        node: ast.AST,
+        cur_init: set[str],
+    ) -> MathCallExpr:
+        if fn_name not in MATH_FUNCTIONS:
+            raise self._err(
+                node,
+                f"Unsupported math function 'math.{fn_name}'",
+                hint=f"Supported math functions: {', '.join(sorted(MATH_FUNCTIONS))}",
+            )
+        arity, ret_ty = MATH_FUNCTIONS[fn_name]
+        if len(raw_args) != arity:
+            raise self._err(
+                node,
+                f"math.{fn_name}() expects {arity} argument(s), got {len(raw_args)}",
+            )
+        args = tuple(self._lower_expr(a, cur_init) for a in raw_args)
+        for idx, arg in enumerate(args):
+            if not arg.ty.is_numeric:
+                raise self._err(
+                    raw_args[idx],
+                    f"math.{fn_name}() argument {idx + 1} must be numeric, got '{arg.ty}'",
+                )
+        return MathCallExpr(name=fn_name, args=args, ty=ret_ty)
+
+    def _lower_method_call(self, node: ast.Call, cur_init: set[str]) -> MethodCallExpr:
+        assert isinstance(node.func, ast.Attribute)
+        method = node.func.attr
+        receiver = self._lower_expr(node.func.value, cur_init)
+
+        # list[T] methods
+        if isinstance(receiver.ty, ListType):
+            if method == "append":
+                if len(node.args) != 1:
+                    raise self._err(node, "list.append() expects exactly 1 argument")
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "list.append() must be called on a named list variable")
+                arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.elem)
+                arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(receiver=receiver, method="append", args=(arg,), ty=Type.VOID)
+            if method == "pop":
+                if len(node.args) != 0:
+                    raise self._err(
+                        node, "list.pop() with index is not supported yet; use list.pop()"
+                    )
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "list.pop() must be called on a named list variable")
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(receiver=receiver, method="pop", args=(), ty=receiver.ty.elem)
+            raise self._err(
+                node,
+                f"Unsupported list method '.{method}()'",
+                hint="Supported list methods: append, pop",
+            )
+
+        # str methods
+        if receiver.ty == Type.STR:
+            if method in ("strip", "lstrip", "rstrip", "lower", "upper"):
+                if len(node.args) != 0:
+                    raise self._err(node, f"str.{method}() takes no arguments in py-rs")
+                return MethodCallExpr(receiver=receiver, method=method, args=(), ty=Type.STR)
+            if method in ("startswith", "endswith"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"str.{method}() expects 1 str argument")
+                arg = self._lower_expr(node.args[0], cur_init)
+                if arg.ty != Type.STR:
+                    raise self._err(node.args[0], f"str.{method}() expects 'str', got '{arg.ty}'")
+                return MethodCallExpr(receiver=receiver, method=method, args=(arg,), ty=Type.BOOL)
+            if method == "split":
+                if len(node.args) == 0:
+                    return MethodCallExpr(
+                        receiver=receiver, method="split_whitespace", args=(), ty=ListType(Type.STR)
+                    )
+                if len(node.args) != 1:
+                    raise self._err(node, "str.split() expects 0 or 1 str separator argument")
+                arg = self._lower_expr(node.args[0], cur_init)
+                if arg.ty != Type.STR:
+                    raise self._err(
+                        node.args[0], f"str.split() separator must be 'str', got '{arg.ty}'"
+                    )
+                return MethodCallExpr(
+                    receiver=receiver, method="split", args=(arg,), ty=ListType(Type.STR)
+                )
+            if method == "join":
+                if len(node.args) != 1:
+                    raise self._err(node, "str.join() expects 1 list[str] argument")
+                arg = self._lower_expr(node.args[0], cur_init, expected_ty=ListType(Type.STR))
+                if arg.ty != ListType(Type.STR):
+                    raise self._err(node.args[0], f"str.join() expects 'list[str]', got '{arg.ty}'")
+                return MethodCallExpr(receiver=receiver, method="join", args=(arg,), ty=Type.STR)
+            raise self._err(
+                node,
+                f"Unsupported str method '.{method}()'",
+                hint=(
+                    "Supported str methods: strip, lstrip, rstrip, lower, upper, "
+                    "startswith, endswith, split, join"
+                ),
+            )
+
+        # dict[K, V] methods
+        if isinstance(receiver.ty, DictType):
+            if method == "get":
+                if len(node.args) != 2:
+                    raise self._err(
+                        node,
+                        "dict.get() requires 2 arguments: d.get(key, default)",
+                        hint="Provide a typed default value since py-rs has no Optional[T] yet",
+                    )
+                k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
+                k = self._coerce_assign(k, receiver.ty.key, node.args[0])
+                d = self._lower_expr(node.args[1], cur_init, expected_ty=receiver.ty.value)
+                d = self._coerce_assign(d, receiver.ty.value, node.args[1])
+                return MethodCallExpr(
+                    receiver=receiver, method="get", args=(k, d), ty=receiver.ty.value
+                )
+            raise self._err(
+                node,
+                f"Unsupported dict method '.{method}()'",
+                hint="Supported dict methods: get(key, default), items() in for-loops",
+            )
+
+        raise self._err(
+            node,
+            f"Type '{receiver.ty}' has no supported method '.{method}()'",
+        )
+
+    def _coerce_assign(self, val: Expr, target_ty: PyrsType, node: ast.AST) -> Expr:
         if val.ty == target_ty:
             return val
         if target_ty == Type.FLOAT and val.ty == Type.INT:
             return CallExpr("float", (val,), Type.FLOAT, is_builtin=True)
         raise self._err(
             node,
-            f"Type mismatch: expected '{target_ty.value}', got '{val.ty.value}'",
+            f"Type mismatch: expected '{target_ty}', got '{val.ty}'",
             hint="Variables keep one static type across a function in py-rs",
         )
 
-    def _check_binop_types(self, op: BinOpKind, left: Type, right: Type, node: ast.AST) -> Type:
+    def _check_binop_types(
+        self, op: BinOpKind, left: PyrsType, right: PyrsType, node: ast.AST
+    ) -> PyrsType:
         if op == BinOpKind.ADD and left == Type.STR and right == Type.STR:
             return Type.STR
         if op in (
@@ -849,12 +1548,12 @@ class _FunctionLowerer:
             raise self._err(
                 node,
                 f"Bitwise operator '{op.value}' requires 'int' operands, "
-                f"got '{left.value}' and '{right.value}'",
+                f"got '{left}' and '{right}'",
             )
         if not (left.is_numeric and right.is_numeric):
             raise self._err(
                 node,
-                f"Operator '{op.value}' is not supported for '{left.value}' and '{right.value}'",
+                f"Operator '{op.value}' is not supported for '{left}' and '{right}'",
             )
         if op == BinOpKind.DIV:
             return Type.FLOAT
@@ -862,16 +1561,35 @@ class _FunctionLowerer:
             return Type.FLOAT
         return Type.INT
 
-    def _check_cmp_types(self, op: CmpOpKind, left: Type, right: Type, node: ast.AST) -> None:
+    def _check_cmp_types(
+        self, op: CmpOpKind, left: PyrsType, right: PyrsType, node: ast.AST
+    ) -> None:
+        if op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
+            if right == Type.STR and left == Type.STR:
+                return
+            if isinstance(right, ListType) and (
+                left == right.elem or (left.is_numeric and right.elem.is_numeric)
+            ):
+                return
+            if isinstance(right, DictType) and left == right.key:
+                return
+            raise self._err(
+                node,
+                f"Operator '{op.value}' is not supported for '{left}' and '{right}'",
+            )
         if left.is_numeric and right.is_numeric:
             return
         if left == right and left in (Type.BOOL, Type.STR):
             if left == Type.BOOL and op not in (CmpOpKind.EQ, CmpOpKind.NOT_EQ):
                 raise self._err(node, f"Ordered comparison '{op.value}' on bool is not allowed")
             return
+        if left == right and isinstance(left, (ListType, TupleType, DictType)):
+            if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ):
+                return
+            raise self._err(node, f"Ordered comparison '{op.value}' on '{left}' is not supported")
         raise self._err(
             node,
-            f"Cannot compare '{left.value}' and '{right.value}' with '{op.value}'",
+            f"Cannot compare '{left}' and '{right}' with '{op.value}'",
         )
 
     def _assigned_targets(self, stmts: list[Stmt] | tuple[Stmt, ...]) -> set[str]:
@@ -879,14 +1597,16 @@ class _FunctionLowerer:
         for stmt in stmts:
             if isinstance(stmt, AssignStmt):
                 targets.add(stmt.target)
+            elif isinstance(stmt, IndexAssignStmt):
+                targets.add(stmt.target)
+            elif isinstance(stmt, TupleUnpackStmt):
+                targets.update(stmt.targets)
             elif isinstance(stmt, AugAssignStmt):
                 targets.add(stmt.target)
             elif isinstance(stmt, IfStmt):
                 targets |= self._assigned_targets(stmt.body)
                 targets |= self._assigned_targets(stmt.orelse)
-            elif isinstance(stmt, WhileStmt):
-                targets |= self._assigned_targets(stmt.body)
-            elif isinstance(stmt, ForRangeStmt):
+            elif isinstance(stmt, (WhileStmt, ForRangeStmt, ForEachStmt, ForDictItemsStmt)):
                 targets |= self._assigned_targets(stmt.body)
         return targets
 
@@ -925,8 +1645,25 @@ class _FunctionLowerer:
                         is_mut=(stmt.target in self.mutated_vars) if is_decl else False,
                     )
                 )
+            elif isinstance(stmt, TupleUnpackStmt):
+                is_decls: list[bool] = []
+                is_muts: list[bool] = []
+                for t in stmt.targets:
+                    is_decl = t not in declared
+                    if is_decl:
+                        declared.add(t)
+                    is_decls.append(is_decl)
+                    is_muts.append((t in self.mutated_vars) if is_decl else False)
+                result.append(
+                    TupleUnpackStmt(
+                        targets=stmt.targets,
+                        target_tys=stmt.target_tys,
+                        value=stmt.value,
+                        is_declarations=tuple(is_decls),
+                        is_muts=tuple(is_muts),
+                    )
+                )
             elif isinstance(stmt, IfStmt):
-                # Copy `declared` so branch-local variables stay scoped to their branch.
                 new_body = self._finalize_stmts(stmt.body, declared_so_far=declared)
                 new_else = self._finalize_stmts(stmt.orelse, declared_so_far=declared)
                 result.append(IfStmt(test=stmt.test, body=new_body, orelse=new_else))
@@ -946,6 +1683,33 @@ class _FunctionLowerer:
                         is_mut=stmt.is_mut,
                     )
                 )
+            elif isinstance(stmt, ForEachStmt):
+                loop_declared = declared | {stmt.target}
+                new_body = self._finalize_stmts(stmt.body, declared_so_far=loop_declared)
+                result.append(
+                    ForEachStmt(
+                        target=stmt.target,
+                        target_ty=stmt.target_ty,
+                        iterable=stmt.iterable,
+                        body=new_body,
+                        is_mut=stmt.is_mut,
+                    )
+                )
+            elif isinstance(stmt, ForDictItemsStmt):
+                loop_declared = declared | {stmt.key_target, stmt.val_target}
+                new_body = self._finalize_stmts(stmt.body, declared_so_far=loop_declared)
+                result.append(
+                    ForDictItemsStmt(
+                        key_target=stmt.key_target,
+                        val_target=stmt.val_target,
+                        key_ty=stmt.key_ty,
+                        val_ty=stmt.val_ty,
+                        dict_expr=stmt.dict_expr,
+                        body=new_body,
+                        key_is_mut=stmt.key_is_mut,
+                        val_is_mut=stmt.val_is_mut,
+                    )
+                )
             else:
                 result.append(stmt)
 
@@ -954,40 +1718,7 @@ class _FunctionLowerer:
 
 def _extract_signature(func: ast.FunctionDef, parsed: ParsedSource) -> FuncSig:
     def err(node: ast.AST, msg: str, hint: str | None = None) -> PyrsCompileError:
-        lineno = getattr(node, "lineno", None)
-        return PyrsCompileError(
-            msg,
-            filename=parsed.filename,
-            lineno=(lineno + parsed.line_offset) if lineno is not None else None,
-            col_offset=getattr(node, "col_offset", None),
-            hint=hint,
-        )
-
-    def parse_ann(node: ast.expr | None, *, allow_none: bool) -> Type:
-        if node is None:
-            raise err(
-                func,
-                f"Function '{func.name}' is missing a required type annotation",
-                hint="Annotate every parameter and return type (e.g. def f(n: int) -> int:)",
-            )
-        if isinstance(node, ast.Constant):
-            if node.value is None and allow_none:
-                return Type.VOID
-            if isinstance(node.value, str) and node.value in TYPE_MAP:
-                ty = TYPE_MAP[node.value]
-                if ty == Type.VOID and not allow_none:
-                    raise err(node, "Parameters cannot have type None")
-                return ty
-        if isinstance(node, ast.Name) and node.id in TYPE_MAP:
-            ty = TYPE_MAP[node.id]
-            if ty == Type.VOID and not allow_none:
-                raise err(node, "Parameters cannot have type None")
-            return ty
-        raise err(
-            node,
-            f"Unsupported type annotation '{ast.unparse(node)}'",
-            hint="Supported types: int, float, bool, str" + (", None" if allow_none else ""),
-        )
+        return _make_compile_error(parsed, node, msg, hint=hint)
 
     if func.name in FORBIDDEN_IDENTS:
         raise err(func, f"Function name '{func.name}' is reserved in Rust")
@@ -998,10 +1729,10 @@ def _extract_signature(func: ast.FunctionDef, parsed: ParsedSource) -> FuncSig:
             func,
             f"Function '{func.name}' uses unsupported parameter features "
             "(*args, **kwargs, defaults, or positional-only)",
-            hint="Use plain positional typed parameters in Day-1 py-rs",
+            hint="Use plain positional typed parameters",
         )
 
-    params: list[tuple[str, Type]] = []
+    params: list[tuple[str, PyrsType]] = []
     for arg in args.args:
         if arg.arg in FORBIDDEN_IDENTS:
             raise err(arg, f"Parameter name '{arg.arg}' is reserved in Rust")
@@ -1011,7 +1742,10 @@ def _extract_signature(func: ast.FunctionDef, parsed: ParsedSource) -> FuncSig:
                 f"Parameter '{arg.arg}' in '{func.name}' is missing a type annotation",
                 hint=f"Add a type annotation such as '{arg.arg}: int'",
             )
-        params.append((arg.arg, parse_ann(arg.annotation, allow_none=False)))
+        ty = _parse_type_annotation(
+            arg.annotation, parsed=parsed, fallback_node=arg, allow_none=False
+        )
+        params.append((arg.arg, ty))
 
     if func.returns is None:
         raise err(
@@ -1019,7 +1753,9 @@ def _extract_signature(func: ast.FunctionDef, parsed: ParsedSource) -> FuncSig:
             f"Function '{func.name}' is missing a return type annotation",
             hint="Add a return annotation such as '-> int' or '-> None'",
         )
-    ret_ty = parse_ann(func.returns, allow_none=True)
+    ret_ty = _parse_type_annotation(
+        func.returns, parsed=parsed, fallback_node=func, allow_none=True
+    )
     return FuncSig(name=func.name, params=tuple(params), return_ty=ret_ty)
 
 
@@ -1031,38 +1767,59 @@ def lower_module(
 ) -> ModuleIR:
     """Validate, type-check, and lower all functions in a parsed Python module."""
     func_nodes: list[ast.FunctionDef] = []
+    math_aliases: set[str] = {"math"}
+    math_direct: dict[str, str] = {}
+
     for node in parsed.module.body:
         if isinstance(node, ast.FunctionDef):
             func_nodes.append(node)
+        elif isinstance(node, ast.Import) and all(
+            a.name in ("math", "pyrs", "typing") for a in node.names
+        ):
+            for alias in node.names:
+                if alias.name == "math":
+                    math_aliases.add(alias.asname or "math")
+        elif isinstance(node, ast.ImportFrom) and node.module == "math":
+            for alias in node.names:
+                if alias.name not in MATH_FUNCTIONS and alias.name not in MATH_CONSTANTS:
+                    raise _make_compile_error(
+                        parsed,
+                        node,
+                        f"Unsupported math import '{alias.name}'",
+                        hint=(
+                            "Supported math symbols: "
+                            f"{', '.join(sorted(set(MATH_FUNCTIONS) | MATH_CONSTANTS))}"
+                        ),
+                    )
+                math_direct[alias.asname or alias.name] = alias.name
         elif _is_ignored_top_level(node):
             continue
         else:
-            lineno = getattr(node, "lineno", None)
-            raise PyrsCompileError(
+            raise _make_compile_error(
+                parsed,
+                node,
                 f"Unsupported top-level statement '{type(node).__name__}' in py-rs module",
-                filename=parsed.filename,
-                lineno=(lineno + parsed.line_offset) if lineno is not None else None,
-                col_offset=getattr(node, "col_offset", None),
                 hint="Define typed functions at module top level",
             )
 
     if not func_nodes:
-        raise PyrsCompileError(
+        raise _make_compile_error(
+            parsed,
+            None,
             "No functions found to compile",
-            filename=parsed.filename,
             hint="Add at least one typed 'def' function",
         )
 
     sigs: dict[str, FuncSig] = {}
     for func in func_nodes:
         if func.name in sigs:
-            lineno = getattr(func, "lineno", None)
-            raise PyrsCompileError(
-                f"Duplicate function definition '{func.name}'",
-                filename=parsed.filename,
-                lineno=(lineno + parsed.line_offset) if lineno is not None else None,
-            )
+            raise _make_compile_error(parsed, func, f"Duplicate function definition '{func.name}'")
         sigs[func.name] = _extract_signature(func, parsed)
+
+    math_imports = MathImports(
+        module_aliases=frozenset(math_aliases),
+        direct_symbols=math_direct or None,
+    )
 
     lowered_funcs = tuple(
         _FunctionLowerer(
@@ -1071,6 +1828,7 @@ def lower_module(
             module_sigs=sigs,
             parsed=parsed,
             checked_overflow=checked_overflow,
+            math_imports=math_imports,
         ).lower()
         for func in func_nodes
     )

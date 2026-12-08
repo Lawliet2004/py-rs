@@ -24,12 +24,13 @@ Python is fast to write but slow on CPU-bound loops. Reaching for native speed u
 
 ---
 
-## Features (v0.1.0)
+## Features (v0.2.0)
 
 - **`@rust` Decorator**: Compile typed Python functions on import with content-addressed disk caching.
-- **Module CLI (`pyrs`)**: Build standalone native extension modules (`pyrs build`), inspect generated Rust (`pyrs emit`), or clear cached artifacts (`pyrs clean-cache`).
-- **Strict Static Type Checking**: Supports `int` (`i64`), `float` (`f64`), `bool` (`bool`), `str` (`String`), and `None` (`()`), with definite-assignment checking and forbidden dynamic/unsafe calls.
-- **Control Flow & Operators**: `if`/`elif`/`else`, `while`, `for ... in range(...)`, `break`/`continue`, chained comparisons, bitwise/arithmetic/boolean ops, ternary expressions, and inter-function calls.
+- **Module CLI (`pyrs`)**: Fast Cargo-free validation (`pyrs check`), standalone native builds (`pyrs build`), Rust inspection (`pyrs emit`), and cache management (`pyrs clean-cache`).
+- **Rust-Style Diagnostics**: Compile errors show exact file/line/column locations with source-line caret (`^^^`) underlines and actionable hints.
+- **Strict Static Type System**: Primitives (`int`, `float`, `bool`, `str`, `None`) plus typed containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuples, `dict[K, V]` -> `HashMap<K, V>` with compile-time hashable-key validation).
+- **Control Flow & Builtins**: `if`/`elif`/`else`, `while`, `for ... in range(...)`, `for x in xs`, `for k, v in d.items()`, tuple unpacking, bounds-checked indexing/slicing, `len()`, core `math.*` functions/constants, and Unicode-accurate `str` methods (`.strip()`, `.lower()`, `.upper()`, `.startswith()`, `.endswith()`, `.split()`, `.join()`, `in`).
 - **Optional Overflow Checking**: Pass `checked_overflow=True` (or `--checked-overflow`) to raise Python `OverflowError` on 64-bit integer overflow.
 - **Warm Shared Cargo Target**: Reuses a single `CARGO_TARGET_DIR` and template `Cargo.lock` so PyO3 is compiled once and subsequent module builds stay fast and offline-capable.
 
@@ -49,6 +50,7 @@ pip install -e ".[dev]"
 ### Decorator Usage
 ```python
 from pyrs import inspect_rust, rust
+
 
 @rust
 def count_primes(limit: int) -> int:
@@ -70,12 +72,16 @@ def count_primes(limit: int) -> int:
             count += 1
     return count
 
+
 print(count_primes(200_000))
 print(inspect_rust(count_primes))  # View the generated safe Rust + PyO3 code
 ```
 
 ### CLI Usage
 ```bash
+# Fast static typecheck without invoking Cargo
+pyrs check my_module.py
+
 # Inspect generated Rust + PyO3 without compiling
 pyrs emit my_module.py
 
@@ -107,13 +113,15 @@ python benchmarks/bench_core.py
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full compiler pipeline, HIR design, caching strategy, and repository layout.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full compiler pipeline, HIR design, caching strategy, and repository layout.
+
+See [docs/v0.2-plan.md](docs/v0.2-plan.md) for the Phase 2 implementation plan.
 
 ---
 
 ## Roadmap
 
-- **v0.1 (Current)**: Primitive types (`int`, `float`, `bool`, `str`, `None`), control flow, scalar functions, `@rust` decorator, `pyrs` CLI, shared Cargo cache, unit/golden/e2e test suite.
-- **v0.2**: Collections (`list[T]` -> `Vec<T>`, `dict[K, V]` -> `HashMap<K, V>`, tuples) and slicing.
+- **v0.1 (Done)**: Primitive types (`int`, `float`, `bool`, `str`, `None`), control flow, scalar functions, `@rust` decorator, `pyrs` CLI, shared Cargo cache, unit/golden/e2e test suite.
+- **v0.2 (Current)**: `pyrs check` CLI, caret-formatted diagnostics, typed collections (`list[T]` -> `Vec<T>`, `tuple[...]`, `dict[K, V]` -> `HashMap<K, V>`), slicing, iteration, core `math` and `str` builtins.
 - **v0.3**: `@dataclass` structs lowered to `#[pyclass]` and `raise`/`try` error mapping to `PyResult`.
 - **v0.4**: Zero-copy NumPy/buffer protocol support and distributable wheel export.

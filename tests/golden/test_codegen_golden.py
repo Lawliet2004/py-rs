@@ -120,3 +120,57 @@ def test_generated_rust_passes_cargo_check_with_deny_warnings(tmp_path: Path):
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"cargo check failed with warnings/errors:\n{proc.stderr}"
+
+
+def test_v02_generated_rust_passes_cargo_check_with_deny_warnings(tmp_path: Path):
+    src = """
+    import math
+
+    def dot(a: list[float], b: list[float]) -> float:
+        total: float = 0.0
+        for i in range(len(a)):
+            total += a[i] * b[i]
+        return math.sqrt(total)
+
+    def minmax(xs: list[int]) -> tuple[int, int]:
+        lo = xs[0]
+        hi = xs[0]
+        for x in xs:
+            if x < lo:
+                lo = x
+            if x > hi:
+                hi = x
+        return lo, hi
+
+    def word_counts(text: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for w in text.strip().lower().split():
+            counts[w] = counts.get(w, 0) + 1
+        return counts
+
+    def total_items(d: dict[str, int]) -> int:
+        acc = 0
+        for _k, v in d.items():
+            acc += v
+        return acc
+    """
+    mod_name = "pyrs_v02_warn_check"
+    rust_code = transpile_source(src, module_name=mod_name)
+
+    crate_dir = tmp_path / mod_name
+    (crate_dir / "src").mkdir(parents=True)
+    (crate_dir / "Cargo.toml").write_text(_render_cargo_toml(mod_name), encoding="utf-8")
+    (crate_dir / "src" / "lib.rs").write_text(rust_code, encoding="utf-8")
+    has_lock = _write_template_lockfile(crate_dir, mod_name)
+
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(default_cache_dir() / "target")
+    env["PYO3_PYTHON"] = sys.executable
+    env["RUSTFLAGS"] = "-D warnings"
+
+    cmd = ["cargo", "check", "--manifest-path", str(crate_dir / "Cargo.toml")]
+    if has_lock and find_repo_root() is not None:
+        cmd.append("--offline")
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"cargo check failed with warnings/errors:\n{proc.stderr}"

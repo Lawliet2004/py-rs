@@ -25,19 +25,20 @@ flowchart TD
 
 ### Public API & CLI
 - **`src/pyrs/decorator.py`**: Exposes the `@rust` decorator (with optional `checked_overflow`, `cache_dir`, `release`), `build_file()`, `transpile_source()`, `inspect_rust()`, and `get_artifact()`. Maintains an in-process artifact registry mapping compiled callables back to their generated Rust source, cache key, build timings, and original Python function.
-- **`src/pyrs/cli.py`**: Implements the `pyrs` command-line tool with three subcommands:
+- **`src/pyrs/cli.py`**: Implements the `pyrs` command-line tool with four subcommands:
+  - `pyrs check <file>` — validates and typechecks a typed Python file without invoking Cargo.
   - `pyrs build <file>` — compiles a typed Python file into a native `.so`/`.pyd` extension.
   - `pyrs emit <file>` — prints the generated safe Rust + PyO3 source without invoking Cargo.
   - `pyrs clean-cache` — clears cached module artifacts (and optionally the shared Cargo target directory with `--all`).
-- **`src/pyrs/errors.py`**: Defines structured compiler and build errors (`PyrsError`, `PyrsCompileError`, `PyrsBuildError`) with filename, line/column offsets, hints, and Cargo stdout/stderr diagnostics.
+- **`src/pyrs/errors.py`**: Defines structured compiler and build errors (`PyrsError`, `PyrsCompileError`, `PyrsBuildError`) with filename, line/column offsets, Rust-style source-line caret (`^^^`) snippets, hints, and Cargo stdout/stderr diagnostics.
 
 ### Frontend (`src/pyrs/frontend/`)
 - **`parser.py`**: Extracts Python source from files, strings, or live functions via `inspect.getsourcelines()`, strips decorators from `@rust`-decorated functions, normalizes indentation, and parses into `ast.Module` with accurate line offsets.
 - **`typecheck.py`**: Performs strict static analysis and lowers validated AST into Typed HIR:
-  - **Type System**: Supports `int` (`i64`), `float` (`f64`), `bool` (`bool`), `str` (`String`), and `None` (`()`). All function parameters and return types must be explicitly annotated.
+  - **Type System**: Algebraic `PyrsType` supporting primitives (`int` -> `i64`, `float` -> `f64`, `bool` -> `bool`, `str` -> `String`, `None` -> `()`) and generic containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuple, `dict[K, V]` -> `HashMap<K, V>` with hashable-key validation). All function parameters and return types must be explicitly annotated.
   - **Safety Restrictions**: Rejects dynamic/unsafe calls (`eval`, `exec`, `compile`, `open`, `__import__`, `globals`, `locals`, `getattr`, `setattr`, `delattr`, `input`) and reserved Rust identifiers (`self`, `Self`, `super`, `crate`).
-  - **Definite Assignment & Mutability**: Tracks variable initialization across branches, hoists branch-initialized declarations (`DeclLocalStmt`), and infers `is_mut` for locals and parameters so generated Rust compiles cleanly without unnecessary `mut` warnings.
-  - **Semantics**: Validates arithmetic, bitwise, boolean, chained comparison, ternary (`IfExp`), `if`/`elif`/`else`, `while`, `for ... in range(...)`, and inter-function calls within a module.
+  - **Definite Assignment & Mutability**: Tracks variable initialization across branches, hoists branch-initialized declarations (`DeclLocalStmt`), and infers `is_mut` for locals and parameters (including mutating list/dict operations like `append`, `pop`, and index assignment) so generated Rust compiles cleanly with `-D warnings`.
+  - **Semantics**: Validates arithmetic, bitwise, boolean, membership (`in`/`not in`), chained comparisons, ternary (`IfExp`), `if`/`elif`/`else`, `while`, `for ... in range(...)`, `for x in xs`, `for k, v in d.items()`, tuple unpacking, core `math` functions/constants, `str` methods, and inter-function calls within a module.
 
 ### Typed Intermediate Representation (`src/pyrs/ir.py`)
 Defines immutable (`frozen=True`) dataclasses for the HIR:

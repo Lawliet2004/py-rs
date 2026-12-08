@@ -54,6 +54,14 @@ def inc_rs(x: int) -> int:
     return x + 1
 
 
+@rust
+def dot_product_rs(a: list[float], b: list[float]) -> float:
+    total: float = 0.0
+    for i in range(len(a)):
+        total += a[i] * b[i]
+    return total
+
+
 def _time_median_ms(fn, *args, repeats: int = 5) -> float:
     samples: list[float] = []
     for _ in range(repeats):
@@ -68,17 +76,25 @@ def main() -> None:
     primes_py = get_artifact(count_primes_rs).py_func
     pi_py = get_artifact(leibniz_pi_rs).py_func
     inc_py = get_artifact(inc_rs).py_func
+    dot_py = get_artifact(dot_product_rs).py_func
+
+    vec_a = [float(i % 97) * 0.5 for i in range(500_000)]
+    vec_b = [float((i * 3) % 89) * 0.25 for i in range(500_000)]
 
     # Sanity-check exact parity before timing.
     assert sum_to_n_rs(1_000_000) == sum_py(1_000_000)
     assert count_primes_rs(50_000) == primes_py(50_000)
     assert abs(leibniz_pi_rs(100_000) - pi_py(100_000)) < 1e-12
+    assert (
+        abs(dot_product_rs(vec_a[:1000], vec_b[:1000]) - dot_py(vec_a[:1000], vec_b[:1000])) < 1e-9
+    )
 
     print("=== Runtime Benchmarks (median of 5 runs) ===")
     cases = [
         ("sum_to_n(10_000_000)", sum_py, sum_to_n_rs, (10_000_000,)),
         ("count_primes(200_000)", primes_py, count_primes_rs, (200_000,)),
         ("leibniz_pi(5_000_000)", pi_py, leibniz_pi_rs, (5_000_000,)),
+        ("dot_product(500_000)", dot_py, dot_product_rs, (vec_a, vec_b)),
     ]
     for label, py_fn, rs_fn, args in cases:
         t_py = _time_median_ms(py_fn, *args)
@@ -107,9 +123,7 @@ def main() -> None:
         art_cold = build_file(
             src_path, output_dir=Path(tmp) / "out1", cache_dir=default_cache_dir()
         )
-        art_hit = build_file(
-            src_path, output_dir=Path(tmp) / "out2", cache_dir=default_cache_dir()
-        )
+        art_hit = build_file(src_path, output_dir=Path(tmp) / "out2", cache_dir=default_cache_dir())
         print(f"Warm-target compile (cache miss): {art_cold.build_time_ms:7.1f} ms")
         print(f"Disk cache hit load             : {art_hit.build_time_ms:7.3f} ms")
 

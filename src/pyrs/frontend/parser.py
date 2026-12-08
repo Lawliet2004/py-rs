@@ -29,11 +29,17 @@ def parse_source(source: str, *, filename: str = "<string>", line_offset: int = 
     try:
         tree = ast.parse(dedented, filename=filename)
     except SyntaxError as exc:
+        src_line: str | None = None
+        if exc.lineno is not None:
+            lines = dedented.splitlines()
+            if 1 <= exc.lineno <= len(lines):
+                src_line = lines[exc.lineno - 1]
         raise PyrsCompileError(
             f"Python syntax error: {exc.msg}",
             filename=filename,
             lineno=(exc.lineno + line_offset) if exc.lineno is not None else None,
-            col_offset=exc.offset,
+            col_offset=(exc.offset - 1) if exc.offset is not None and exc.offset > 0 else None,
+            source_line=src_line,
         ) from exc
     return ParsedSource(module=tree, source=dedented, filename=filename, line_offset=line_offset)
 

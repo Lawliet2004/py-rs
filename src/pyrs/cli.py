@@ -1,9 +1,10 @@
-"""Command-line interface for py-rs (`pyrs build`, `pyrs emit`, `pyrs clean-cache`)."""
+"""Command-line interface for py-rs (`build`, `emit`, `check`, `clean-cache`)."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from pyrs.builder.cache import clean_cache
@@ -37,6 +38,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("file", type=Path, help="Path to typed Python source file")
     p_emit.add_argument("--name", default=None, help="Override module name in generated Rust")
     p_emit.add_argument("--checked-overflow", action="store_true")
+
+    p_check = sub.add_parser(
+        "check",
+        help="Validate and typecheck a typed Python file without invoking Cargo",
+    )
+    p_check.add_argument("file", type=Path, help="Path to typed Python source file")
+    p_check.add_argument("--checked-overflow", action="store_true")
 
     p_clean = sub.add_parser("clean-cache", help="Clear cached compiled modules")
     p_clean.add_argument("--cache-dir", type=Path, default=None, help="Override cache directory")
@@ -78,6 +86,20 @@ def main(argv: list[str] | None = None) -> int:
                 checked_overflow=args.checked_overflow,
             )
             print(emit_module(module_ir), end="")
+            return 0
+
+        if args.command == "check":
+            t0 = time.perf_counter()
+            parsed = parse_file(args.file)
+            module_ir = lower_module(
+                parsed,
+                module_name=args.file.stem,
+                checked_overflow=args.checked_overflow,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            n_fns = len(module_ir.functions)
+            noun = "function" if n_fns == 1 else "functions"
+            print(f"pyrs: ok ({args.file} — {n_fns} {noun} checked, {elapsed_ms:.1f} ms)")
             return 0
 
         if args.command == "clean-cache":

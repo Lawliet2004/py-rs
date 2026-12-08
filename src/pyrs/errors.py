@@ -17,12 +17,16 @@ class PyrsCompileError(PyrsError):
         filename: str | None = None,
         lineno: int | None = None,
         col_offset: int | None = None,
+        end_col_offset: int | None = None,
+        source_line: str | None = None,
         hint: str | None = None,
     ) -> None:
         self.message = message
         self.filename = filename
         self.lineno = lineno
         self.col_offset = col_offset
+        self.end_col_offset = end_col_offset
+        self.source_line = source_line
         self.hint = hint
         super().__init__(self._format())
 
@@ -36,7 +40,21 @@ class PyrsCompileError(PyrsError):
                 loc_parts.append(str(self.col_offset))
         prefix = f"{':'.join(loc_parts)}: " if loc_parts else ""
         suffix = f" (hint: {self.hint})" if self.hint else ""
-        return f"{prefix}{self.message}{suffix}"
+        header = f"{prefix}{self.message}{suffix}"
+        if self.source_line is None or self.lineno is None:
+            return header
+
+        line_str = str(self.lineno)
+        gutter = " " * len(line_str)
+        lines = [header, f"  {line_str} | {self.source_line}"]
+        if self.col_offset is not None:
+            col = max(0, self.col_offset)
+            width = 1
+            if self.end_col_offset is not None and self.end_col_offset > col:
+                width = self.end_col_offset - col
+            pointer = " " * col + "^" * width
+            lines.append(f"  {gutter} | {pointer}")
+        return "\n".join(lines)
 
 
 class PyrsBuildError(PyrsError):
