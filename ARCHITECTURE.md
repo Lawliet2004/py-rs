@@ -1,0 +1,110 @@
+# py-rs Architecture
+
+`py-rs` is a strict, statically typed Python-to-Rust transpiler backed by [PyO3](https://pyo3.rs/). It compiles typed Python functions and modules into native `.so`/`.pyd` extension modules using safe Rust 2024 and PyO3 0.29, with deterministic content-addressed disk caching.
+
+---
+
+## 1. End-to-End Compilation Pipeline
+
+```mermaid
+flowchart TD
+    A["Typed Python Source\n(@rust function or .py file)"] --> B["Frontend Parser\nsrc/pyrs/frontend/parser.py"]
+    B --> C["AST Validation, Static Typechecking\n& Definite-Assignment Pass\nsrc/pyrs/frontend/typecheck.py"]
+    C --> D["Typed HIR (ModuleIR / FunctionIR)\nsrc/pyrs/ir.py"]
+    D --> E["Safe Rust 2024 + PyO3 0.29 Codegen\nsrc/pyrs/codegen/rust.py"]
+    E --> F["Content-Addressed Cache Lookup\nsrc/pyrs/builder/cache.py"]
+    F -->|Cache Hit| H["Dynamic Extension Loader\nsrc/pyrs/builder/loader.py"]
+    F -->|Cache Miss| G["Cargo Builder (Shared Target Dir)\nsrc/pyrs/builder/cargo.py"]
+    G --> H
+    H --> I["Native Python Callable / Module\n(.so / .pyd)"]
+```
+
+---
+
+## 2. Module Responsibilities
+
+### Public API & CLI
+- **`src/pyrs/decorator.py`**: Exposes the `@rust` decorator (with optional `checked_overflow`, `cache_dir`, `release`), `build_file()`, `transpile_source()`, `inspect_rust()`, and `get_artifact()`. Maintains an in-process artifact registry mapping compiled callables back to their generated Rust source, cache key, build timings, and original Python function.
+- **`src/pyrs/cli.py`**: Implements the `pyrs` command-line tool with three subcommands:
+  - `pyrs build <file>` — compiles a typed Python file into a native `.so`/`.pyd` extension.
+  - `pyrs emit <file>` — prints the generated safe Rust + PyO3 source without invoking Cargo.
+  - `pyrs clean-cache` — clears cached module artifacts (and optionally the shared Cargo target directory with `--all`).
+- **`src/pyrs/errors.py`**: Defines structured compiler and build errors (`PyrsError`, `PyrsCompileError`, `PyrsBuildError`) with filename, line/column offsets, hints, and Cargo stdout/stderr diagnostics.
+
+### Frontend (`src/pyrs/frontend/`)
+- **`parser.py`**: Extracts Python source from files, strings, or live functions via `inspect.getsourcelines()`, strips decorators from `@rust`-decorated functions, normalizes indentation, and parses into `ast.Module` with accurate line offsets.
+- **`typecheck.py`**: Performs strict static analysis and lowers validated AST into Typed HIR:
+  - **Type System**: Supports `int` (`i64`), `float` (`f64`), `bool` (`bool`), `str` (`String`), and `None` (`()`). All function parameters and return types must be explicitly annotated.
+  - **Safety Restrictions**: Rejects dynamic/unsafe calls (`eval`, `exec`, `compile`, `open`, `__import__`, `globals`, `locals`, `getattr`, `setattr`, `delattr`, `input`) and reserved Rust identifiers (`self`, `Self`, `super`, `crate`).
+  - **Definite Assignment & Mutability**: Tracks variable initialization across branches, hoists branch-initialized declarations (`DeclLocalStmt`), and infers `is_mut` for locals and parameters so generated Rust compiles cleanly without unnecessary `mut` warnings.
+  - **Semantics**: Validates arithmetic, bitwise, boolean, chained comparison, ternary (`IfExp`), `if`/`elif`/`else`, `while`, `for ... in range(...)`, and inter-function calls within a module.
+
+### Typed Intermediate Representation (`src/pyrs/ir.py`)
+Defines immutable (`frozen=True`) dataclasses for the HIR:
+- **Module & Functions**: `ModuleIR`, `FunctionIR`, `ParamIR`, `Type`.
+- **Statements**: `DeclLocalStmt`, `AssignStmt`, `AugAssignStmt`, `IfStmt`, `WhileStmt`, `ForRangeStmt`, `ReturnStmt`, `BreakStmt`, `ContinueStmt`, `PassStmt`, `ExprStmt`.
+- **Expressions**: `ConstExpr`, `VarExpr`, `UnaryOpExpr`, `BinOpExpr`, `BoolOpExpr`, `CompareExpr`, `IfExpExpr`, `CallExpr`.
+
+### Code Generation (`src/pyrs/codegen/rust.py`)
+Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.29 code:
+- Emits safe Rust without `unsafe` blocks.
+- Escapes Rust keywords safely and maps Python semantics (e.g., floor division, Python-style modulo, chained comparisons, negative `range` steps, optional checked integer overflow via `checked_overflow=True` raising `OverflowError`).
+- Wraps exported functions with `#[pyfunction]` and registers them in a `#[pymodule]` entry point.
+
+### Build, Caching & Loading (`src/pyrs/builder/` & `runtime/`)
+- **`cache.py`**: Computes a deterministic SHA-256 cache key from:
+  - Compiler version (`COMPILER_VERSION`)
+  - Active `rustc --version`
+  - Python ABI tag (`sys.implementation.cache_tag`)
+  - OS platform and CPU architecture
+  - Build profile (`release` / `debug`)
+  - `checked_overflow` flag
+  - Normalized Python AST (`ast.dump(module_ast, include_attributes=False)`)
+  - Cache location resolves via `PYRS_CACHE_DIR`, `<repo>/.pyrs_cache`, or `~/.cache/pyrs`.
+- **`cargo.py` & `runtime/pyrs_template/`**:
+  - Generates a minimal `cdylib` crate (`Cargo.toml` + `src/lib.rs`) inside `.pyrs_cache/modules/<cache_key>/`.
+  - Copies and rewrites `runtime/pyrs_template/Cargo.lock` so Cargo can build offline (`--offline`) when the crate cache is warm, falling back to online resolution only if needed.
+  - Shares a single `CARGO_TARGET_DIR` (`.pyrs_cache/target`) across all generated crates so PyO3 and its dependencies are compiled once and reused across subsequent builds.
+  - Writes compiled shared libraries atomically (`os.replace`) to prevent partial reads.
+- **`loader.py`**: Dynamically loads compiled `.so`/`.pyd` artifacts using `importlib.machinery.ExtensionFileLoader` and caches loaded module objects in memory.
+
+---
+
+## 3. Repository Layout
+
+```text
+py-rs/
+├── pyproject.toml              # Package metadata, CLI entry point, pytest & ruff config
+├── runtime/pyrs_template/      # Template Cargo.toml and Cargo.lock for offline PyO3 builds
+├── src/pyrs/
+│   ├── __init__.py             # Public API exports
+│   ├── cli.py                  # `pyrs` CLI (`build`, `emit`, `clean-cache`)
+│   ├── decorator.py            # `@rust` decorator & module compilation helpers
+│   ├── errors.py               # Structured compile/build error hierarchy
+│   ├── ir.py                   # Typed HIR definitions
+│   ├── frontend/
+│   │   ├── parser.py           # Source extraction & AST parsing
+│   │   └── typecheck.py        # Static typechecker, definite assignment & IR lowering
+│   ├── codegen/
+│   │   └── rust.py             # Safe Rust 2024 + PyO3 0.29 emitter
+│   └── builder/
+│       ├── cache.py            # Content-addressed SHA-256 cache management
+│       ├── cargo.py            # Cargo crate generation & shared-target builds
+│       └── loader.py           # Dynamic `.so`/`.pyd` extension loader
+├── tests/
+│   ├── unit/                   # Typechecker & frontend unit tests
+│   ├── golden/                 # Golden Rust codegen snapshot tests
+│   └── e2e/                    # Full compile-and-execute end-to-end tests
+└── benchmarks/
+    └── bench_core.py           # CPython vs py-rs runtime, FFI, and cache benchmarks
+```
+
+---
+
+## 4. Planned Architectural Evolution
+
+1. **Collections & Memory Ownership**: Add `list[T]` -> `Vec<T>`, `dict[K, V]` -> `HashMap<K, V>`, and `tuple[...]` with borrow-aware IR annotations to minimize cloning.
+2. **Structured Data**: Support `@dataclass` lowering to Rust `#[pyclass]` structs with typed fields and methods.
+3. **Exception Mapping**: Lower Python `raise` and `try`/`except` into Rust `PyResult<T>` error propagation.
+4. **Zero-Copy Numeric Buffers**: Integrate the Python buffer protocol / `rust-numpy` so numerical loops operate directly on contiguous memory without FFI copy overhead.
+5. **Packaging & Wheel Export**: Add `pyrs wheel` / `maturin`-compatible project export so compiled modules can be distributed directly to PyPI.
