@@ -1,0 +1,775 @@
+"""Statement and control-flow code emission mixin."""
+
+from __future__ import annotations
+
+from pyrs.codegen.helpers import (
+    EXC_TO_VARIANT,
+    _rust_ident,
+    _strip_outer_parens,
+)
+from pyrs.ir import (
+    ArrayType,
+    AssertStmt,
+    AssignStmt,
+    AugAssignStmt,
+    BinOpExpr,
+    BinOpKind,
+    BreakStmt,
+    ConstExpr,
+    ContinueStmt,
+    DeclLocalStmt,
+    DictType,
+    ExprStmt,
+    FieldAccessExpr,
+    FieldAssignStmt,
+    ForDictItemsStmt,
+    ForEachStmt,
+    ForEnumerateStmt,
+    ForRangeStmt,
+    ForZipStmt,
+    IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
+    IndexFieldAssignStmt,
+    ListType,
+    MethodCallExpr,
+    ParamMode,
+    PassStmt,
+    RaiseStmt,
+    ReturnStmt,
+    SetType,
+    Stmt,
+    TryStmt,
+    TupleLitExpr,
+    TupleUnpackStmt,
+    Type,
+    VarExpr,
+    WhileStmt,
+)
+
+
+class _StmtsMixin:
+    """Statement and control-flow code emission mixin."""
+
+    def _emit_stmt(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
+        pad = " " * indent
+
+        if isinstance(stmt, DeclLocalStmt):
+            mut_kw = "mut " if stmt.is_mut else ""
+            return [f"{pad}let {mut_kw}{_rust_ident(stmt.name)}: {stmt.ty.rust_type()};"]
+
+        if isinstance(stmt, AssignStmt):
+            val_code = self._emit_expr(stmt.value, checked=checked)
+            if not isinstance(stmt.value, TupleLitExpr):
+                val_code = _strip_outer_parens(val_code)
+            ident = _rust_ident(stmt.target)
+            if stmt.is_declaration:
+                mut_kw = "mut " if stmt.is_mut else ""
+                return [f"{pad}let {mut_kw}{ident}: {stmt.target_ty.rust_type()} = {val_code};"]
+            return [f"{pad}{ident} = {val_code};"]
+
+        if isinstance(stmt, FieldAssignStmt):
+            ident = _rust_ident(stmt.target)
+            fname = _rust_ident(stmt.field_name)
+            if (
+                not stmt.is_boxed
+                and isinstance(stmt.value, BinOpExpr)
+                and stmt.value.op in (BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MULT)
+                and isinstance(stmt.value.left, FieldAccessExpr)
+                and isinstance(stmt.value.left.receiver, VarExpr)
+                and stmt.value.left.receiver.name == stmt.target
+                and stmt.value.left.field_name == stmt.field_name
+                and (not checked or stmt.field_ty == Type.FLOAT)
+            ):
+                rhs = _strip_outer_parens(self._emit_expr(stmt.value.right, checked=checked))
+                return [f"{pad}{ident}.{fname} {stmt.value.op.value}= {rhs};"]
+            val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            if stmt.is_boxed:
+                return [f"{pad}{ident}.{fname} = ({val_code}).map(Box::new);"]
+            return [f"{pad}{ident}.{fname} = {val_code};"]
+
+        if isinstance(stmt, IndexFieldAssignStmt):
+            mut_ref = self._emit_mut_ref_var(stmt.target)
+            idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
+            fname = _rust_ident(stmt.field_name)
+            helper = self._use_helper("py_list_get_mut")
+            if (
+                not stmt.is_boxed
+                and isinstance(stmt.value, BinOpExpr)
+                and stmt.value.op in (BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MULT)
+                and isinstance(stmt.value.left, FieldAccessExpr)
+                and isinstance(stmt.value.left.receiver, IndexExpr)
+                and isinstance(stmt.value.left.receiver.value, VarExpr)
+                and stmt.value.left.receiver.value.name == stmt.target
+                and stmt.value.left.field_name == stmt.field_name
+                and (not checked or stmt.field_ty == Type.FLOAT)
+            ):
+                rhs = _strip_outer_parens(self._emit_expr(stmt.value.right, checked=checked))
+                tmp_v = self._next_tmp("rhs")
+                elem_ref = self._prop(f"{helper}({mut_ref}, {idx_code})")
+                return [
+                    f"{pad}let {tmp_v} = {rhs};",
+                    f"{pad}({elem_ref}).{fname} {stmt.value.op.value}= {tmp_v};",
+                ]
+            val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            tmp_val = self._next_tmp("val")
+            elem_ref = self._prop(f"{helper}({mut_ref}, {idx_code})")
+            if stmt.is_boxed:
+                return [
+                    f"{pad}let {tmp_val} = {val_code};",
+                    f"{pad}({elem_ref}).{fname} = ({tmp_val}).map(Box::new);",
+                ]
+            return [
+                f"{pad}let {tmp_val} = {val_code};",
+                f"{pad}({elem_ref}).{fname} = {tmp_val};",
+            ]
+
+        if isinstance(stmt, IndexAssignStmt):
+            ident = _rust_ident(stmt.target)
+            idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
+            val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            tmp_val = self._next_tmp("val")
+            if isinstance(stmt.container_ty, ListType):
+                helper = self._use_helper("py_list_set")
+                mut_ref = self._emit_mut_ref_var(stmt.target)
+                call = self._prop(f"{helper}({mut_ref}, {idx_code}, {tmp_val})")
+                return [
+                    f"{pad}let {tmp_val} = {val_code};",
+                    f"{pad}{call};",
+                ]
+            if isinstance(stmt.container_ty, DictType):
+                # Fast-path counter/accumulator pattern: `d[k] = d.get(k, init) + delta`
+                # Avoids double lookup and avoids cloning `k` on every hit.
+                if (
+                    isinstance(stmt.value, BinOpExpr)
+                    and stmt.value.op in (BinOpKind.ADD, BinOpKind.SUB)
+                    and stmt.container_ty.value in (Type.INT, Type.FLOAT)
+                    and isinstance(stmt.value.left, MethodCallExpr)
+                    and stmt.value.left.method == "get"
+                    and isinstance(stmt.value.left.receiver, VarExpr)
+                    and stmt.value.left.receiver.name == stmt.target
+                    and stmt.value.left.args[0] == stmt.index
+                ):
+                    k_ref = self._emit_ref_expr(stmt.index, checked=checked)
+                    k_owned = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
+                    init_c = _strip_outer_parens(
+                        self._emit_expr(stmt.value.left.args[1], checked=checked)
+                    )
+                    delta_c = _strip_outer_parens(
+                        self._emit_expr(stmt.value.right, checked=checked)
+                    )
+                    slot = self._next_tmp("entry")
+                    if checked and stmt.container_ty.value == Type.INT:
+                        h = self._use_helper(
+                            "py_checked_add" if stmt.value.op == BinOpKind.ADD else "py_checked_sub"
+                        )
+                        upd = f"*{slot} = {self._prop(f'{h}(*{slot}, {delta_c})')};"
+                        ins_val = self._prop(f"{h}({init_c}, {delta_c})")
+                    else:
+                        op_s = stmt.value.op.value
+                        upd = f"*{slot} {op_s}= {delta_c};"
+                        ins_val = f"{init_c} {op_s} {delta_c}"
+                    return [
+                        f"{pad}if let Some({slot}) = {ident}.get_mut({k_ref}) {{",
+                        f"{pad}    {upd}",
+                        f"{pad}}} else {{",
+                        f"{pad}    {ident}.insert({k_owned}, {ins_val});",
+                        f"{pad}}}",
+                    ]
+                return [
+                    f"{pad}let {tmp_val} = {val_code};",
+                    f"{pad}{ident}.insert({idx_code}, {tmp_val});",
+                ]
+            if isinstance(stmt.container_ty, ArrayType):
+                cast_val = tmp_val
+                if stmt.container_ty.dtype == "f32":
+                    cast_val = f"({tmp_val} as f32)"
+                elif stmt.container_ty.dtype == "i32":
+                    cast_val = f"({tmp_val} as i32)"
+                if stmt.container_ty.ndim == 1:
+                    helper = self._use_helper("py_arr1_set")
+                    call = self._prop(f"{helper}({ident}.view_mut(), {idx_code}, {cast_val})")
+                    return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{call};"]
+                assert isinstance(stmt.index, TupleLitExpr) and len(stmt.index.elements) == 2
+                i0 = _strip_outer_parens(self._emit_expr(stmt.index.elements[0], checked=checked))
+                i1 = _strip_outer_parens(self._emit_expr(stmt.index.elements[1], checked=checked))
+                helper = self._use_helper("py_arr2_set")
+                call = self._prop(f"{helper}({ident}.view_mut(), {i0}, {i1}, {cast_val})")
+                return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{call};"]
+            raise AssertionError(f"Unsupported index assignment container: {stmt.container_ty!r}")
+
+        if isinstance(stmt, TupleUnpackStmt):
+            tmp = self._next_tmp("unpack")
+            val_code = self._emit_expr(stmt.value, checked=checked)
+            lines = [f"{pad}let {tmp} = {val_code};"]
+            for idx, (target, ty, is_decl, is_mut) in enumerate(
+                zip(
+                    stmt.targets,
+                    stmt.target_tys,
+                    stmt.is_declarations,
+                    stmt.is_muts,
+                    strict=True,
+                )
+            ):
+                ident = _rust_ident(target)
+                field_access = f"{tmp}.{idx}"
+                if is_decl:
+                    mut_kw = "mut " if is_mut else ""
+                    lines.append(f"{pad}let {mut_kw}{ident}: {ty.rust_type()} = {field_access};")
+                else:
+                    lines.append(f"{pad}{ident} = {field_access};")
+            return lines
+
+        if isinstance(stmt, AugAssignStmt):
+            ident = _rust_ident(stmt.target)
+            rhs = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
+                return [f"{pad}{ident}.push_str(&({rhs}));"]
+            if (
+                not checked
+                and stmt.target_ty == Type.INT
+                and stmt.op
+                in (
+                    BinOpKind.ADD,
+                    BinOpKind.SUB,
+                    BinOpKind.MULT,
+                    BinOpKind.BIT_AND,
+                    BinOpKind.BIT_OR,
+                    BinOpKind.BIT_XOR,
+                )
+            ):
+                return [f"{pad}{ident} {stmt.op.value}= {rhs};"]
+            if stmt.target_ty == Type.FLOAT and stmt.op in (
+                BinOpKind.ADD,
+                BinOpKind.SUB,
+                BinOpKind.MULT,
+            ):
+                rhs_f = f"({rhs} as f64)" if stmt.value.ty == Type.INT else rhs
+                return [f"{pad}{ident} {stmt.op.value}= {rhs_f};"]
+            synthetic = BinOpExpr(
+                op=stmt.op,
+                left=VarExpr(stmt.target, stmt.target_ty),
+                right=stmt.value,
+                ty=stmt.target_ty,
+            )
+            val_code = self._emit_expr(synthetic, checked=checked)
+            return [f"{pad}{ident} = {val_code};"]
+
+        if isinstance(stmt, IfStmt):
+            cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
+            lines = [f"{pad}if {cond} {{"]
+            for s in stmt.body:
+                lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
+            if stmt.orelse:
+                if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], IfStmt):
+                    elif_lines = self._emit_stmt(stmt.orelse[0], indent=indent, checked=checked)
+                    elif_lines[0] = f"{pad}}} else {elif_lines[0].lstrip()}"
+                    lines.extend(elif_lines)
+                    return lines
+                lines.append(f"{pad}}} else {{")
+                for s in stmt.orelse:
+                    lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
+            lines.append(f"{pad}}}")
+            return lines
+
+        if isinstance(stmt, WhileStmt):
+            cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
+            return self._emit_loop_with_orelse(
+                f"{pad}while {cond} {{", stmt.body, stmt.orelse, indent=indent, checked=checked
+            )
+
+        if isinstance(stmt, ForRangeStmt):
+            target = _rust_ident(stmt.target)
+            mut_kw = "mut " if stmt.is_mut else ""
+            start_code = self._emit_expr(stmt.start, checked=checked)
+            stop_code = self._emit_expr(stmt.stop, checked=checked)
+            if stmt.step is None:
+                iter_code = f"{start_code}..{stop_code}"
+            elif (
+                isinstance(stmt.step, ConstExpr)
+                and isinstance(stmt.step.value, int)
+                and stmt.step.value > 0
+            ):
+                iter_code = f"({start_code}..{stop_code}).step_by({stmt.step.value}usize)"
+            else:
+                self._use_helper("PyRange")
+                step_code = self._emit_expr(stmt.step, checked=checked)
+                iter_code = self._prop(f"PyRange::new({start_code}, {stop_code}, {step_code})")
+
+            return self._emit_loop_with_orelse(
+                f"{pad}for {mut_kw}{target} in {iter_code} {{",
+                stmt.body,
+                stmt.orelse,
+                indent=indent,
+                checked=checked,
+            )
+
+        if isinstance(stmt, ForEachStmt):
+            target = _rust_ident(stmt.target)
+            mut_kw = "mut " if stmt.is_mut else ""
+            iter_ref = self._emit_ref_expr(stmt.iterable, checked=checked)
+            borrow_var = (
+                not stmt.is_mut
+                and not stmt.target_ty.is_copy
+                and not stmt.target_ty.is_move_type
+                and isinstance(stmt.iterable.ty, (ListType, SetType, DictType))
+            )
+            if isinstance(stmt.iterable.ty, ListType):
+                rev = ".rev()" if stmt.reversed_iter else ""
+                if borrow_var:
+                    iter_code = f"({iter_ref}).iter(){rev}"
+                elif stmt.target_ty.is_copy:
+                    iter_code = f"({iter_ref}).iter(){rev}.copied()"
+                else:
+                    iter_code = f"({iter_ref}).iter(){rev}.cloned()"
+            elif isinstance(stmt.iterable.ty, ArrayType):
+                cast_map = ""
+                if stmt.iterable.ty.dtype == "f32":
+                    cast_map = ".map(|__x| __x as f64)"
+                elif stmt.iterable.ty.dtype == "i32":
+                    cast_map = ".map(|__x| __x as i64)"
+                iter_code = f"({iter_ref}).iter().copied(){cast_map}"
+            elif isinstance(stmt.iterable.ty, SetType):
+                iter_code = (
+                    f"({iter_ref}).iter()" if borrow_var else f"({iter_ref}).iter().cloned()"
+                )
+            elif isinstance(stmt.iterable.ty, DictType):
+                iter_code = (
+                    f"({iter_ref}).keys()" if borrow_var else f"({iter_ref}).keys().cloned()"
+                )
+            else:
+                raise AssertionError(f"Unsupported ForEachStmt iterable: {stmt.iterable.ty!r}")
+            prev_mode = self._cur_param_modes.get(stmt.target)
+            if borrow_var:
+                self._cur_param_modes[stmt.target] = ParamMode.BORROW
+            try:
+                return self._emit_loop_with_orelse(
+                    f"{pad}for {mut_kw}{target} in {iter_code} {{",
+                    stmt.body,
+                    stmt.orelse,
+                    indent=indent,
+                    checked=checked,
+                )
+            finally:
+                if borrow_var:
+                    if prev_mode is None:
+                        self._cur_param_modes.pop(stmt.target, None)
+                    else:
+                        self._cur_param_modes[stmt.target] = prev_mode
+
+        if isinstance(stmt, ForEnumerateStmt):
+            i_ident = _rust_ident(stmt.idx_target)
+            v_ident = _rust_ident(stmt.val_target)
+            i_mut = "mut " if stmt.idx_is_mut else ""
+            v_mut = "mut " if stmt.val_is_mut else ""
+            iter_ref = self._emit_ref_expr(stmt.iterable, checked=checked)
+            raw_i = self._next_tmp("enum_i")
+            start_off = (
+                f" + ({self._emit_expr(stmt.start, checked=checked)})"
+                if stmt.start is not None
+                else ""
+            )
+            hdr = (
+                f"{pad}for ({raw_i}, {v_mut}{v_ident}) in "
+                f"({iter_ref}).iter().cloned().enumerate() {{"
+            )
+            prefix = [
+                f"{' ' * (indent + 4)}let {i_mut}{i_ident}: i64 = ({raw_i} as i64){start_off};"
+            ]
+            return self._emit_loop_with_orelse(
+                hdr, stmt.body, stmt.orelse, indent=indent, checked=checked, body_prefix=prefix
+            )
+
+        if isinstance(stmt, ForZipStmt):
+            iter_refs = [self._emit_ref_expr(it, checked=checked) for it in stmt.iterables]
+            chain = f"({iter_refs[0]}).iter().cloned()"
+            for ir in iter_refs[1:]:
+                chain = f"{chain}.zip(({ir}).iter().cloned())"
+            # Rust's .zip() nests left-associatively: ((a, b), c)
+            pat = f"{'mut ' if stmt.is_muts[0] else ''}{_rust_ident(stmt.targets[0])}"
+            for t, m in zip(stmt.targets[1:], stmt.is_muts[1:], strict=True):
+                pat = f"({pat}, {'mut ' if m else ''}{_rust_ident(t)})"
+            return self._emit_loop_with_orelse(
+                f"{pad}for {pat} in {chain} {{",
+                stmt.body,
+                stmt.orelse,
+                indent=indent,
+                checked=checked,
+            )
+
+        if isinstance(stmt, ForDictItemsStmt):
+            k_ident = _rust_ident(stmt.key_target)
+            v_ident = _rust_ident(stmt.val_target)
+            k_mut = "mut " if stmt.key_is_mut else ""
+            v_mut = "mut " if stmt.val_is_mut else ""
+            dict_ref = self._emit_ref_expr(stmt.dict_expr, checked=checked)
+            k_borrow = (
+                not stmt.key_is_mut and not stmt.key_ty.is_copy and not stmt.key_ty.is_move_type
+            )
+            v_borrow = (
+                not stmt.val_is_mut and not stmt.val_ty.is_copy and not stmt.val_ty.is_move_type
+            )
+            if k_borrow and stmt.val_ty.is_copy and not stmt.val_is_mut:
+                iter_code = f"({dict_ref}).iter()"
+                pat = f"({k_ident}, &{v_ident})"
+            elif k_borrow and v_borrow:
+                iter_code = f"({dict_ref}).iter()"
+                pat = f"({k_ident}, {v_ident})"
+            else:
+                k_borrow = False
+                v_borrow = False
+                iter_code = f"({dict_ref}).iter().map(|(k, v)| (k.clone(), v.clone()))"
+                pat = f"({k_mut}{k_ident}, {v_mut}{v_ident})"
+            prev_k = self._cur_param_modes.get(stmt.key_target)
+            prev_v = self._cur_param_modes.get(stmt.val_target)
+            if k_borrow:
+                self._cur_param_modes[stmt.key_target] = ParamMode.BORROW
+            if v_borrow:
+                self._cur_param_modes[stmt.val_target] = ParamMode.BORROW
+            try:
+                return self._emit_loop_with_orelse(
+                    f"{pad}for {pat} in {iter_code} {{",
+                    stmt.body,
+                    stmt.orelse,
+                    indent=indent,
+                    checked=checked,
+                )
+            finally:
+                if k_borrow:
+                    if prev_k is None:
+                        self._cur_param_modes.pop(stmt.key_target, None)
+                    else:
+                        self._cur_param_modes[stmt.key_target] = prev_k
+                if v_borrow:
+                    if prev_v is None:
+                        self._cur_param_modes.pop(stmt.val_target, None)
+                    else:
+                        self._cur_param_modes[stmt.val_target] = prev_v
+
+        if isinstance(stmt, AssertStmt):
+            self._uses_assertion_error = True
+            cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
+            msg_code = (
+                self._emit_expr(stmt.msg, checked=checked)
+                if stmt.msg is not None
+                else "String::new()"
+            )
+            if self._source_locations and stmt.lineno is not None and self.module.source_filename:
+                loc = f"{self.module.source_filename}:{stmt.lineno}"
+                msg_code = (
+                    f'format!("{{}} [{loc}]", {msg_code})' if stmt.msg else f'"{loc}".to_string()'
+                )
+            err_lines = self._raise_err_expr(
+                f"CoreError::Assertion({msg_code})",
+                pad=pad + "    ",
+                indent=indent + 4,
+                checked=checked,
+            )
+            return [
+                f"{pad}if !({cond}) {{",
+                *err_lines,
+                f"{pad}}}",
+            ]
+
+        if isinstance(stmt, RaiseStmt):
+            if stmt.exc_name is None:
+                assert self._active_exc_var is not None
+                return self._raise_err_expr(
+                    f"{self._active_exc_var}.clone()", pad=pad, indent=indent, checked=checked
+                )
+            msg_code = (
+                self._emit_expr(stmt.message, checked=checked)
+                if stmt.message is not None
+                else "String::new()"
+            )
+            if self._source_locations and stmt.lineno is not None and self.module.source_filename:
+                loc = f"{self.module.source_filename}:{stmt.lineno}"
+                msg_code = (
+                    f'format!("{{}} [{loc}]", {msg_code})'
+                    if stmt.message is not None
+                    else f'"{loc}".to_string()'
+                )
+            if stmt.exc_name in self._exc_map:
+                ce = self._exc_map[stmt.exc_name]
+                err_code = f"CoreError::Custom({ce.exc_id}_u32, {msg_code})"
+            else:
+                self._mark_exc_used(stmt.exc_name)
+                variant = EXC_TO_VARIANT[stmt.exc_name]
+                err_code = f"CoreError::{variant}({msg_code})"
+            return self._raise_err_expr(err_code, pad=pad, indent=indent, checked=checked)
+
+        if isinstance(stmt, TryStmt):
+            return self._emit_try(stmt, indent=indent, checked=checked)
+
+        if isinstance(stmt, ReturnStmt):
+            if self._finally_stack:
+                lines: list[str] = []
+                if stmt.value is None:
+                    saved_f = self._finally_stack
+                    self._finally_stack = []
+                    try:
+                        for fb, _depth in reversed(saved_f):
+                            for s in fb:
+                                lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
+                    finally:
+                        self._finally_stack = saved_f
+                    lines.append(f"{pad}return Ok(());")
+                    return lines
+                ret_tmp = self._next_tmp("ret")
+                val_code = self._emit_expr(stmt.value, checked=checked)
+                if not isinstance(stmt.value, TupleLitExpr):
+                    val_code = _strip_outer_parens(val_code)
+                lines.append(f"{pad}let {ret_tmp} = {val_code};")
+                saved_f = self._finally_stack
+                self._finally_stack = []
+                try:
+                    for fb, _depth in reversed(saved_f):
+                        for s in fb:
+                            lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
+                finally:
+                    self._finally_stack = saved_f
+                lines.append(f"{pad}return Ok({ret_tmp});")
+                return lines
+            if stmt.value is None:
+                return [f"{pad}return Ok(());"]
+            val_code = self._emit_expr(stmt.value, checked=checked)
+            if not isinstance(stmt.value, TupleLitExpr):
+                val_code = _strip_outer_parens(val_code)
+            return [f"{pad}return Ok({val_code});"]
+
+        if isinstance(stmt, BreakStmt):
+            lines = []
+            active_f = [
+                (fb, d) for fb, d in self._finally_stack if d == self._loop_depth
+            ]
+            if active_f:
+                saved_f = self._finally_stack
+                self._finally_stack = [e for e in saved_f if e[1] != self._loop_depth]
+                try:
+                    for fb, _d in reversed(active_f):
+                        for s in fb:
+                            lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
+                finally:
+                    self._finally_stack = saved_f
+            if self._loop_break_flag is not None:
+                lines.append(f"{pad}{self._loop_break_flag} = true;")
+            if self._loop_label is not None:
+                lines.append(f"{pad}break '{self._loop_label};")
+            else:
+                lines.append(f"{pad}break;")
+            return lines
+
+        if isinstance(stmt, ContinueStmt):
+            lines = []
+            active_f = [
+                (fb, d) for fb, d in self._finally_stack if d == self._loop_depth
+            ]
+            if active_f:
+                saved_f = self._finally_stack
+                self._finally_stack = [e for e in saved_f if e[1] != self._loop_depth]
+                try:
+                    for fb, _d in reversed(active_f):
+                        for s in fb:
+                            lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
+                finally:
+                    self._finally_stack = saved_f
+            if self._loop_label is not None:
+                lines.append(f"{pad}continue '{self._loop_label};")
+            else:
+                lines.append(f"{pad}continue;")
+            return lines
+
+        if isinstance(stmt, PassStmt):
+            return []
+
+        if isinstance(stmt, ExprStmt):
+            if isinstance(stmt.value, MethodCallExpr) and stmt.value.ty == Type.VOID:
+                return [f"{pad}{self._emit_method_call(stmt.value, checked=checked)};"]
+            expr_code = self._emit_expr(stmt.value, checked=checked)
+            return [f"{pad}let _ = {expr_code};"]
+
+        raise AssertionError(f"Unhandled statement node: {stmt!r}")
+
+    def _stmts_always_exit(self, stmts: tuple[Stmt, ...]) -> bool:
+        for s in stmts:
+            if isinstance(s, (ReturnStmt, BreakStmt, ContinueStmt, RaiseStmt)):
+                return True
+            if isinstance(s, IfStmt):
+                if (
+                    s.orelse
+                    and self._stmts_always_exit(s.body)
+                    and self._stmts_always_exit(s.orelse)
+                ):
+                    return True
+            if isinstance(s, TryStmt):
+                if (
+                    self._stmts_always_exit(s.body)
+                    and s.handlers
+                    and all(self._stmts_always_exit(h.body) for h in s.handlers)
+                ):
+                    return True
+        return False
+
+    def _emit_try(self, stmt: TryStmt, *, indent: int, checked: bool) -> list[str]:
+        pad = " " * indent
+        has_fin = bool(stmt.finalbody)
+        outer_label = self._try_label
+        fin_label = self._next_tmp("fin") if has_fin else None
+        fin_res = self._next_tmp("fin_res") if has_fin else None
+        label = self._next_tmp("try")
+        res_var = self._next_tmp("try_res")
+        body_exits = self._stmts_always_exit(stmt.body)
+        orelse_exits = bool(stmt.orelse) and self._stmts_always_exit(stmt.orelse)
+        normal_exits = body_exits or orelse_exits
+        lines: list[str] = []
+        inner_indent = indent
+        if has_fin:
+            assert fin_label is not None
+            assert fin_res is not None
+            lines.append(f"{pad}let {fin_res}: Result<(), CoreError> = '{fin_label}: {{")
+            inner_indent = indent + 4
+        ipad = " " * inner_indent
+        lines.append(f"{ipad}let {res_var}: Result<(), CoreError> = '{label}: {{")
+
+        self._try_label = label
+        if has_fin:
+            self._finally_stack.append((stmt.finalbody, self._loop_depth))
+        try:
+            for s in stmt.body:
+                lines.extend(self._emit_stmt(s, indent=inner_indent + 4, checked=checked))
+        finally:
+            self._try_label = fin_label if has_fin else outer_label
+        if stmt.orelse and not body_exits:
+            for s in stmt.orelse:
+                lines.extend(self._emit_stmt(s, indent=inner_indent + 4, checked=checked))
+        if not normal_exits:
+            lines.append(f"{ipad}    Ok(())")
+        lines.append(f"{ipad}}};")
+
+        lines.append(f"{ipad}match {res_var} {{")
+        lines.append(f"{ipad}    Ok(()) => {{}}")
+
+        has_catch_all = False
+        for h in stmt.handlers:
+            pat = self._matching_patterns(h.exc_names)
+            if pat == "_":
+                has_catch_all = True
+            err_bind = self._next_tmp("exc")
+            if pat == "_":
+                arm_pat = f"Err({err_bind})"
+            elif " | " in pat:
+                arm_pat = f"Err({err_bind} @ ({pat}))"
+            else:
+                arm_pat = f"Err({err_bind} @ {pat})"
+            lines.append(f"{ipad}    {arm_pat} => {{")
+            if h.bind_name is not None:
+                self._uses_error_message = True
+                lines.append(
+                    f"{ipad}        let {_rust_ident(h.bind_name)}: String = {err_bind}.message();"
+                )
+            else:
+                lines.append(f"{ipad}        let _ = &{err_bind};")
+            prev_exc = self._active_exc_var
+            self._active_exc_var = err_bind
+            try:
+                for s in h.body:
+                    lines.extend(self._emit_stmt(s, indent=inner_indent + 8, checked=checked))
+            finally:
+                self._active_exc_var = prev_exc
+            lines.append(f"{ipad}    }}")
+
+        if not has_catch_all:
+            uncaught = self._next_tmp("uncaught")
+            lines.append(f"{ipad}    Err({uncaught}) => {{")
+            re_lines = self._raise_err_expr(
+                uncaught, pad=ipad + "        ", indent=inner_indent + 8, checked=checked
+            )
+            lines.extend(re_lines)
+            lines.append(f"{ipad}    }}")
+
+        lines.append(f"{ipad}}};")
+
+        self._try_label = outer_label
+        if has_fin:
+            assert fin_res is not None
+            self._finally_stack.pop()
+            lines.append(f"{ipad}Ok(())")
+            lines.append(f"{pad}}};")
+            for s in stmt.finalbody:
+                lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
+            err_fin = self._next_tmp("fin_err")
+            lines.append(f"{pad}if let Err({err_fin}) = {fin_res} {{")
+            lines.extend(
+                self._raise_err_expr(err_fin, pad=pad + "    ", indent=indent + 4, checked=checked)
+            )
+            lines.append(f"{pad}}}")
+
+        normal_exits = body_exits or (bool(stmt.orelse) and self._stmts_always_exit(stmt.orelse))
+        if normal_exits and (
+            not stmt.handlers or all(self._stmts_always_exit(h.body) for h in stmt.handlers)
+        ):
+            lines.append(f"{pad}unreachable!();")
+
+        return lines
+
+    def _loop_needs_label(self, stmts: tuple[Stmt, ...], *, in_try: bool = False) -> bool:
+        for s in stmts:
+            if isinstance(s, (BreakStmt, ContinueStmt)) and in_try:
+                return True
+            if isinstance(s, IfStmt):
+                if self._loop_needs_label(s.body, in_try=in_try) or self._loop_needs_label(
+                    s.orelse, in_try=in_try
+                ):
+                    return True
+            elif isinstance(s, TryStmt):
+                if (
+                    self._loop_needs_label(s.body, in_try=True)
+                    or self._loop_needs_label(s.orelse, in_try=True)
+                    or any(self._loop_needs_label(h.body, in_try=True) for h in s.handlers)
+                    or self._loop_needs_label(s.finalbody, in_try=in_try)
+                ):
+                    return True
+        return False
+
+    def _emit_loop_with_orelse(
+        self,
+        header: str,
+        body: tuple[Stmt, ...],
+        orelse: tuple[Stmt, ...],
+        *,
+        indent: int,
+        checked: bool,
+        body_prefix: list[str] | None = None,
+    ) -> list[str]:
+        pad = " " * indent
+        lines: list[str] = []
+        flag: str | None = None
+        if orelse:
+            flag = self._next_tmp("broke")
+            lines.append(f"{pad}let mut {flag}: bool = false;")
+        loop_lbl = self._next_tmp("loop") if self._loop_needs_label(body) else None
+        if loop_lbl is not None:
+            lines.append(f"{pad}'{loop_lbl}: {header.lstrip()}")
+        else:
+            lines.append(header)
+        if body_prefix:
+            lines.extend(body_prefix)
+        prev_flag = self._loop_break_flag
+        prev_lbl = self._loop_label
+        self._loop_break_flag = flag
+        self._loop_label = loop_lbl
+        self._loop_depth += 1
+        try:
+            for s in body:
+                lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
+        finally:
+            self._loop_depth -= 1
+            self._loop_label = prev_lbl
+            self._loop_break_flag = prev_flag
+        lines.append(f"{pad}}}")
+        if orelse and flag is not None:
+            lines.append(f"{pad}if !{flag} {{")
+            for s in orelse:
+                lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
+            lines.append(f"{pad}}}")
+        return lines

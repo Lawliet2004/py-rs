@@ -60,16 +60,41 @@ def get_cache_paths(cache_dir: str | Path | None = None) -> CachePaths:
     )
 
 
+def _runtime_content_hash() -> str:
+    """Hash runtime crate sources so edits invalidate cached compiled modules."""
+    repo_root = find_repo_root()
+    if repo_root is None:
+        return "none"
+    h = hashlib.sha256()
+    rt_root = repo_root / "runtime"
+    for rel in (
+        "pyrs_rt/Cargo.toml",
+        "pyrs_rt/src/lib.rs",
+        "pyrs_rt_core/Cargo.toml",
+        "pyrs_rt_core/src/lib.rs",
+    ):
+        p = rt_root / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
 def compute_cache_key(
     module_ast: ast.Module,
     *,
     checked_overflow: bool,
     rustc_version: str,
     profile: str = "release",
+    use_runtime_crate: bool = False,
+    source_locations: bool = False,
+    compat_mode: str = "strict",
 ) -> str:
-    """Hash normalized AST plus toolchain/ABI identity into a deterministic cache key."""
+    """Hash normalized AST plus toolchain/ABI/runtime identity into a deterministic cache key."""
     normalized_ast = ast.dump(module_ast, include_attributes=False)
     py_abi = sys.implementation.cache_tag or f"py{sys.version_info.major}{sys.version_info.minor}"
+    rt_hash = _runtime_content_hash() if use_runtime_crate else "inline"
     payload = "\0".join(
         [
             f"compiler={COMPILER_VERSION}",
@@ -78,6 +103,10 @@ def compute_cache_key(
             f"platform={sys.platform}-{platform.machine()}",
             f"profile={profile}",
             f"checked_overflow={int(checked_overflow)}",
+            f"use_runtime_crate={int(use_runtime_crate)}",
+            f"rt_hash={rt_hash}",
+            f"source_locations={int(source_locations)}",
+            f"compat_mode={compat_mode}",
             f"ast={normalized_ast}",
         ]
     )

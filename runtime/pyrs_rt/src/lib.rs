@@ -538,10 +538,19 @@ pub fn py_math_log10(x: f64) -> Result<f64, CoreError> {
     Ok(x.log10())
 }
 
+#[inline]
+pub fn py_arr_dim(n: i64) -> Result<usize, CoreError> {
+    if n < 0 {
+        return Err(CoreError::Value("negative dimensions are not allowed".to_string()));
+    }
+    Ok(n as usize)
+}
+
 pub struct PyRange {
     current: i64,
     stop: i64,
     step: i64,
+    done: bool,
 }
 
 impl PyRange {
@@ -550,7 +559,7 @@ impl PyRange {
         if step == 0 {
             return Err(CoreError::Value("range() arg 3 must not be zero".to_string()));
         }
-        Ok(Self { current: start, stop, step })
+        Ok(Self { current: start, stop, step, done: false })
     }
 }
 
@@ -559,14 +568,48 @@ impl Iterator for PyRange {
 
     #[inline]
     fn next(&mut self) -> Option<i64> {
+        if self.done {
+            return None;
+        }
         if (self.step > 0 && self.current < self.stop)
             || (self.step < 0 && self.current > self.stop)
         {
             let val = self.current;
-            self.current = self.current.wrapping_add(self.step);
+            match self.current.checked_add(self.step) {
+                Some(next_val) => self.current = next_val,
+                None => self.done = true,
+            }
             Some(val)
         } else {
+            self.done = true;
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pyrange_does_not_overflow_near_max() {
+        let mut r = PyRange::new(i64::MAX - 2, i64::MAX, 5).unwrap();
+        assert_eq!(r.next(), Some(i64::MAX - 2));
+        assert_eq!(r.next(), None);
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn pyrange_does_not_underflow_near_min() {
+        let mut r = PyRange::new(i64::MIN + 2, i64::MIN, -5).unwrap();
+        assert_eq!(r.next(), Some(i64::MIN + 2));
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn arr_dim_rejects_negative() {
+        assert!(matches!(py_arr_dim(-1), Err(CoreError::Value(_))));
+        assert_eq!(py_arr_dim(0), Ok(0));
+        assert_eq!(py_arr_dim(8), Ok(8));
     }
 }

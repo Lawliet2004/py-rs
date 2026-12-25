@@ -31,7 +31,8 @@ def _render_maturin_pyproject(module_name: str, *, uses_numpy: bool) -> str:
         f"{deps}"
         "\n"
         "[tool.maturin]\n"
-        f'module-name = "{module_name}"\n'
+        f'module-name = "{module_name}.{module_name}"\n'
+        'python-source = "python"\n'
     )
 
 
@@ -61,6 +62,14 @@ def eject_crate(
     )
     (src_dir / "lib.rs").write_text(rust_src, encoding="utf-8")
     (out / f"{module_ir.name}.pyi").write_text(stub_src, encoding="utf-8")
+    pkg_dir = out / "python" / module_ir.name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text(
+        f"from .{module_ir.name} import *  # noqa: F403\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "__init__.pyi").write_text(stub_src, encoding="utf-8")
+    (pkg_dir / "py.typed").write_text("", encoding="utf-8")
     _write_template_lockfile(out, module_ir.name)
     return out
 

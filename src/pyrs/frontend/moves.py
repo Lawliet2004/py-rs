@@ -485,6 +485,8 @@ def _check_function_moves(
             check_expr(expr.iterable, cur, consumed=False)
             if expr.reverse is not None:
                 check_expr(expr.reverse, cur, consumed=False)
+            if expr.key_body is not None:
+                check_expr(expr.key_body, cur, consumed=False)
             return
         if isinstance(expr, GenReduceExpr):
             check_expr(expr.iterable, cur, consumed=False)
@@ -591,6 +593,38 @@ def _check_function_moves(
                     check_expr(a, cur, consumed=True)
                 return
             callee_modes = modes[callee.name]
+            mut_borrowed: dict[str, int | None] = {}
+            imm_borrowed: set[str] = set()
+            for a, p in zip(expr.args, callee.params, strict=True):
+                pm = callee_modes[p.name]
+                if pm == ParamMode.BORROW_MUT and isinstance(a, VarExpr):
+                    if a.name in mut_borrowed or a.name in imm_borrowed:
+                        actual_line = (
+                            (a.lineno + parsed.line_offset) if a.lineno is not None else None
+                        )
+                        raise PyrsCompileError(
+                            f"Cannot pass '{a.name}' as mutable argument more than once "
+                            f"to '{callee.name}()'",
+                            filename=parsed.filename,
+                            lineno=actual_line,
+                            source_line=_source_line(parsed, a.lineno),
+                            hint="Copy one argument with '.copy()' or restructure the call",
+                        )
+                    mut_borrowed[a.name] = a.lineno
+                elif pm == ParamMode.BORROW and isinstance(a, VarExpr):
+                    if a.name in mut_borrowed:
+                        actual_line = (
+                            (a.lineno + parsed.line_offset) if a.lineno is not None else None
+                        )
+                        raise PyrsCompileError(
+                            f"Cannot borrow '{a.name}' while it is also mutably borrowed "
+                            f"in call to '{callee.name}()'",
+                            filename=parsed.filename,
+                            lineno=actual_line,
+                            source_line=_source_line(parsed, a.lineno),
+                            hint="Copy one argument with '.copy()' or restructure the call",
+                        )
+                    imm_borrowed.add(a.name)
             for a, p in zip(expr.args, callee.params, strict=True):
                 pm = callee_modes[p.name]
                 if pm == ParamMode.BORROW:
@@ -700,7 +734,8 @@ def _check_function_moves(
                     for k, v in loop_state.items():
                         if k in cur and v is not None:
                             cur[k] = v
-                updated.append(replace(stmt, body=new_body))
+                new_else = check_stmts(stmt.orelse, cur) if stmt.orelse else ()
+                updated.append(replace(stmt, body=new_body, orelse=new_else))
             elif isinstance(stmt, ForRangeStmt):
                 check_expr(stmt.start, cur, consumed=False)
                 check_expr(stmt.stop, cur, consumed=False)
@@ -713,7 +748,8 @@ def _check_function_moves(
                     for k, v in loop_state.items():
                         if k in cur and v is not None:
                             cur[k] = v
-                updated.append(replace(stmt, body=new_body))
+                new_else = check_stmts(stmt.orelse, cur) if stmt.orelse else ()
+                updated.append(replace(stmt, body=new_body, orelse=new_else))
             elif isinstance(stmt, ForEachStmt):
                 check_expr(stmt.iterable, cur, consumed=False)
                 loop_state = dict(cur)
@@ -728,7 +764,8 @@ def _check_function_moves(
                     for k, v in loop_state.items():
                         if k in cur and v is not None:
                             cur[k] = v
-                updated.append(replace(stmt, body=new_body))
+                new_else = check_stmts(stmt.orelse, cur) if stmt.orelse else ()
+                updated.append(replace(stmt, body=new_body, orelse=new_else))
             elif isinstance(stmt, ForDictItemsStmt):
                 check_expr(stmt.dict_expr, cur, consumed=False)
                 loop_state = dict(cur)
@@ -747,7 +784,8 @@ def _check_function_moves(
                     for k, v in loop_state.items():
                         if k in cur and v is not None:
                             cur[k] = v
-                updated.append(replace(stmt, body=new_body))
+                new_else = check_stmts(stmt.orelse, cur) if stmt.orelse else ()
+                updated.append(replace(stmt, body=new_body, orelse=new_else))
             elif isinstance(stmt, ForEnumerateStmt):
                 check_expr(stmt.iterable, cur, consumed=False)
                 if stmt.start is not None:
@@ -798,11 +836,37 @@ def _check_function_moves(
                 body_state = dict(cur)
                 new_body = check_stmts(stmt.body, body_state)
                 new_handlers = []
+                branch_states: list[dict[str, int | None]] = []
+                if not _stmt_always_exits(new_body):
+                    orelse_state = dict(body_state)
+                    new_orelse = check_stmts(stmt.orelse, orelse_state) if stmt.orelse else ()
+                    if not _stmt_always_exits(new_orelse):
+                        branch_states.append(orelse_state)
+                else:
+                    new_orelse = stmt.orelse
                 for h in stmt.handlers:
                     h_state = dict(cur)
                     new_h_body = check_stmts(h.body, h_state)
                     new_handlers.append(replace(h, body=new_h_body))
-                new_orelse = check_stmts(stmt.orelse, dict(body_state)) if stmt.orelse else ()
+                    if not _stmt_always_exits(new_h_body):
+                        branch_states.append(h_state)
+                if branch_states:
+                    merged: dict[str, int | None] = {}
+                    all_keys: set[str] = set()
+                    for bs in branch_states:
+                        all_keys |= bs.keys()
+                    for k in all_keys:
+                        moved_line = next(
+                            (bs[k] for bs in branch_states if bs.get(k) is not None), None
+                        )
+                        merged[k] = moved_line
+                    cur.clear()
+                    cur.update(merged)
+                else:
+                    # Also conservatively reflect body moves if no normal branch info remains
+                    for k, v in body_state.items():
+                        if k in cur and v is not None:
+                            cur[k] = v
                 new_final = check_stmts(stmt.finalbody, cur) if stmt.finalbody else ()
                 updated.append(
                     replace(
@@ -927,4 +991,27 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
         updated_body = _apply_extra_mut(checked_fn.body, extra_mut)
         new_funcs.append(replace(checked_fn, params=updated_params, body=updated_body))
 
-    return replace(module, functions=tuple(new_funcs))
+    new_classes = []
+    for cls in module.classes:
+        new_methods = []
+        for m in cls.methods:
+            synth_fn = FunctionIR(
+                name=f"{cls.name}.{m.name}",
+                params=m.params,
+                return_ty=m.return_ty,
+                body=m.body,
+                checked_overflow=m.checked_overflow,
+                is_private=True,
+            )
+            checked_m, extra_mut = _check_function_moves(
+                synth_fn, modes, func_map, parsed, mut_class_methods
+            )
+            updated_params = tuple(
+                ParamIR(name=p.name, ty=p.ty, is_mut=(p.is_mut or p.name in extra_mut), mode=p.mode)
+                for p in checked_m.params
+            )
+            updated_body = _apply_extra_mut(checked_m.body, extra_mut)
+            new_methods.append(replace(m, params=updated_params, body=updated_body))
+        new_classes.append(replace(cls, methods=tuple(new_methods)))
+
+    return replace(module, functions=tuple(new_funcs), classes=tuple(new_classes))

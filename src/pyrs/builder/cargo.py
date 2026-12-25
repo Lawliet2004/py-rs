@@ -19,6 +19,11 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 from pyrs.builder.cache import CachePaths, find_repo_root, get_cache_paths
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError
@@ -157,11 +162,17 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
     with open(lock_path, "a+", encoding="utf-8") as fh:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
         try:
             yield
         finally:
             if fcntl is not None:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _no_build_mode() -> bool:
@@ -182,7 +193,7 @@ def compile_module_ir(
     paths: CachePaths = get_cache_paths(cache_dir)
     paths.ensure_dirs()
 
-    rt_path = _find_runtime_crate() if not module_ir.uses_numpy else None
+    rt_path = _find_runtime_crate()
     use_rt = rt_path is not None
     rust_source = emit_module(
         module_ir,

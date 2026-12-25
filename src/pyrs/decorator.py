@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, overload
 
 from pyrs.builder.cache import compute_cache_key
-from pyrs.builder.cargo import CompiledArtifact, compile_module_ir, get_rustc_version
+from pyrs.builder.cargo import (
+    CompiledArtifact,
+    _find_runtime_crate,
+    compile_module_ir,
+    get_rustc_version,
+)
 from pyrs.builder.loader import load_extension
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError, PyrsCompileError
@@ -75,6 +80,8 @@ def build_file(
         checked_overflow=effective_checked,
         rustc_version=rustc_ver,
         profile="release" if release else "debug",
+        use_runtime_crate=_find_runtime_crate() is not None,
+        source_locations=_env_source_locations(),
     )
     # Include module_name in the key so building the same file under different names stays distinct.
     scoped_key = f"{mod_name}_{cache_key[:24]}"
@@ -109,9 +116,9 @@ def _compile_decorated(
             checked_overflow=checked_overflow,
             rustc_version=rustc_ver,
             profile="release" if release else "debug",
+            use_runtime_crate=_find_runtime_crate() is not None,
+            source_locations=effective_loc,
         )
-        if effective_loc:
-            cache_key = f"{cache_key}_loc"
         module_name = f"pyrs_fn_{cache_key[:16]}"
         module_ir = lower_module(parsed, module_name=module_name, checked_overflow=checked_overflow)
         artifact = compile_module_ir(
