@@ -18,6 +18,7 @@ from pyrs.ir import (
     ConstExpr,
     ContinueStmt,
     DeclLocalStmt,
+    DelSubscriptStmt,
     DictType,
     ExprStmt,
     FieldAccessExpr,
@@ -122,6 +123,27 @@ class _StmtsMixin:
             return [
                 f"{pad}let {tmp_val} = {val_code};",
                 f"{pad}({elem_ref}).{fname} = {tmp_val};",
+            ]
+
+        if isinstance(stmt, DelSubscriptStmt):
+            mut_ref = self._emit_mut_ref_var(stmt.target)
+            if isinstance(stmt.container_ty, ListType):
+                helper = self._use_helper("py_list_pop_at")
+                idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
+                return [f"{pad}let _ = {self._prop(f'{helper}({mut_ref}, {idx_code})')};"]
+            self._uses_key_error = True
+            ident = _rust_ident(stmt.target)
+            k_ref = self._emit_ref_expr(stmt.index, checked=checked)
+            err_stmt = self._raise_err_expr(
+                'CoreError::Key("key not found".to_string())',
+                pad=pad + "    ",
+                indent=indent + 4,
+                checked=checked,
+            )
+            return [
+                f"{pad}if {ident}.remove({k_ref}).is_none() {{",
+                *err_stmt,
+                f"{pad}}}",
             ]
 
         if isinstance(stmt, IndexAssignStmt):

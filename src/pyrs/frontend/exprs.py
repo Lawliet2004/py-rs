@@ -466,16 +466,15 @@ class _ExprsMixin:
     def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> IndexExpr | SliceExpr:
         container = self._lower_expr(node.value, cur_init)
 
-        # Slicing: xs[start:stop] or s[start:stop]
+        # Slicing: xs[start:stop:step] or s[start:stop:step]
         if isinstance(node.slice, ast.Slice):
-            if node.slice.step is not None:
-                raise self._err(node.slice.step, "Slice step is not supported yet")
             if not isinstance(container.ty, ListType) and container.ty != Type.STR:
                 raise self._err(
                     node, f"Slicing is only supported on list and str, got '{container.ty}'"
                 )
             start_ir: Expr | None = None
             stop_ir: Expr | None = None
+            step_ir: Expr | None = None
             if node.slice.lower is not None:
                 start_ir = self._lower_expr(node.slice.lower, cur_init)
                 if start_ir.ty != Type.INT:
@@ -488,7 +487,15 @@ class _ExprsMixin:
                     raise self._err(
                         node.slice.upper, f"Slice stop must be 'int', got '{stop_ir.ty}'"
                     )
-            return SliceExpr(value=container, start=start_ir, stop=stop_ir, ty=container.ty)
+            if node.slice.step is not None:
+                step_ir = self._lower_expr(node.slice.step, cur_init)
+                if step_ir.ty != Type.INT:
+                    raise self._err(
+                        node.slice.step, f"Slice step must be 'int', got '{step_ir.ty}'"
+                    )
+            return SliceExpr(
+                value=container, start=start_ir, stop=stop_ir, ty=container.ty, step=step_ir
+            )
 
         # Indexing
         if isinstance(container.ty, ListType):
@@ -746,10 +753,23 @@ class _ExprsMixin:
     ) -> PyrsType:
         if op == BinOpKind.ADD and left == Type.STR and right == Type.STR:
             return Type.STR
+        if op == BinOpKind.MULT and (
+            (left == Type.STR and right == Type.INT) or (left == Type.INT and right == Type.STR)
+        ):
+            return Type.STR
+        if op == BinOpKind.ADD and isinstance(left, ListType) and left == right:
+            return left
+        if op == BinOpKind.MULT and (
+            (isinstance(left, ListType) and right == Type.INT)
+            or (left == Type.INT and isinstance(right, ListType))
+        ):
+            return left if isinstance(left, ListType) else right
+        if op == BinOpKind.BIT_OR and isinstance(left, DictType) and left == right:
+            return left
         if (
             isinstance(left, SetType)
             and left == right
-            and op in (BinOpKind.BIT_OR, BinOpKind.BIT_AND, BinOpKind.SUB)
+            and op in (BinOpKind.BIT_OR, BinOpKind.BIT_AND, BinOpKind.SUB, BinOpKind.BIT_XOR)
         ):
             return left
         if op in (

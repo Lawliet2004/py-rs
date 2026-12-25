@@ -24,6 +24,7 @@ from pyrs.ir import (
     ConstructExpr,
     ContinueStmt,
     DeclLocalStmt,
+    DelSubscriptStmt,
     DictCompExpr,
     DictLitExpr,
     Expr,
@@ -326,6 +327,10 @@ def _infer_param_modes(
                     changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.index, consumed=False)
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
+            elif isinstance(stmt, DelSubscriptStmt):
+                if stmt.target in modes[fn_name]:
+                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
+                changed |= visit_expr(fn_name, stmt.index, consumed=False)
             elif isinstance(stmt, IndexAssignStmt):
                 if stmt.target in modes[fn_name]:
                     changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
@@ -538,6 +543,8 @@ def _check_function_moves(
                 check_expr(expr.start, cur, consumed=False)
             if expr.stop is not None:
                 check_expr(expr.stop, cur, consumed=False)
+            if expr.step is not None:
+                check_expr(expr.step, cur, consumed=False)
             return
         if isinstance(expr, ArrayAllocExpr):
             for a in expr.args:
@@ -672,6 +679,18 @@ def _check_function_moves(
                     )
                 check_expr(stmt.index, cur, consumed=False)
                 check_expr(stmt.value, cur, consumed=True)
+                updated.append(stmt)
+            elif isinstance(stmt, DelSubscriptStmt):
+                _reject_indexed_mutation(stmt.target)
+                if stmt.target in cur and cur[stmt.target] is not None:
+                    moved_at = cur[stmt.target]
+                    raise _move_error(
+                        parsed,
+                        stmt.target,
+                        None,
+                        moved_at if moved_at and moved_at > 0 else None,
+                    )
+                check_expr(stmt.index, cur, consumed=False)
                 updated.append(stmt)
             elif isinstance(stmt, IndexAssignStmt):
                 _reject_indexed_mutation(stmt.target)

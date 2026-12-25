@@ -397,19 +397,26 @@ pub fn py_float_str(x: f64) -> String {
 
 #[inline]
 pub fn py_str_repr(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
+    out.push(quote);
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             _ => out.push(ch),
         }
     }
-    out.push('\'');
+    out.push(quote);
     out
 }
 
@@ -511,7 +518,381 @@ pub fn py_str_partition(s: &str, sep: &str) -> Result<(String, String, String), 
 
 #[inline]
 pub fn py_str_splitlines(s: &str) -> Vec<String> {
-    s.lines().map(|l| l.to_string()).collect()
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{0085}' | '\u{2028}'
+                | '\u{2029}'
+        );
+        if is_break {
+            out.push(s[start..idx].to_string());
+            if ch == '\r'
+                && let Some(&(_, '\n')) = chars.peek()
+            {
+                let (next_idx, next_ch) = chars.next().unwrap();
+                start = next_idx + next_ch.len_utf8();
+                continue;
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..].to_string());
+    }
+    out
+}
+
+fn _norm_slice_bounds(
+    len: i64,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> Result<(i64, i64, i64), CoreError> {
+    if step == 0 {
+        return Err(CoreError::Value("slice step cannot be zero".to_string()));
+    }
+    let (def_start, def_stop, min_b, max_b) = if step > 0 {
+        (0, len, 0, len)
+    } else {
+        (len - 1, -1, -1, len - 1)
+    };
+    let clamp = |v: i64| -> i64 {
+        let n = if v < 0 { v + len } else { v };
+        n.clamp(min_b, max_b)
+    };
+    Ok((start.map(clamp).unwrap_or(def_start), stop.map(clamp).unwrap_or(def_stop), step))
+}
+
+#[inline]
+pub fn py_list_slice_step<T: Clone>(
+    xs: &[T],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> Result<Vec<T>, CoreError> {
+    let (lo, hi, st) = _norm_slice_bounds(xs.len() as i64, start, stop, step)?;
+    let mut out = Vec::new();
+    let mut i = lo;
+    if st > 0 {
+        while i < hi {
+            out.push(xs[i as usize].clone());
+            match i.checked_add(st) {
+                Some(n) => i = n,
+                None => break,
+            }
+        }
+    } else {
+        while i > hi {
+            out.push(xs[i as usize].clone());
+            match i.checked_add(st) {
+                Some(n) => i = n,
+                None => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+pub fn py_str_slice_step(
+    s: &str,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> Result<String, CoreError> {
+    let chars: Vec<char> = s.chars().collect();
+    let (lo, hi, st) = _norm_slice_bounds(chars.len() as i64, start, stop, step)?;
+    let mut out = String::new();
+    let mut i = lo;
+    if st > 0 {
+        while i < hi {
+            out.push(chars[i as usize]);
+            match i.checked_add(st) {
+                Some(n) => i = n,
+                None => break,
+            }
+        }
+    } else {
+        while i > hi {
+            out.push(chars[i as usize]);
+            match i.checked_add(st) {
+                Some(n) => i = n,
+                None => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+pub fn py_list_remove<T: PartialEq>(xs: &mut Vec<T>, val: &T) -> Result<(), CoreError> {
+    match xs.iter().position(|x| x == val) {
+        Some(idx) => {
+            xs.remove(idx);
+            Ok(())
+        }
+        None => Err(CoreError::Value("list.remove(x): x not in list".to_string())),
+    }
+}
+
+#[inline]
+pub fn py_list_repeat<T: Clone>(xs: &[T], n: i64) -> Vec<T> {
+    if n <= 0 || xs.is_empty() {
+        return Vec::new();
+    }
+    let count = n as usize;
+    let mut out = Vec::with_capacity(xs.len().saturating_mul(count));
+    for _ in 0..count {
+        out.extend_from_slice(xs);
+    }
+    out
+}
+
+#[inline]
+pub fn py_str_repeat(s: &str, n: i64) -> String {
+    if n <= 0 || s.is_empty() {
+        return String::new();
+    }
+    s.repeat(n as usize)
+}
+
+#[inline]
+pub fn py_chr(code: i64) -> Result<String, CoreError> {
+    if !(0..=0x10_FFFF).contains(&code) {
+        return Err(CoreError::Value("chr() arg not in range(0x110000)".to_string()));
+    }
+    char::from_u32(code as u32)
+        .map(|c| c.to_string())
+        .ok_or_else(|| CoreError::Value("chr() arg is a surrogate code point".to_string()))
+}
+
+#[inline]
+pub fn py_ord(s: &str) -> Result<i64, CoreError> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c as i64),
+        _ => Err(CoreError::Type(format!(
+            "ord() expected a character, but string of length {} found",
+            s.chars().count()
+        ))),
+    }
+}
+
+#[inline]
+pub fn py_hex(n: i64) -> String {
+    if n < 0 {
+        format!("-0x{:x}", n.unsigned_abs())
+    } else {
+        format!("0x{n:x}")
+    }
+}
+
+#[inline]
+pub fn py_oct(n: i64) -> String {
+    if n < 0 {
+        format!("-0o{:o}", n.unsigned_abs())
+    } else {
+        format!("0o{n:o}")
+    }
+}
+
+#[inline]
+pub fn py_bin(n: i64) -> String {
+    if n < 0 {
+        format!("-0b{:b}", n.unsigned_abs())
+    } else {
+        format!("0b{n:b}")
+    }
+}
+
+#[inline]
+pub fn py_int_bit_length(n: i64) -> i64 {
+    if n == 0 {
+        0
+    } else {
+        (64 - n.unsigned_abs().leading_zeros()) as i64
+    }
+}
+
+#[inline]
+pub fn py_int_bit_count(n: i64) -> i64 {
+    n.unsigned_abs().count_ones() as i64
+}
+
+#[inline]
+pub fn py_str_isdigit(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_digit()
+                || (c.is_numeric()
+                    && !matches!(
+                        c,
+                        '\u{00bc}'..='\u{00be}'
+                            | '\u{09f4}'..='\u{09f9}'
+                            | '\u{2150}'..='\u{2189}'
+                    ))
+        })
+}
+
+#[inline]
+pub fn py_str_isalnum(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric())
+}
+
+#[inline]
+pub fn py_str_islower(s: &str) -> bool {
+    let mut has_cased = false;
+    for c in s.chars() {
+        if c.is_uppercase() {
+            return false;
+        }
+        if c.is_lowercase() {
+            has_cased = true;
+        }
+    }
+    has_cased
+}
+
+#[inline]
+pub fn py_str_isupper(s: &str) -> bool {
+    let mut has_cased = false;
+    for c in s.chars() {
+        if c.is_lowercase() {
+            return false;
+        }
+        if c.is_uppercase() {
+            has_cased = true;
+        }
+    }
+    has_cased
+}
+
+#[inline]
+pub fn py_str_capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase(),
+    }
+}
+
+#[inline]
+pub fn py_str_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cased = false;
+    for c in s.chars() {
+        if prev_cased {
+            out.extend(c.to_lowercase());
+        } else {
+            out.extend(c.to_uppercase());
+        }
+        prev_cased = c.is_alphabetic();
+    }
+    out
+}
+
+#[inline]
+pub fn py_str_swapcase(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_lowercase() {
+            out.extend(c.to_uppercase());
+        } else if c.is_uppercase() {
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn py_str_center(s: &str, width: i64) -> String {
+    let len = s.chars().count() as i64;
+    if width <= len {
+        return s.to_string();
+    }
+    let total = (width - len) as usize;
+    let left = total / 2;
+    let right = total - left;
+    format!("{}{s}{}", " ".repeat(left), " ".repeat(right))
+}
+
+#[inline]
+pub fn py_str_rfind(s: &str, sub: &str) -> i64 {
+    match s.rfind(sub) {
+        Some(byte_idx) => s[..byte_idx].chars().count() as i64,
+        None => -1,
+    }
+}
+
+#[inline]
+pub fn py_str_index(s: &str, sub: &str) -> Result<i64, CoreError> {
+    let idx = py_str_find(s, sub);
+    if idx < 0 {
+        Err(CoreError::Value("substring not found".to_string()))
+    } else {
+        Ok(idx)
+    }
+}
+
+#[inline]
+pub fn py_str_rindex(s: &str, sub: &str) -> Result<i64, CoreError> {
+    let idx = py_str_rfind(s, sub);
+    if idx < 0 {
+        Err(CoreError::Value("substring not found".to_string()))
+    } else {
+        Ok(idx)
+    }
+}
+
+#[inline]
+pub fn py_str_rpartition(s: &str, sep: &str) -> Result<(String, String, String), CoreError> {
+    if sep.is_empty() {
+        return Err(CoreError::Value("empty separator".to_string()));
+    }
+    match s.rfind(sep) {
+        Some(idx) => Ok((s[..idx].to_string(), sep.to_string(), s[idx + sep.len()..].to_string())),
+        None => Ok((String::new(), String::new(), s.to_string())),
+    }
+}
+
+#[inline]
+pub fn py_str_rsplit(s: &str, sep: &str) -> Result<Vec<String>, CoreError> {
+    if sep.is_empty() {
+        return Err(CoreError::Value("empty separator".to_string()));
+    }
+    let mut parts: Vec<String> = s.rsplit(sep).map(|p| p.to_string()).collect();
+    parts.reverse();
+    Ok(parts)
+}
+
+#[inline]
+pub fn py_set_pop<T: Eq + std::hash::Hash + Clone>(
+    s: &mut std::collections::HashSet<T>,
+) -> Result<T, CoreError> {
+    let val = s
+        .iter()
+        .next()
+        .cloned()
+        .ok_or_else(|| CoreError::Key("pop from an empty set".to_string()))?;
+    s.remove(&val);
+    Ok(val)
+}
+
+#[inline]
+pub fn py_dict_merge<K: Eq + std::hash::Hash + Clone, V: Clone>(
+    a: &std::collections::HashMap<K, V>,
+    b: &std::collections::HashMap<K, V>,
+) -> std::collections::HashMap<K, V> {
+    let mut out = a.clone();
+    for (k, v) in b {
+        out.insert(k.clone(), v.clone());
+    }
+    out
 }
 
 #[inline]
@@ -611,5 +992,37 @@ mod tests {
         assert!(matches!(py_arr_dim(-1), Err(CoreError::Value(_))));
         assert_eq!(py_arr_dim(0), Ok(0));
         assert_eq!(py_arr_dim(8), Ok(8));
+    }
+
+    #[test]
+    fn slice_step_matches_cpython() {
+        let xs = vec![0, 1, 2, 3, 4];
+        assert_eq!(py_list_slice_step(&xs, None, None, -1).unwrap(), vec![4, 3, 2, 1, 0]);
+        assert_eq!(py_list_slice_step(&xs, None, None, 2).unwrap(), vec![0, 2, 4]);
+        assert_eq!(py_list_slice_step(&xs, Some(3), Some(0), -1).unwrap(), vec![3, 2, 1]);
+        assert!(matches!(py_list_slice_step(&xs, None, None, 0), Err(CoreError::Value(_))));
+        assert_eq!(py_str_slice_step("héllo", None, None, -1).unwrap(), "olléh");
+    }
+
+    #[test]
+    fn str_and_int_builtins_match_cpython() {
+        assert_eq!(py_str_repr("a'b"), "\"a'b\"");
+        assert_eq!(py_str_repr("a\x00b\n"), "'a\\x00b\\n'");
+        assert_eq!(py_str_splitlines("a\rb\r\nc\x0bd\u{2028}e"), vec!["a", "b", "c", "d", "e"]);
+        assert_eq!(py_chr(65).unwrap(), "A");
+        assert!(py_chr(-1).is_err());
+        assert_eq!(py_ord("é").unwrap(), 0xe9);
+        assert!(py_ord("ab").is_err());
+        assert_eq!(py_hex(-255), "-0xff");
+        assert_eq!(py_oct(8), "0o10");
+        assert_eq!(py_bin(-5), "-0b101");
+        assert_eq!(py_int_bit_length(0), 0);
+        assert_eq!(py_int_bit_length(-37), 6);
+        assert_eq!(py_int_bit_count(-7), 3);
+        assert_eq!(py_str_title("hello world"), "Hello World");
+        assert_eq!(py_str_center("ab", 5), " ab  ");
+        assert!(py_str_isdigit("²3"));
+        assert!(!py_str_isdigit("½"));
+        assert_eq!(py_str_rpartition("a/b/c", "/").unwrap(), ("a/b".into(), "/".into(), "c".into()));
     }
 }

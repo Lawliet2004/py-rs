@@ -295,6 +295,7 @@ class _BuiltinsMixin:
         if name in self.module_sigs and name not in {
             "len", "int", "float", "str", "bool", "abs", "round", "divmod", "pow",
             "sum", "any", "all", "min", "max", "sorted", "set", "isinstance",
+            "ord", "chr", "hex", "oct", "bin", "repr", "list", "dict",
         }:
             callee = self.module_sigs[name]
             if len(node.args) != len(callee.params):
@@ -329,23 +330,63 @@ class _BuiltinsMixin:
                 )
             return CallExpr("len", args, Type.INT, is_builtin=True)
         if name == "int":
+            if len(args) == 0:
+                return CallExpr("int", (), Type.INT, is_builtin=True)
             if len(args) == 1 and args[0].ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
                 return CallExpr("int", args, Type.INT, is_builtin=True)
             if len(args) == 2 and args[0].ty == Type.STR and args[1].ty == Type.INT:
                 return CallExpr("int", args, Type.INT, is_builtin=True)
-            raise self._err(node, "int() expects (int|float|bool|str) or (str, base)")
+            raise self._err(node, "int() expects (), (int|float|bool|str), or (str, base)")
         if name == "float":
+            if len(args) == 0:
+                return CallExpr("float", (), Type.FLOAT, is_builtin=True)
             if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
                 raise self._err(node, "float() expects 1 argument of type int, float, bool, or str")
             return CallExpr("float", args, Type.FLOAT, is_builtin=True)
         if name == "str":
+            if len(args) == 0:
+                return CallExpr("str", (), Type.STR, is_builtin=True)
             if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
                 raise self._err(node, "str() expects 1 argument of type int, float, bool, or str")
             return CallExpr("str", args, Type.STR, is_builtin=True)
         if name == "bool":
+            if len(args) == 0:
+                return CallExpr("bool", (), Type.BOOL, is_builtin=True)
             if len(args) != 1 or args[0].ty == Type.VOID:
                 raise self._err(node, "bool() expects 1 non-None argument")
             return CallExpr("bool", args, Type.BOOL, is_builtin=True)
+        if name == "list":
+            if len(args) == 0:
+                if isinstance(expected_ty, ListType):
+                    return CallExpr("list", (), expected_ty, is_builtin=True)
+                raise self._err(node, "Empty list() requires an explicit type annotation")
+            if len(args) == 1 and isinstance(args[0].ty, (ListType, SetType)):
+                return CallExpr("list", args, ListType(args[0].ty.elem), is_builtin=True)
+            raise self._err(node, "list() expects 0 arguments or a list/set")
+        if name == "dict":
+            if len(args) == 0:
+                if isinstance(expected_ty, DictType):
+                    return CallExpr("dict", (), expected_ty, is_builtin=True)
+                raise self._err(node, "Empty dict() requires an explicit type annotation")
+            if len(args) == 1 and isinstance(args[0].ty, DictType):
+                return CallExpr("dict", args, args[0].ty, is_builtin=True)
+            raise self._err(node, "dict() expects 0 arguments or a dict")
+        if name == "ord":
+            if len(args) != 1 or args[0].ty != Type.STR:
+                raise self._err(node, "ord() expects 1 str argument")
+            return CallExpr("ord", args, Type.INT, is_builtin=True)
+        if name == "chr":
+            if len(args) != 1 or args[0].ty != Type.INT:
+                raise self._err(node, "chr() expects 1 int argument")
+            return CallExpr("chr", args, Type.STR, is_builtin=True)
+        if name in ("hex", "oct", "bin"):
+            if len(args) != 1 or args[0].ty != Type.INT:
+                raise self._err(node, f"{name}() expects 1 int argument")
+            return CallExpr(name, args, Type.STR, is_builtin=True)
+        if name == "repr":
+            if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
+                raise self._err(node, "repr() expects 1 primitive argument (int, float, bool, str)")
+            return CallExpr("repr", args, Type.STR, is_builtin=True)
         if name == "abs":
             if len(args) != 1 or not args[0].ty.is_numeric:
                 raise self._err(node, "abs() expects 1 numeric argument (int or float)")
@@ -419,7 +460,9 @@ class _BuiltinsMixin:
             if len(args) >= 2 and all(a.ty.is_numeric for a in args):
                 out_ty = Type.INT if all(a.ty == Type.INT for a in args) else Type.FLOAT
                 return CallExpr(name, args, out_ty, is_builtin=True)
-            raise self._err(node, f"{name}() expects a list/set or 2+ numeric arguments")
+            if len(args) >= 2 and all(a.ty == Type.STR for a in args):
+                return CallExpr(name, args, Type.STR, is_builtin=True)
+            raise self._err(node, f"{name}() expects a list/set or 2+ numeric/str arguments")
 
         raise self._err(
             node,

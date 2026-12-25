@@ -479,6 +479,7 @@ class SliceExpr:
     start: Expr | None
     stop: Expr | None
     ty: PyrsType
+    step: Expr | None = None
 
 
 @dataclass(frozen=True)
@@ -897,6 +898,13 @@ class PassStmt:
 
 
 @dataclass(frozen=True)
+class DelSubscriptStmt:
+    target: str
+    index: Expr
+    container_ty: PyrsType
+
+
+@dataclass(frozen=True)
 class ExprStmt:
     value: Expr
 
@@ -907,6 +915,7 @@ Stmt = (
     | FieldAssignStmt
     | IndexFieldAssignStmt
     | IndexAssignStmt
+    | DelSubscriptStmt
     | TupleUnpackStmt
     | AugAssignStmt
     | IfStmt

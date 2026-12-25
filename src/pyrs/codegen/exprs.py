@@ -369,6 +369,18 @@ class _ExprsMixin:
                 else "None"
             )
             ref_val = self._emit_ref_expr(expr.value, checked=checked)
+            if expr.step is not None:
+                step_code = self._emit_expr(expr.step, checked=checked)
+                if isinstance(expr.value.ty, ListType):
+                    helper = self._use_helper("py_list_slice_step")
+                    return self._prop(
+                        f"{helper}({ref_val}, {start_code}, {stop_code}, {step_code})"
+                    )
+                if expr.value.ty == Type.STR:
+                    helper = self._use_helper("py_str_slice_step")
+                    return self._prop(
+                        f"{helper}({ref_val}, {start_code}, {stop_code}, {step_code})"
+                    )
             if isinstance(expr.value.ty, ListType):
                 helper = self._use_helper("py_list_slice")
                 return f"{helper}({ref_val}, {start_code}, {stop_code})"
@@ -434,6 +446,28 @@ class _ExprsMixin:
 
     def _emit_binop(self, expr: BinOpExpr, *, checked: bool) -> str:
         op = expr.op
+        if isinstance(expr.ty, DictType) and op == BinOpKind.BIT_OR:
+            helper = self._use_helper("py_dict_merge")
+            l_ref = self._emit_ref_expr(expr.left, checked=checked)
+            r_ref = self._emit_ref_expr(expr.right, checked=checked)
+            return f"{helper}({l_ref}, {r_ref})"
+        if isinstance(expr.ty, ListType):
+            if op == BinOpKind.ADD:
+                l_ref = self._emit_ref_expr(expr.left, checked=checked)
+                r_ref = self._emit_ref_expr(expr.right, checked=checked)
+                return (
+                    f"{{ let mut __v = (*({l_ref})).clone(); "
+                    f"__v.extend(({r_ref}).iter().cloned()); __v }}"
+                )
+            if op == BinOpKind.MULT:
+                helper = self._use_helper("py_list_repeat")
+                if isinstance(expr.left.ty, ListType):
+                    l_ref = self._emit_ref_expr(expr.left, checked=checked)
+                    n_c = self._emit_expr(expr.right, checked=checked)
+                else:
+                    n_c = self._emit_expr(expr.left, checked=checked)
+                    l_ref = self._emit_ref_expr(expr.right, checked=checked)
+                return f"{helper}({l_ref}, {n_c})"
         if isinstance(expr.ty, SetType):
             l_ref = self._emit_ref_expr(expr.left, checked=checked)
             r_ref = self._emit_ref_expr(expr.right, checked=checked)
@@ -451,10 +485,24 @@ class _ExprsMixin:
                     f"({l_ref}).difference({r_ref}).cloned()"
                     ".collect::<std::collections::HashSet<_>>()"
                 )
+            if op == BinOpKind.BIT_XOR:
+                return (
+                    f"({l_ref}).symmetric_difference({r_ref}).cloned()"
+                    ".collect::<std::collections::HashSet<_>>()"
+                )
         if expr.ty == Type.STR and op == BinOpKind.ADD:
             l_code = self._emit_expr(expr.left, checked=checked)
             r_code = self._emit_expr(expr.right, checked=checked)
             return f'format!("{{}}{{}}", {l_code}, {r_code})'
+        if expr.ty == Type.STR and op == BinOpKind.MULT:
+            helper = self._use_helper("py_str_repeat")
+            if expr.left.ty == Type.STR:
+                s_ref = self._emit_ref_expr(expr.left, checked=checked)
+                n_c = self._emit_expr(expr.right, checked=checked)
+            else:
+                n_c = self._emit_expr(expr.left, checked=checked)
+                s_ref = self._emit_ref_expr(expr.right, checked=checked)
+            return f"{helper}({s_ref}, {n_c})"
 
         if expr.ty == Type.FLOAT:
             l_code = self._as_float(expr.left, checked=checked)

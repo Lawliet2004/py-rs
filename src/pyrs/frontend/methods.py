@@ -49,6 +49,14 @@ class _MethodsMixin:
                 arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
                 self.mutated_vars.add(tname)
                 return MethodCallExpr(receiver=receiver, method="append", args=(arg,), ty=Type.VOID)
+            if method == "remove":
+                if len(node.args) != 1:
+                    raise self._err(node, "list.remove() expects exactly 1 argument")
+                tname = _mut_list_target()
+                arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.elem)
+                arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
+                self.mutated_vars.add(tname)
+                return MethodCallExpr(receiver=receiver, method="remove", args=(arg,), ty=Type.VOID)
             if method == "pop":
                 if len(node.args) > 1:
                     raise self._err(node, "list.pop() expects 0 or 1 int argument")
@@ -149,6 +157,51 @@ class _MethodsMixin:
                 arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
                 self.mutated_vars.add(node.func.value.id)
                 return MethodCallExpr(receiver=receiver, method=method, args=(arg,), ty=Type.VOID)
+            if method == "pop":
+                if len(node.args) != 0:
+                    raise self._err(node, "set.pop() takes no arguments")
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "set.pop() must be called on a named set variable")
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(
+                    receiver=receiver, method="pop", args=(), ty=receiver.ty.elem
+                )
+            if method == "update":
+                if len(node.args) != 1:
+                    raise self._err(node, "set.update() expects 1 set argument")
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "set.update() must be called on a named set variable")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.update() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(
+                    receiver=receiver, method="update", args=(other,), ty=Type.VOID
+                )
+            if method in ("union", "intersection", "difference", "symmetric_difference"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"set.{method}() expects 1 set argument")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                return MethodCallExpr(
+                    receiver=receiver, method=method, args=(other,), ty=receiver.ty
+                )
+            if method in ("issubset", "issuperset", "isdisjoint"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"set.{method}() expects 1 set argument")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                return MethodCallExpr(
+                    receiver=receiver, method=method, args=(other,), ty=Type.BOOL
+                )
             if method == "clear":
                 if len(node.args) != 0:
                     raise self._err(node, "set.clear() takes no arguments")
@@ -168,14 +221,23 @@ class _MethodsMixin:
 
         # str methods
         if receiver.ty == Type.STR:
-            if method in ("strip", "lstrip", "rstrip", "lower", "upper"):
+            if method in (
+                "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "swapcase",
+            ):
                 if len(node.args) != 0:
                     raise self._err(node, f"str.{method}() takes no arguments in py-rs")
                 return MethodCallExpr(receiver=receiver, method=method, args=(), ty=Type.STR)
-            if method in ("isdigit", "isalpha", "isspace"):
+            if method in ("isdigit", "isalpha", "isspace", "isalnum", "islower", "isupper"):
                 if len(node.args) != 0:
                     raise self._err(node, f"str.{method}() takes no arguments")
                 return MethodCallExpr(receiver=receiver, method=method, args=(), ty=Type.BOOL)
+            if method in ("removeprefix", "removesuffix"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"str.{method}() expects 1 str argument")
+                arg = self._lower_expr(node.args[0], cur_init)
+                if arg.ty != Type.STR:
+                    raise self._err(node.args[0], f"str.{method}() expects 'str', got '{arg.ty}'")
+                return MethodCallExpr(receiver=receiver, method=method, args=(arg,), ty=Type.STR)
             if method == "splitlines":
                 if len(node.args) != 0:
                     raise self._err(node, "str.splitlines() takes no arguments in py-rs")
@@ -189,7 +251,7 @@ class _MethodsMixin:
                 if arg.ty != Type.STR:
                     raise self._err(node.args[0], f"str.{method}() expects 'str', got '{arg.ty}'")
                 return MethodCallExpr(receiver=receiver, method=method, args=(arg,), ty=Type.BOOL)
-            if method in ("find", "count"):
+            if method in ("find", "rfind", "index", "rindex", "count"):
                 if len(node.args) != 1:
                     raise self._err(node, f"str.{method}() expects 1 str argument")
                 arg = self._lower_expr(node.args[0], cur_init)
@@ -206,39 +268,39 @@ class _MethodsMixin:
                 return MethodCallExpr(
                     receiver=receiver, method="replace", args=(a0, a1), ty=Type.STR
                 )
-            if method in ("zfill", "ljust", "rjust"):
+            if method in ("zfill", "ljust", "rjust", "center"):
                 if len(node.args) != 1:
                     raise self._err(node, f"str.{method}() expects 1 int width argument")
                 w = self._lower_expr(node.args[0], cur_init)
                 if w.ty != Type.INT:
                     raise self._err(node.args[0], f"str.{method}() width must be 'int'")
                 return MethodCallExpr(receiver=receiver, method=method, args=(w,), ty=Type.STR)
-            if method == "partition":
+            if method in ("partition", "rpartition"):
                 if len(node.args) != 1:
-                    raise self._err(node, "str.partition() expects 1 str separator")
+                    raise self._err(node, f"str.{method}() expects 1 str separator")
                 sep = self._lower_expr(node.args[0], cur_init)
                 if sep.ty != Type.STR:
-                    raise self._err(node.args[0], "str.partition() separator must be 'str'")
+                    raise self._err(node.args[0], f"str.{method}() separator must be 'str'")
                 return MethodCallExpr(
                     receiver=receiver,
-                    method="partition",
+                    method=method,
                     args=(sep,),
                     ty=TupleType((Type.STR, Type.STR, Type.STR)),
                 )
-            if method == "split":
+            if method in ("split", "rsplit"):
                 if len(node.args) == 0:
                     return MethodCallExpr(
                         receiver=receiver, method="split_whitespace", args=(), ty=ListType(Type.STR)
                     )
                 if len(node.args) != 1:
-                    raise self._err(node, "str.split() expects 0 or 1 str separator argument")
+                    raise self._err(node, f"str.{method}() expects 0 or 1 str separator argument")
                 arg = self._lower_expr(node.args[0], cur_init)
                 if arg.ty != Type.STR:
                     raise self._err(
-                        node.args[0], f"str.split() separator must be 'str', got '{arg.ty}'"
+                        node.args[0], f"str.{method}() separator must be 'str', got '{arg.ty}'"
                     )
                 return MethodCallExpr(
-                    receiver=receiver, method="split", args=(arg,), ty=ListType(Type.STR)
+                    receiver=receiver, method=method, args=(arg,), ty=ListType(Type.STR)
                 )
             if method == "join":
                 if len(node.args) != 1:
@@ -333,6 +395,51 @@ class _MethodsMixin:
                 return MethodCallExpr(
                     receiver=receiver, method="update", args=(other,), ty=Type.VOID
                 )
+            if method == "pop":
+                if len(node.args) != 0:
+                    raise self._err(node, "set.pop() takes no arguments")
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "set.pop() must be called on a named set variable")
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(
+                    receiver=receiver, method="pop", args=(), ty=receiver.ty.elem
+                )
+            if method == "update":
+                if len(node.args) != 1:
+                    raise self._err(node, "set.update() expects 1 set argument")
+                if not isinstance(node.func.value, ast.Name):
+                    raise self._err(node, "set.update() must be called on a named set variable")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.update() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                self.mutated_vars.add(node.func.value.id)
+                return MethodCallExpr(
+                    receiver=receiver, method="update", args=(other,), ty=Type.VOID
+                )
+            if method in ("union", "intersection", "difference", "symmetric_difference"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"set.{method}() expects 1 set argument")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                return MethodCallExpr(
+                    receiver=receiver, method=method, args=(other,), ty=receiver.ty
+                )
+            if method in ("issubset", "issuperset", "isdisjoint"):
+                if len(node.args) != 1:
+                    raise self._err(node, f"set.{method}() expects 1 set argument")
+                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if other.ty != receiver.ty:
+                    raise self._err(
+                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
+                    )
+                return MethodCallExpr(
+                    receiver=receiver, method=method, args=(other,), ty=Type.BOOL
+                )
             if method == "clear":
                 if len(node.args) != 0:
                     raise self._err(node, "dict.clear() takes no arguments")
@@ -352,6 +459,18 @@ class _MethodsMixin:
                     "clear, copy, items() in for-loops"
                 ),
             )
+
+        # int methods
+        if receiver.ty == Type.INT and method in ("bit_length", "bit_count"):
+            if len(node.args) != 0:
+                raise self._err(node, f"int.{method}() takes no arguments")
+            return MethodCallExpr(receiver=receiver, method=method, args=(), ty=Type.INT)
+
+        # float methods
+        if receiver.ty == Type.FLOAT and method == "is_integer":
+            if len(node.args) != 0:
+                raise self._err(node, "float.is_integer() takes no arguments")
+            return MethodCallExpr(receiver=receiver, method="is_integer", args=(), ty=Type.BOOL)
 
         # User-defined @dataclass instance methods
         if isinstance(receiver.ty, ClassType) and receiver.ty.name in self.module_classes:

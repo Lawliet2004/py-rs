@@ -154,6 +154,8 @@ class _BuiltinsMixin:
             arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
             return f"({arg_ref}).iter().cloned().collect::<std::collections::HashSet<_>>()"
         if name == "int":
+            if not expr.args:
+                return "0_i64"
             arg = expr.args[0]
             if arg.ty == Type.STR:
                 helper = self._use_helper("py_parse_int")
@@ -173,6 +175,8 @@ class _BuiltinsMixin:
             if arg.ty == Type.BOOL:
                 return f"(if {code} {{ 1_i64 }} else {{ 0_i64 }})"
         if name == "float":
+            if not expr.args:
+                return "0.0_f64"
             arg = expr.args[0]
             if arg.ty == Type.STR:
                 helper = self._use_helper("py_parse_float")
@@ -186,6 +190,8 @@ class _BuiltinsMixin:
             if arg.ty == Type.BOOL:
                 return f"(if {code} {{ 1.0_f64 }} else {{ 0.0_f64 }})"
         if name == "str":
+            if not expr.args:
+                return "String::new()"
             arg = expr.args[0]
             code = self._emit_expr(arg, checked=checked)
             if arg.ty == Type.STR:
@@ -198,6 +204,8 @@ class _BuiltinsMixin:
             if arg.ty == Type.BOOL:
                 return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
         if name == "bool":
+            if not expr.args:
+                return "false"
             arg = expr.args[0]
             if arg.ty == Type.STR or isinstance(arg.ty, (ListType, DictType, SetType)):
                 ref_a = self._emit_ref_expr(arg, checked=checked)
@@ -212,6 +220,41 @@ class _BuiltinsMixin:
                 return f"({code} != 0_i64)"
             if arg.ty == Type.FLOAT:
                 return f"({code} != 0.0_f64)"
+        if name == "list":
+            if not expr.args:
+                return "Vec::new()"
+            arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            return f"({arg_ref}).iter().cloned().collect::<Vec<_>>()"
+        if name == "dict":
+            if not expr.args:
+                return "std::collections::HashMap::new()"
+            arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            return f"(*({arg_ref})).clone()"
+        if name == "ord":
+            helper = self._use_helper("py_ord")
+            s_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            return self._prop(f"{helper}({s_ref})")
+        if name == "chr":
+            helper = self._use_helper("py_chr")
+            code = self._emit_expr(expr.args[0], checked=checked)
+            return self._prop(f"{helper}({code})")
+        if name in ("hex", "oct", "bin"):
+            helper = self._use_helper(f"py_{name}")
+            code = self._emit_expr(expr.args[0], checked=checked)
+            return f"{helper}({code})"
+        if name == "repr":
+            arg = expr.args[0]
+            if arg.ty == Type.STR:
+                helper = self._use_helper("py_str_repr")
+                return f"{helper}({self._emit_ref_expr(arg, checked=checked)})"
+            code = self._emit_expr(arg, checked=checked)
+            if arg.ty == Type.INT:
+                return f"({code}).to_string()"
+            if arg.ty == Type.FLOAT:
+                helper = self._use_helper("py_float_str")
+                return f"{helper}({code})"
+            if arg.ty == Type.BOOL:
+                return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
         if name == "abs":
             arg = expr.args[0]
             code = self._emit_expr(arg, checked=checked)
@@ -289,6 +332,12 @@ class _BuiltinsMixin:
                 ".to_string()))"
             )
         if name in ("min", "max"):
+            if expr.ty == Type.STR:
+                acc = self._emit_expr(expr.args[0], checked=checked)
+                for a in expr.args[1:]:
+                    c = self._emit_expr(a, checked=checked)
+                    acc = f"({acc}).{name}({c})"
+                return acc
             if expr.ty == Type.INT:
                 acc = self._emit_expr(expr.args[0], checked=checked)
                 for a in expr.args[1:]:

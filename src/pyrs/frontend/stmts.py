@@ -25,6 +25,7 @@ from pyrs.ir import (
     ConstructExpr,
     ContinueStmt,
     DeclLocalStmt,
+    DelSubscriptStmt,
     DictLitExpr,
     DictType,
     ExceptHandlerIR,
@@ -95,7 +96,33 @@ class _StmtsMixin:
             if def_returns:
                 continue
 
-            if isinstance(node, ast.Assign):
+            if isinstance(node, ast.Assign) and len(node.targets) > 1:
+                if not all(isinstance(t, ast.Name) for t in node.targets):
+                    raise self._err(
+                        node,
+                        "Chained assignments only support simple variable names (a = b = value)",
+                    )
+                first_t = node.targets[0]
+                assert isinstance(first_t, ast.Name)
+                first_assign = ast.Assign(targets=[first_t], value=node.value)
+                ast.copy_location(first_assign, node)
+                a_stmt = self._lower_assign(first_assign, cur_init, cur_declared)
+                stmts.append(a_stmt)
+                if isinstance(a_stmt, AssignStmt):
+                    cur_declared.add(a_stmt.target)
+                cur_init.add(first_t.id)
+                for extra_t in node.targets[1:]:
+                    assert isinstance(extra_t, ast.Name)
+                    ref_val = ast.Name(id=first_t.id, ctx=ast.Load())
+                    ast.copy_location(ref_val, extra_t)
+                    sub_assign = ast.Assign(targets=[extra_t], value=ref_val)
+                    ast.copy_location(sub_assign, node)
+                    s_stmt = self._lower_assign(sub_assign, cur_init, cur_declared)
+                    stmts.append(s_stmt)
+                    if isinstance(s_stmt, AssignStmt):
+                        cur_declared.add(s_stmt.target)
+                    cur_init.add(extra_t.id)
+            elif isinstance(node, ast.Assign):
                 stmt = self._lower_assign(node, cur_init, cur_declared)
                 stmts.append(stmt)
                 if isinstance(stmt, AssignStmt):
@@ -163,6 +190,27 @@ class _StmtsMixin:
                         cur_declared.add(s.name)
                 if try_returns:
                     def_returns = True
+            elif isinstance(node, ast.Delete):
+                for tgt in node.targets:
+                    if not isinstance(tgt, ast.Subscript) or not isinstance(tgt.value, ast.Name):
+                        raise self._err(
+                            tgt, "del only supports subscript targets (del xs[i] or del d[k])"
+                        )
+                    vname = tgt.value.id
+                    if vname not in cur_init or vname not in self.var_types:
+                        raise self._err(tgt.value, f"Variable '{vname}' referenced before del")
+                    cty = self.var_types[vname]
+                    if isinstance(cty, ListType):
+                        idx_ir = self._lower_expr(tgt.slice, cur_init)
+                        if idx_ir.ty != Type.INT:
+                            raise self._err(tgt.slice, "List index must be 'int'")
+                    elif isinstance(cty, DictType):
+                        idx_ir = self._lower_expr(tgt.slice, cur_init, expected_ty=cty.key)
+                        idx_ir = self._coerce_assign(idx_ir, cty.key, tgt.slice)
+                    else:
+                        raise self._err(tgt, f"del does not support subscripting '{cty}'")
+                    self.mutated_vars.add(vname)
+                    stmts.append(DelSubscriptStmt(target=vname, index=idx_ir, container_ty=cty))
             elif isinstance(node, ast.Pass):
                 stmts.append(PassStmt())
             elif isinstance(node, ast.Expr):
@@ -1393,7 +1441,7 @@ class _StmtsMixin:
                 targets.add(stmt.target)
             elif isinstance(stmt, (FieldAssignStmt, IndexFieldAssignStmt)):
                 targets.add(stmt.target)
-            elif isinstance(stmt, IndexAssignStmt):
+            elif isinstance(stmt, (IndexAssignStmt, DelSubscriptStmt)):
                 targets.add(stmt.target)
             elif isinstance(stmt, TupleUnpackStmt):
                 targets.update(stmt.targets)
@@ -1480,6 +1528,11 @@ class _StmtsMixin:
                 if expr_mutates(s.value):
                     return True
                 if s.target == name:
+                    return True
+            elif isinstance(s, DelSubscriptStmt):
+                if s.target == name:
+                    return True
+                if expr_mutates(s.index):
                     return True
             elif isinstance(
                 s, (AugAssignStmt, FieldAssignStmt, IndexAssignStmt, IndexFieldAssignStmt)

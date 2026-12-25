@@ -56,6 +56,11 @@ class _MethodsMixin:
             if method == "append":
                 arg = _strip_outer_parens(self._emit_expr(expr.args[0], checked=checked))
                 return f"{ident}.push({arg})"
+            if method == "remove":
+                helper = self._use_helper("py_list_remove")
+                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
+                val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return self._prop(f"{helper}({mut_ref}, {val_ref})")
             if method == "pop":
                 mut_ref = self._emit_mut_ref_var(expr.receiver.name)
                 if not expr.args:
@@ -89,8 +94,35 @@ class _MethodsMixin:
             if method == "copy":
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"(*({ref_s})).clone()"
+            if method in ("union", "intersection", "difference", "symmetric_difference"):
+                ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
+                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
+                return (
+                    f"({ref_s}).{method}({ref_o}).cloned()"
+                    ".collect::<std::collections::HashSet<_>>()"
+                )
+            if method == "issubset":
+                ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
+                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
+                return f"({ref_s}).is_subset({ref_o})"
+            if method == "issuperset":
+                ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
+                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
+                return f"({ref_s}).is_superset({ref_o})"
+            if method == "isdisjoint":
+                ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
+                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
+                return f"({ref_s}).is_disjoint({ref_o})"
             assert isinstance(expr.receiver, VarExpr)
             ident = _rust_ident(expr.receiver.name)
+            if method == "pop":
+                helper = self._use_helper("py_set_pop")
+                self._uses_key_error = True
+                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
+                return self._prop(f"{helper}({mut_ref})")
+            if method == "update":
+                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
+                return f"{ident}.extend(({ref_o}).iter().cloned())"
             if method == "add":
                 arg = _strip_outer_parens(self._emit_expr(expr.args[0], checked=checked))
                 return f"let _ = {ident}.insert({arg})"
@@ -122,7 +154,58 @@ class _MethodsMixin:
             if method == "upper":
                 return f"({ref_s}).to_uppercase()"
             if method == "isdigit":
-                return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all(|c| c.is_ascii_digit()))"
+                helper = self._use_helper("py_str_isdigit")
+                return f"{helper}({ref_s})"
+            if method == "isalnum":
+                helper = self._use_helper("py_str_isalnum")
+                return f"{helper}({ref_s})"
+            if method == "islower":
+                helper = self._use_helper("py_str_islower")
+                return f"{helper}({ref_s})"
+            if method == "isupper":
+                helper = self._use_helper("py_str_isupper")
+                return f"{helper}({ref_s})"
+            if method == "title":
+                helper = self._use_helper("py_str_title")
+                return f"{helper}({ref_s})"
+            if method == "capitalize":
+                helper = self._use_helper("py_str_capitalize")
+                return f"{helper}({ref_s})"
+            if method == "swapcase":
+                helper = self._use_helper("py_str_swapcase")
+                return f"{helper}({ref_s})"
+            if method == "removeprefix":
+                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return (
+                    f"({ref_s}).strip_prefix(({arg_ref}).as_str())"
+                    f".unwrap_or(({ref_s}).as_str()).to_string()"
+                )
+            if method == "removesuffix":
+                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return (
+                    f"({ref_s}).strip_suffix(({arg_ref}).as_str())"
+                    f".unwrap_or(({ref_s}).as_str()).to_string()"
+                )
+            if method == "rfind":
+                helper = self._use_helper("py_str_rfind")
+                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return f"{helper}({ref_s}, {arg_ref})"
+            if method in ("index", "rindex"):
+                helper = self._use_helper(f"py_str_{method}")
+                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return self._prop(f"{helper}({ref_s}, {arg_ref})")
+            if method == "center":
+                helper = self._use_helper("py_str_center")
+                w = self._emit_expr(expr.args[0], checked=checked)
+                return f"{helper}({ref_s}, {w})"
+            if method == "rpartition":
+                helper = self._use_helper("py_str_rpartition")
+                sep_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return self._prop(f"{helper}({ref_s}, {sep_ref})")
+            if method == "rsplit":
+                helper = self._use_helper("py_str_rsplit")
+                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                return self._prop(f"{helper}({ref_s}, {arg_ref})")
             if method == "isalpha":
                 return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all(|c| c.is_alphabetic()))"
             if method == "isspace":
@@ -215,6 +298,19 @@ class _MethodsMixin:
                 return f"{ident}.extend(({other_ref}).iter().map(|(k, v)| (k.clone(), v.clone())))"
             if method == "clear":
                 return f"{ident}.clear()"
+
+        if expr.receiver.ty == Type.INT:
+            code = self._emit_expr(expr.receiver, checked=checked)
+            if method == "bit_length":
+                helper = self._use_helper("py_int_bit_length")
+                return f"{helper}({code})"
+            if method == "bit_count":
+                helper = self._use_helper("py_int_bit_count")
+                return f"{helper}({code})"
+
+        if expr.receiver.ty == Type.FLOAT and method == "is_integer":
+            code = self._emit_expr(expr.receiver, checked=checked)
+            return f"({code}.is_finite() && {code}.fract() == 0.0)"
 
         if isinstance(expr.receiver.ty, ClassType):
             if method == "copy":

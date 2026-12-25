@@ -376,7 +376,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return _build_union_type([inner, Type.VOID])
-        if container == "list":
+        if container in ("list", "List"):
             elem_ty = _parse_type_annotation(
                 node.slice,
                 parsed=parsed,
@@ -385,7 +385,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return ListType(elem_ty)
-        if container == "set":
+        if container in ("set", "Set"):
             elem_ty = _parse_type_annotation(
                 node.slice,
                 parsed=parsed,
@@ -401,7 +401,7 @@ def _parse_type_annotation(
                     hint="Use int, bool, str, or tuples of hashable types as set elements",
                 )
             return SetType(elem_ty)
-        if container == "tuple":
+        if container in ("tuple", "Tuple"):
             if isinstance(node.slice, ast.Tuple):
                 if not node.slice.elts:
                     raise _make_compile_error(
@@ -426,7 +426,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return TupleType((single,))
-        if container == "dict":
+        if container in ("dict", "Dict"):
             if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) != 2:
                 raise _make_compile_error(
                     parsed,
