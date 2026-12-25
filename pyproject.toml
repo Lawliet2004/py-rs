@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyrs"
-version = "0.2.0"
+version = "1.1.0"
 description = "Strict typed Python-to-Rust transpiler backed by PyO3"
 requires-python = ">=3.11"
 dependencies = []
@@ -13,6 +13,10 @@ dependencies = []
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
+    "hypothesis>=6.100",
+]
+numpy = [
+    "numpy>=1.26",
 ]
 
 [project.scripts]

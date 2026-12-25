@@ -1,0 +1,8 @@
+[package]
+name = "pyrs_rt"
+version = "1.1.0"
+edition = "2024"
+
+[lib]
+name = "pyrs_rt"
+path = "src/lib.rs"

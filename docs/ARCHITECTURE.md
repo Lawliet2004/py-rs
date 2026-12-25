@@ -1,6 +1,6 @@
 # py-rs Architecture
 
-`py-rs` is a strict, statically typed Python-to-Rust transpiler backed by [PyO3](https://pyo3.rs/). It compiles typed Python functions and modules into native `.so`/`.pyd` extension modules using safe Rust 2024 and PyO3 0.29, with deterministic content-addressed disk caching.
+`py-rs` is a strict, statically typed Python-to-Rust compiler backed by [PyO3](https://pyo3.rs/) 0.30. It compiles typed Python functions and modules into native `.so`/`.pyd` extension modules and `abi3` wheels using safe Rust 2024 (`#![forbid(unsafe_code)]`), with automatic GIL release and content-addressed disk caching.
 
 ---
 
@@ -102,10 +102,9 @@ py-rs/
 
 ---
 
-## 4. Planned Architectural Evolution
+## 4. v1.0 Architecture Highlights
 
-1. **Collections & Memory Ownership**: Add `list[T]` -> `Vec<T>`, `dict[K, V]` -> `HashMap<K, V>`, and `tuple[...]` with borrow-aware IR annotations to minimize cloning.
-2. **Structured Data**: Support `@dataclass` lowering to Rust `#[pyclass]` structs with typed fields and methods.
-3. **Exception Mapping**: Lower Python `raise` and `try`/`except` into Rust `PyResult<T>` error propagation.
-4. **Zero-Copy Numeric Buffers**: Integrate the Python buffer protocol / `rust-numpy` so numerical loops operate directly on contiguous memory without FFI copy overhead.
-5. **Packaging & Wheel Export**: Add `pyrs wheel` / `maturin`-compatible project export so compiled modules can be distributed directly to PyPI.
+- **Pure Core + Thin Boundary**: `core_impl` has zero PyO3 dependencies and enforces `#![forbid(unsafe_code)]`; `#[pymodule]` handles `#[pyclass]` wrappers, `FromPyObject`/`IntoPyObject` unions, zero-copy `rust-numpy` views, `py.detach` GIL release, and `CoreError` -> `PyErr` mapping.
+- **Flow-Sensitive Move & Borrow Analysis (`src/pyrs/frontend/moves.py`)**: Infers `BORROW` (`&T`), `BORROW_MUT` (`&mut T`), and `OWNED` (`T`) parameter modes across the module call graph and rejects use-after-move and silent boundary container mutations.
+- **Labeled-Block Exception Lowering**: `try`/`except`/`else`/`finally` compiles to labeled Rust blocks with an error-sink stack so `return`/`break`/`continue` work natively without closures.
+- **Distribution (`src/pyrs/builder/packaging.py`, `src/pyrs/stubs.py`)**: `pyrs eject` and `pyrs wheel` emit maturin-ready PyO3 crates with `.pyi` typing stubs and `abi3-py311` wheels.

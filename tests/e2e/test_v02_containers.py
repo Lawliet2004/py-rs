@@ -34,9 +34,12 @@ def test_list_indexing_slicing_pop_and_errors():
     def list_slice(xs: list[int], lo: int, hi: int) -> list[int]:
         return xs[lo:hi]
 
+    # Note: v1.0 rejects mutating a boundary list parameter directly (since PyO3 copies lists
+    # across FFI); copy first so local mutation is explicit and matches CPython.
     @rust
     def list_pop_last(xs: list[int]) -> int:
-        return xs.pop()
+        buf = xs.copy()
+        return buf.pop()
 
     assert list_ops([10, 20, 30], 0) == 10
     assert list_ops([10, 20, 30], -1) == 30

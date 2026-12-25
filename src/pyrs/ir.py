@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+
+
+class ParamMode(StrEnum):
+    OWNED = "owned"
+    BORROW = "borrow"
+    BORROW_MUT = "borrow_mut"
 
 
 class Type(StrEnum):
@@ -34,6 +40,10 @@ class Type(StrEnum):
     def is_hashable(self) -> bool:
         return self in (Type.INT, Type.BOOL, Type.STR)
 
+    @property
+    def is_move_type(self) -> bool:
+        return False
+
 
 @dataclass(frozen=True)
 class ListType:
@@ -55,6 +65,10 @@ class ListType:
     @property
     def is_hashable(self) -> bool:
         return False
+
+    @property
+    def is_move_type(self) -> bool:
+        return True
 
     def __str__(self) -> str:
         return f"list[{self.elem}]"
@@ -83,6 +97,10 @@ class TupleType:
     def is_hashable(self) -> bool:
         return all(e.is_hashable for e in self.elems)
 
+    @property
+    def is_move_type(self) -> bool:
+        return any(e.is_move_type for e in self.elems)
+
     def __str__(self) -> str:
         return "tuple[" + ", ".join(str(e) for e in self.elems) + "]"
 
@@ -109,11 +127,222 @@ class DictType:
     def is_hashable(self) -> bool:
         return False
 
+    @property
+    def is_move_type(self) -> bool:
+        return True
+
     def __str__(self) -> str:
         return f"dict[{self.key}, {self.value}]"
 
 
-PyrsType = Type | ListType | TupleType | DictType
+@dataclass(frozen=True)
+class SetType:
+    """Typed Python set lowered to Rust `std::collections::HashSet<T>`."""
+
+    elem: PyrsType
+
+    def rust_type(self) -> str:
+        return f"std::collections::HashSet<{self.elem.rust_type()}>"
+
+    @property
+    def is_numeric(self) -> bool:
+        return False
+
+    @property
+    def is_copy(self) -> bool:
+        return False
+
+    @property
+    def is_hashable(self) -> bool:
+        return False
+
+    @property
+    def is_move_type(self) -> bool:
+        return True
+
+    def __str__(self) -> str:
+        return f"set[{self.elem}]"
+
+
+@dataclass(frozen=True)
+class OptionalType:
+    """Typed Python Optional[T] / T | None lowered to Rust `Option<T>`."""
+
+    inner: PyrsType
+
+    def rust_type(self) -> str:
+        return f"Option<{self.inner.rust_type()}>"
+
+    @property
+    def is_numeric(self) -> bool:
+        return False
+
+    @property
+    def is_copy(self) -> bool:
+        return self.inner.is_copy
+
+    @property
+    def is_hashable(self) -> bool:
+        return self.inner.is_hashable
+
+    @property
+    def is_move_type(self) -> bool:
+        return self.inner.is_move_type
+
+    def __str__(self) -> str:
+        return f"{self.inner} | None"
+
+
+@dataclass(frozen=True)
+class ClassType:
+    """User-defined @dataclass lowered to a Rust struct + #[pyclass]."""
+
+    name: str
+    frozen: bool = False
+
+    def rust_type(self) -> str:
+        return self.name
+
+    @property
+    def is_numeric(self) -> bool:
+        return False
+
+    @property
+    def is_copy(self) -> bool:
+        return False
+
+    @property
+    def is_hashable(self) -> bool:
+        return False
+
+    @property
+    def is_move_type(self) -> bool:
+        return not self.frozen
+
+    def __str__(self) -> str:
+        return self.name
+
+
+def _type_variant_tag(ty: PyrsType) -> str:
+    if ty == Type.INT:
+        return "Int"
+    if ty == Type.FLOAT:
+        return "Float"
+    if ty == Type.BOOL:
+        return "Bool"
+    if ty == Type.STR:
+        return "Str"
+    if isinstance(ty, ClassType):
+        return ty.name
+    if isinstance(ty, ListType):
+        return f"List{_type_variant_tag(ty.elem)}"
+    if isinstance(ty, SetType):
+        return f"Set{_type_variant_tag(ty.elem)}"
+    if isinstance(ty, DictType):
+        return f"Dict{_type_variant_tag(ty.key)}{_type_variant_tag(ty.value)}"
+    if isinstance(ty, TupleType):
+        return "Tuple" + "".join(_type_variant_tag(e) for e in ty.elems)
+    if isinstance(ty, OptionalType):
+        return f"Opt{_type_variant_tag(ty.inner)}"
+    return "Val"
+
+
+@dataclass(frozen=True)
+class UnionType:
+    """General union `A | B` lowered to a generated Rust enum."""
+
+    variants: tuple[PyrsType, ...]
+
+    @property
+    def enum_name(self) -> str:
+        return "U_" + "_".join(_type_variant_tag(v) for v in self.variants)
+
+    def variant_name(self, member: PyrsType) -> str:
+        return _type_variant_tag(member)
+
+    def rust_type(self) -> str:
+        return self.enum_name
+
+    @property
+    def is_numeric(self) -> bool:
+        return False
+
+    @property
+    def is_copy(self) -> bool:
+        return all(v.is_copy for v in self.variants)
+
+    @property
+    def is_hashable(self) -> bool:
+        return False
+
+    @property
+    def is_move_type(self) -> bool:
+        return any(v.is_move_type for v in self.variants)
+
+    def __str__(self) -> str:
+        return " | ".join(str(v) for v in self.variants)
+
+
+@dataclass(frozen=True)
+class ArrayType:
+    """Zero-copy NumPy array lowered to ndarray::ArrayView / ArrayViewMut / Array."""
+
+    dtype: str  # "f64" | "f32" | "i64" | "i32" | "bool"
+    ndim: int = 1  # 1 or 2
+
+    @property
+    def elem_py_type(self) -> Type:
+        if self.dtype in ("f64", "f32"):
+            return Type.FLOAT
+        if self.dtype in ("i64", "i32"):
+            return Type.INT
+        return Type.BOOL
+
+    def rust_type(self) -> str:
+        return f"ndarray::Array{self.ndim}<{self.dtype}>"
+
+    def rust_view_type(self, *, mutable: bool = False) -> str:
+        kind = "ArrayViewMut" if mutable else "ArrayView"
+        return f"ndarray::{kind}{self.ndim}<'_, {self.dtype}>"
+
+    def py_param_type(self, *, mutable: bool = False) -> str:
+        kind = "PyReadwriteArray" if mutable else "PyReadonlyArray"
+        return f"numpy::{kind}{self.ndim}<'py, {self.dtype}>"
+
+    def py_return_type(self) -> str:
+        return f"Bound<'py, numpy::PyArray{self.ndim}<{self.dtype}>>"
+
+    @property
+    def is_numeric(self) -> bool:
+        return False
+
+    @property
+    def is_copy(self) -> bool:
+        return False
+
+    @property
+    def is_hashable(self) -> bool:
+        return False
+
+    @property
+    def is_move_type(self) -> bool:
+        return True
+
+    def __str__(self) -> str:
+        return f"Array{self.ndim}[{self.dtype}]"
+
+
+PyrsType = (
+    Type
+    | ListType
+    | TupleType
+    | DictType
+    | SetType
+    | OptionalType
+    | ClassType
+    | UnionType
+    | ArrayType
+)
 
 
 class BinOpKind(StrEnum):
@@ -147,6 +376,8 @@ class CmpOpKind(StrEnum):
     GT_E = ">="
     IN = "in"
     NOT_IN = "not in"
+    IS = "is"
+    IS_NOT = "is not"
 
 
 class BoolOpKind(StrEnum):
@@ -167,6 +398,7 @@ class ConstExpr:
 class VarExpr:
     name: str
     ty: PyrsType
+    lineno: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -270,8 +502,173 @@ class MathCallExpr:
     ty: PyrsType
 
 
+@dataclass(frozen=True)
+class SetLitExpr:
+    elements: tuple[Expr, ...]
+    ty: SetType
+
+
+@dataclass(frozen=True)
+class SomeExpr:
+    """Wrap a non-None value into `Some(value)` for `Option<T>`."""
+
+    value: Expr
+    ty: OptionalType
+
+
+@dataclass(frozen=True)
+class NoneExpr:
+    """Typed `None` literal for `Option<T>`."""
+
+    ty: OptionalType
+
+
+@dataclass(frozen=True)
+class UnwrapOptExpr:
+    """Unwrap an `Option<T>` proven non-None by flow-sensitive narrowing."""
+
+    value: Expr
+    ty: PyrsType
+
+
+@dataclass(frozen=True)
+class FStringPart:
+    expr: Expr
+    rust_fmt: str  # e.g. "", ":.3", ":>10", etc.
+    is_repr: bool = False
+
+
+@dataclass(frozen=True)
+class FStringExpr:
+    parts: tuple[str | FStringPart, ...]
+    ty: PyrsType = Type.STR
+
+
+@dataclass(frozen=True)
+class ListCompExpr:
+    target: str
+    target_ty: PyrsType
+    iterable: Expr
+    elt: Expr
+    cond: Expr | None
+    ty: ListType
+
+
+@dataclass(frozen=True)
+class SetCompExpr:
+    target: str
+    target_ty: PyrsType
+    iterable: Expr
+    elt: Expr
+    cond: Expr | None
+    ty: SetType
+
+
+@dataclass(frozen=True)
+class DictCompExpr:
+    key_target: str
+    val_target: str | None  # None when iterating a single sequence
+    key_target_ty: PyrsType
+    val_target_ty: PyrsType | None
+    iterable: Expr
+    key_expr: Expr
+    val_expr: Expr
+    cond: Expr | None
+    ty: DictType
+
+
+@dataclass(frozen=True)
+class SortedCallExpr:
+    iterable: Expr
+    reverse: Expr | None
+    key_param: str | None
+    key_body: Expr | None
+    ty: ListType
+
+
+@dataclass(frozen=True)
+class GenReduceExpr:
+    """`any(expr for x in it [if c])` / `all(...)` / `sum(...)`."""
+
+    func: str  # "any" | "all" | "sum"
+    target: str
+    target_ty: PyrsType
+    iterable: Expr
+    elt: Expr
+    cond: Expr | None
+    ty: PyrsType
+
+
+@dataclass(frozen=True)
+class ConstRefExpr:
+    """Reference to a module-level Final constant."""
+
+    name: str
+    ty: PyrsType
+
+
+@dataclass(frozen=True)
+class ConstructExpr:
+    class_name: str
+    args: tuple[Expr, ...]
+    ty: ClassType
+
+
+@dataclass(frozen=True)
+class FieldAccessExpr:
+    receiver: Expr
+    field_name: str
+    ty: PyrsType
+    is_boxed: bool = False
+    is_property: bool = False
+
+
+@dataclass(frozen=True)
+class StaticMethodCallExpr:
+    class_name: str
+    method: str
+    args: tuple[Expr, ...]
+    ty: PyrsType
+
+
+@dataclass(frozen=True)
+class UnionWrapExpr:
+    value: Expr
+    variant_name: str
+    ty: UnionType
+
+
+@dataclass(frozen=True)
+class UnionUnwrapExpr:
+    value: Expr
+    variant_name: str
+    ty: PyrsType
+
+
+@dataclass(frozen=True)
+class IsInstanceExpr:
+    value: Expr
+    target_tys: tuple[PyrsType, ...]
+    ty: PyrsType = Type.BOOL
+
+
+@dataclass(frozen=True)
+class ArrayAllocExpr:
+    kind: str  # "zeros" | "ones" | "empty" | "from_list"
+    args: tuple[Expr, ...]
+    ty: ArrayType
+
+
+@dataclass(frozen=True)
+class ArrayAttrExpr:
+    array: Expr
+    attr: str  # "shape" | "size"
+    ty: PyrsType
+
+
 Expr = (
     ConstExpr
+    | ConstRefExpr
     | VarExpr
     | UnaryOpExpr
     | BinOpExpr
@@ -279,9 +676,27 @@ Expr = (
     | CompareExpr
     | IfExpExpr
     | CallExpr
+    | ConstructExpr
+    | FieldAccessExpr
+    | StaticMethodCallExpr
+    | UnionWrapExpr
+    | UnionUnwrapExpr
+    | IsInstanceExpr
+    | ArrayAllocExpr
+    | ArrayAttrExpr
     | ListLitExpr
     | TupleLitExpr
     | DictLitExpr
+    | SetLitExpr
+    | SomeExpr
+    | NoneExpr
+    | UnwrapOptExpr
+    | FStringExpr
+    | ListCompExpr
+    | SetCompExpr
+    | DictCompExpr
+    | SortedCallExpr
+    | GenReduceExpr
     | IndexExpr
     | SliceExpr
     | MethodCallExpr
@@ -309,6 +724,30 @@ class AssignStmt:
     target_ty: PyrsType
     is_declaration: bool
     is_mut: bool
+    is_move: bool = False
+    lineno: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class FieldAssignStmt:
+    target: str
+    field_name: str
+    value: Expr
+    field_ty: PyrsType
+    is_boxed: bool = False
+
+
+@dataclass(frozen=True)
+class IndexFieldAssignStmt:
+    """In-place field assignment on a list element: `xs[i].field = val`."""
+
+    target: str
+    index: Expr
+    field_name: str
+    value: Expr
+    container_ty: ListType
+    field_ty: PyrsType
+    is_boxed: bool = False
 
 
 @dataclass(frozen=True)
@@ -347,6 +786,7 @@ class IfStmt:
 class WhileStmt:
     test: Expr
     body: tuple[Stmt, ...]
+    orelse: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -357,6 +797,7 @@ class ForRangeStmt:
     step: Expr | None
     body: tuple[Stmt, ...]
     is_mut: bool
+    orelse: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -366,6 +807,31 @@ class ForEachStmt:
     iterable: Expr
     body: tuple[Stmt, ...]
     is_mut: bool
+    reversed_iter: bool = False
+    orelse: tuple[Stmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class ForEnumerateStmt:
+    idx_target: str
+    val_target: str
+    val_ty: PyrsType
+    iterable: Expr
+    start: Expr | None
+    body: tuple[Stmt, ...]
+    idx_is_mut: bool = False
+    val_is_mut: bool = False
+    orelse: tuple[Stmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class ForZipStmt:
+    targets: tuple[str, ...]
+    target_tys: tuple[PyrsType, ...]
+    iterables: tuple[Expr, ...]
+    body: tuple[Stmt, ...]
+    is_muts: tuple[bool, ...]
+    orelse: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -378,6 +844,36 @@ class ForDictItemsStmt:
     body: tuple[Stmt, ...]
     key_is_mut: bool
     val_is_mut: bool
+    orelse: tuple[Stmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class AssertStmt:
+    test: Expr
+    msg: Expr | None = None
+    lineno: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class RaiseStmt:
+    exc_name: str | None  # None means bare `raise`
+    message: Expr | None = None
+    lineno: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class ExceptHandlerIR:
+    exc_names: tuple[str, ...]  # empty means catch-all Exception
+    bind_name: str | None
+    body: tuple[Stmt, ...]
+
+
+@dataclass(frozen=True)
+class TryStmt:
+    body: tuple[Stmt, ...]
+    handlers: tuple[ExceptHandlerIR, ...]
+    orelse: tuple[Stmt, ...] = ()
+    finalbody: tuple[Stmt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -408,6 +904,8 @@ class ExprStmt:
 Stmt = (
     DeclLocalStmt
     | AssignStmt
+    | FieldAssignStmt
+    | IndexFieldAssignStmt
     | IndexAssignStmt
     | TupleUnpackStmt
     | AugAssignStmt
@@ -415,7 +913,12 @@ Stmt = (
     | WhileStmt
     | ForRangeStmt
     | ForEachStmt
+    | ForEnumerateStmt
+    | ForZipStmt
     | ForDictItemsStmt
+    | AssertStmt
+    | RaiseStmt
+    | TryStmt
     | ReturnStmt
     | BreakStmt
     | ContinueStmt
@@ -432,6 +935,7 @@ class ParamIR:
     name: str
     ty: PyrsType
     is_mut: bool = False
+    mode: ParamMode = ParamMode.OWNED
 
 
 @dataclass(frozen=True)
@@ -441,9 +945,58 @@ class FunctionIR:
     return_ty: PyrsType
     body: tuple[Stmt, ...]
     checked_overflow: bool = False
+    is_private: bool = False
+
+
+@dataclass(frozen=True)
+class ConstDeclIR:
+    name: str
+    ty: PyrsType
+    value: ConstExpr
+
+
+@dataclass(frozen=True)
+class CustomExceptionIR:
+    name: str
+    base: str
+    exc_id: int
+
+
+@dataclass(frozen=True)
+class FieldIR:
+    name: str
+    ty: PyrsType
+    default: Expr | None = None
+    default_factory: str | None = None  # "list" | "dict" | "set"
+    is_boxed: bool = False
+
+
+@dataclass(frozen=True)
+class MethodIR:
+    name: str
+    params: tuple[ParamIR, ...]
+    return_ty: PyrsType
+    body: tuple[Stmt, ...]
+    kind: str = "instance"  # "instance" | "staticmethod" | "property"
+    self_mut: bool = False
+    checked_overflow: bool = False
+
+
+@dataclass(frozen=True)
+class ClassIR:
+    name: str
+    fields: tuple[FieldIR, ...]
+    methods: tuple[MethodIR, ...] = ()
+    frozen: bool = False
+    order: bool = False
 
 
 @dataclass(frozen=True)
 class ModuleIR:
     name: str
     functions: tuple[FunctionIR, ...]
+    constants: tuple[ConstDeclIR, ...] = ()
+    exceptions: tuple[CustomExceptionIR, ...] = ()
+    classes: tuple[ClassIR, ...] = ()
+    uses_numpy: bool = False
+    source_filename: str | None = None

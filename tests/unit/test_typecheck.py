@@ -179,7 +179,7 @@ def test_sibling_forward_reference_calls_supported():
             "reserved in Rust",
         ),
         (
-            "def f(x: set[int]) -> int:\n    return 0\n",
+            "def f(x: frozenset[int]) -> int:\n    return 0\n",
             "Unsupported type annotation",
         ),
         (

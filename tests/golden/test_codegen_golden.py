@@ -20,9 +20,9 @@ mod core_impl {
     #[allow(dead_code)]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum CoreError {
-        ZeroDivision(&'static str),
-        Value(&'static str),
-        Overflow(&'static str),
+        ZeroDivision(String),
+        Value(String),
+        Overflow(String),
     }
 
     pub fn sum_to_n(n: i64) -> Result<i64, CoreError> {
@@ -30,7 +30,7 @@ mod core_impl {
         for i in 0_i64..n {
             total += i;
         }
-        return Ok(total);
+        Ok(total)
     }
 }
 
@@ -49,8 +49,8 @@ mod golden_sum {
     }
 
     #[pyfunction]
-    fn sum_to_n(n: i64) -> PyResult<i64> {
-        core_impl::sum_to_n(n).map_err(map_err)
+    fn sum_to_n(py: Python<'_>, n: i64) -> PyResult<i64> {
+        py.detach(|| core_impl::sum_to_n(n)).map_err(map_err)
     }
 }
 """
@@ -64,7 +64,7 @@ def test_golden_sum_to_n_snapshot():
             total += i
         return total
     """
-    generated = transpile_source(src, module_name="golden_sum")
+    generated = transpile_source(src, module_name="golden_sum", wrapping_overflow=True)
     assert generated == EXPECTED_SUM_TO_N
 
 

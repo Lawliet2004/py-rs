@@ -7,7 +7,16 @@ from pyrs.errors import PyrsBuildError, PyrsCompileError, PyrsError
 
 __version__ = "0.2.0"
 
+from pyrs.builder.packaging import build_wheel, eject_crate
+from pyrs.stubs import emit_stub
+from pyrs.types import Array1, Array2
+
 __all__ = [
+    "Array1",
+    "Array2",
+    "build_wheel",
+    "eject_crate",
+    "emit_stub",
     "CompiledArtifact",
     "PyrsBuildError",
     "PyrsCompileError",

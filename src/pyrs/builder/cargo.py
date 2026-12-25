@@ -7,10 +7,17 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 from pyrs.builder.cache import CachePaths, find_repo_root, get_cache_paths
 from pyrs.codegen.rust import emit_module
@@ -61,7 +68,39 @@ def _cargo_cdylib_filename(crate_name: str) -> str:
     return f"lib{crate_name}.so"
 
 
-def _render_cargo_toml(crate_name: str) -> str:
+def _find_runtime_crate() -> Path | None:
+    repo_root = find_repo_root()
+    if repo_root is None:
+        return None
+    rt_dir = repo_root / "runtime" / "pyrs_rt"
+    if (rt_dir / "Cargo.toml").is_file():
+        return rt_dir
+    return None
+
+
+def _render_cargo_toml(
+    crate_name: str,
+    *,
+    uses_numpy: bool = False,
+    abi3: bool = False,
+    optimize_release: bool = False,
+    runtime_crate_path: Path | None = None,
+) -> str:
+    features = ['"extension-module"']
+    if abi3:
+        features.append('"abi3-py311"')
+    feat_str = ", ".join(features)
+    deps = [f'pyo3 = {{ version = "0.30.0", features = [{feat_str}] }}']
+    if runtime_crate_path is not None:
+        escaped_rt = str(runtime_crate_path).replace("\\", "/")
+        deps.append(f'pyrs_rt = {{ path = "{escaped_rt}" }}')
+    if uses_numpy:
+        deps.append('numpy = "0.30.0"')
+        deps.append('ndarray = "0.17"')
+    deps_block = "\n".join(deps)
+    profile_block = (
+        '\n[profile.release]\nlto = "thin"\ncodegen-units = 1\n' if optimize_release else ""
+    )
     return (
         "[package]\n"
         f'name = "{crate_name}"\n'
@@ -73,7 +112,8 @@ def _render_cargo_toml(crate_name: str) -> str:
         'crate-type = ["cdylib"]\n'
         "\n"
         "[dependencies]\n"
-        'pyo3 = { version = "0.29.0", features = ["extension-module"] }\n'
+        f"{deps_block}\n"
+        f"{profile_block}"
     )
 
 
@@ -110,6 +150,24 @@ def _run_cargo_build(
     return subprocess.run(cmd, env=env, capture_output=True, text=True)
 
 
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process exclusive file lock guarding cache crate builds."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _no_build_mode() -> bool:
+    return os.environ.get("PYRS_NO_BUILD", "").strip().lower() in ("1", "true", "yes")
+
+
 def compile_module_ir(
     module_ir: ModuleIR,
     *,
@@ -117,13 +175,20 @@ def compile_module_ir(
     cache_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
     release: bool = True,
+    source_locations: bool = False,
 ) -> CompiledArtifact:
     """Emit Rust for `module_ir`, build with Cargo (or hit cache), and return the `.so` artifact."""
     t0 = time.perf_counter()
     paths: CachePaths = get_cache_paths(cache_dir)
     paths.ensure_dirs()
 
-    rust_source = emit_module(module_ir)
+    rt_path = _find_runtime_crate() if not module_ir.uses_numpy else None
+    use_rt = rt_path is not None
+    rust_source = emit_module(
+        module_ir,
+        use_runtime_crate=use_rt,
+        source_locations=source_locations,
+    )
     crate_dir = paths.module_dir(cache_key)
     cached_so = crate_dir / f"{module_ir.name}{extension_suffix()}"
 
@@ -140,36 +205,64 @@ def compile_module_ir(
             build_time_ms=elapsed_ms,
         )
 
-    src_dir = crate_dir / "src"
-    src_dir.mkdir(parents=True, exist_ok=True)
-    (crate_dir / "Cargo.toml").write_text(_render_cargo_toml(module_ir.name), encoding="utf-8")
-    (src_dir / "lib.rs").write_text(rust_source, encoding="utf-8")
-    has_lock = _write_template_lockfile(crate_dir, module_ir.name)
-
-    proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=has_lock)
-    if proc.returncode != 0 and has_lock:
-        # Retry online in case the crate registry cache is not pre-populated.
-        proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=False)
-
-    if proc.returncode != 0:
+    if _no_build_mode():
         raise PyrsBuildError(
-            f"Cargo build failed for module '{module_ir.name}'",
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            f"PYRS_NO_BUILD=1 is set and no prebuilt artifact was found in cache for "
+            f"'{module_ir.name}' (expected {cached_so})"
         )
 
-    profile_dir = "release" if release else "debug"
-    built_cdylib = paths.target_dir / profile_dir / _cargo_cdylib_filename(module_ir.name)
-    if not built_cdylib.is_file():
-        raise PyrsBuildError(
-            f"Expected compiled artifact '{built_cdylib}' was not produced by Cargo",
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+    lock_path = paths.modules_dir / f".{cache_key}.lock"
+    with _file_lock(lock_path):
+        if cached_so.is_file():
+            final_so = _maybe_copy_output(cached_so, output_dir)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return CompiledArtifact(
+                module_name=module_ir.name,
+                cache_key=cache_key,
+                rust_source=rust_source,
+                crate_dir=crate_dir,
+                so_path=final_so,
+                cache_hit=True,
+                build_time_ms=elapsed_ms,
+            )
 
-    tmp_so = crate_dir / f".{module_ir.name}.{os.getpid()}.tmp{extension_suffix()}"
-    shutil.copy2(built_cdylib, tmp_so)
-    os.replace(tmp_so, cached_so)
+        src_dir = crate_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (crate_dir / "Cargo.toml").write_text(
+            _render_cargo_toml(
+                module_ir.name,
+                uses_numpy=module_ir.uses_numpy,
+                runtime_crate_path=rt_path,
+            ),
+            encoding="utf-8",
+        )
+        (src_dir / "lib.rs").write_text(rust_source, encoding="utf-8")
+        has_lock = _write_template_lockfile(crate_dir, module_ir.name)
+
+        proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=has_lock)
+        if proc.returncode != 0 and has_lock:
+            # Retry online in case the crate registry cache is not pre-populated.
+            proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=False)
+
+        if proc.returncode != 0:
+            raise PyrsBuildError(
+                f"Cargo build failed for module '{module_ir.name}'",
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        profile_dir = "release" if release else "debug"
+        built_cdylib = paths.target_dir / profile_dir / _cargo_cdylib_filename(module_ir.name)
+        if not built_cdylib.is_file():
+            raise PyrsBuildError(
+                f"Expected compiled artifact '{built_cdylib}' was not produced by Cargo",
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        tmp_so = crate_dir / f".{module_ir.name}.{os.getpid()}.tmp{extension_suffix()}"
+        shutil.copy2(built_cdylib, tmp_so)
+        os.replace(tmp_so, cached_so)
 
     final_so = _maybe_copy_output(cached_so, output_dir)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
