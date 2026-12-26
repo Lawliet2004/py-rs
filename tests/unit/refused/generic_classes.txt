@@ -1,0 +1,58 @@
+# --- type arguments unknown
+class Stack[T]:
+    def __init__(self) -> None:
+        self.items: list[T] = []
+def f() -> int:
+    s = Stack()
+    return len(s.items)
+
+# --- bare generic in an annotation
+class Stack[T]:
+    def __init__(self) -> None:
+        self.items: list[T] = []
+def _g(s: Stack) -> int:
+    return len(s.items)
+def f() -> int:
+    return _g(Stack[int]())
+
+# --- body does not fit the type
+class Acc[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+    def twice(self) -> T:
+        return self.x - self.x
+def f() -> str:
+    return Acc("a").twice()
+
+# --- public function returns a generic object
+class Box[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+def f() -> Box[int]:
+    return Box(1)
+
+# --- wrong number of arguments
+class Box[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+def f() -> int:
+    b: Box[int, str] = Box(1)
+    return b.x
+
+# --- endless copies
+class Nest[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+    def deeper(self) -> int:
+        return Nest([self.x]).deeper()
+def f() -> int:
+    return Nest(1).deeper()
+
+# --- two types in one
+class Box[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+def f() -> int:
+    b = Box(1)
+    b = Box("a")
+    return 1

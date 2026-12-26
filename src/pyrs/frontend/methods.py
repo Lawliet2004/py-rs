@@ -25,6 +25,7 @@ from pyrs.ir import (
     Type,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
     has_unknown,
     is_orderable,
 )
@@ -120,6 +121,8 @@ class _MethodsMixin:
             return special
 
         # list[T] methods
+        if isinstance(receiver.ty, VarTupleType) and method not in ("count", "index"):
+            raise self._err(node, f"'tuple' object has no attribute '{method}'")
         if isinstance(receiver.ty, ListType):
             if method == "append":
                 if len(node.args) != 1:
@@ -411,7 +414,7 @@ class _MethodsMixin:
                 if len(node.args) != 1:
                     raise self._err(node, "str.join() expects 1 list[str] argument")
                 arg = self._lower_iterable(node.args[0], cur_init)
-                if arg.ty != ListType(Type.STR):
+                if not isinstance(arg.ty, ListType) or arg.ty.elem != Type.STR:
                     raise self._err(node.args[0], f"str.join() expects 'list[str]', got '{arg.ty}'")
                 return MethodCallExpr(receiver=receiver, method="join", args=(arg,), ty=Type.STR)
             raise self._err(
@@ -452,7 +455,9 @@ class _MethodsMixin:
                         receiver=receiver,
                         method="get_opt",
                         args=(k,),
-                        ty=OptionalType(receiver.ty.value),
+                        ty=receiver.ty.value
+                        if isinstance(receiver.ty.value, OptionalType)
+                        else OptionalType(receiver.ty.value),
                     )
                 if len(node.args) == 2:
                     k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
@@ -561,6 +566,9 @@ class _MethodsMixin:
                 self._lower_place(node.func.value, cur_init)
             return MethodCallExpr(receiver=receiver, method=method, args=m_args, ty=msig.return_ty)
 
+        chosen = self._dispatch_method(receiver, method, node, cur_init)
+        if chosen is not None:
+            return chosen
         if (
             isinstance(receiver.ty, OptionalType)
             and isinstance(inner, ast.Name)

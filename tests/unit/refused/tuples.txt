@@ -1,0 +1,25 @@
+# --- tuple item assignment
+def f(t: tuple[int, ...]) -> int:
+    t[0] = 1
+    return t[0]
+# --- tuple append
+def f(t: tuple[int, ...]) -> int:
+    t.append(1)
+    return t[0]
+# --- tuple del
+def f(t: tuple[int, ...]) -> int:
+    del t[0]
+    return t[0]
+# --- tuple slice assignment
+def f(t: tuple[int, ...]) -> int:
+    t[0:1] = [1]
+    return t[0]
+# --- tuple augmented item
+def f(t: tuple[int, ...]) -> int:
+    t[0] += 1
+    return t[0]
+# --- tuple passed as list
+def _g(xs: list[int]) -> int:
+    return len(xs)
+def f(t: tuple[int, ...]) -> int:
+    return _g(t)

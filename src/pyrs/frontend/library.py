@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pyrs.frontend.function_values import callable_params
 from pyrs.frontend.generators import is_generator
+from pyrs.frontend.generic_classes import GenericClassType, TypeVarType
 from pyrs.frontend.parser import ParsedSource, parse_file
 from pyrs.ir import (
     DictType,
@@ -23,27 +24,11 @@ from pyrs.ir import (
     SetType,
     TupleType,
     Type,
+    VarTupleType,
     has_unknown,
 )
 
 STDLIB_DIR = Path(__file__).parent / "stdlib"
-
-
-@dataclass(frozen=True)
-class TypeVarType:
-    """Placeholder for a type parameter while a generic call is being matched."""
-
-    name: str
-    is_numeric: bool = False
-    is_copy: bool = False
-    is_hashable: bool = True
-    is_move_type: bool = True
-
-    def rust_type(self) -> str:
-        raise AssertionError(f"Type parameter '{self.name}' was not replaced")
-
-    def __str__(self) -> str:
-        return self.name
 
 
 @dataclass(frozen=True)
@@ -142,6 +127,9 @@ def substitute(ty: PyrsType, env: dict[str, PyrsType]) -> PyrsType | None:
     """`ty` with its type parameters filled in, or None while one of them is not known."""
     if isinstance(ty, TypeVarType):
         return env.get(ty.name)
+    if isinstance(ty, GenericClassType):
+        args = [substitute(a, env) for a in ty.args]
+        return ty.generic.of(tuple(a for a in args if a)) if all(args) else None
     if isinstance(ty, (ListType, SetType)):
         elem = substitute(ty.elem, env)
         return elem and replace(ty, elem=elem)
@@ -168,7 +156,13 @@ def unify(pattern: PyrsType, actual: PyrsType, env: dict[str, PyrsType]) -> None
         elif {known, actual} == {Type.INT, Type.FLOAT}:
             env[pattern.name] = Type.FLOAT
         return
-    if isinstance(pattern, ListType) and isinstance(actual, (ListType, SetType)):
+    if isinstance(pattern, GenericClassType):
+        for p, a in zip(pattern.args, pattern.matched(actual) or (), strict=False):
+            unify(p, a, env)
+    elif isinstance(pattern, VarTupleType) and isinstance(actual, TupleType):
+        for a in actual.elems:
+            unify(pattern.elem, a, env)
+    elif isinstance(pattern, ListType) and isinstance(actual, (ListType, SetType)):
         unify(pattern.elem, actual.elem, env)
     elif isinstance(pattern, SetType) and isinstance(actual, SetType):
         unify(pattern.elem, actual.elem, env)
@@ -176,7 +170,8 @@ def unify(pattern: PyrsType, actual: PyrsType, env: dict[str, PyrsType]) -> None
         unify(pattern.key, actual.key, env)
         unify(pattern.value, actual.value, env)
     elif isinstance(pattern, OptionalType):
-        unify(pattern.inner, actual.inner if isinstance(actual, OptionalType) else actual, env)
+        if actual != Type.VOID:
+            unify(pattern.inner, actual.inner if isinstance(actual, OptionalType) else actual, env)
     elif isinstance(pattern, TupleType) and isinstance(actual, TupleType):
         for p, a in zip(pattern.elems, actual.elems, strict=False):
             unify(p, a, env)

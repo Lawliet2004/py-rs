@@ -22,9 +22,11 @@ from pyrs.frontend.classes import (
 from pyrs.frontend.constants import infer_type, is_immutable, literal, unsafe_use
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.desugar import desugar_function
+from pyrs.frontend.dispatch import _DispatchMixin
 from pyrs.frontend.exprs import _ExprsMixin
 from pyrs.frontend.function_values import FuncValue, _FunctionValuesMixin
 from pyrs.frontend.generators import Generators, UsesGenerator
+from pyrs.frontend.generic_classes import MAX_COPIES, Copy, GenericClass, MissingCopies
 from pyrs.frontend.library import (
     Generic,
     exported_names,
@@ -39,7 +41,7 @@ from pyrs.frontend.narrowing import _NarrowingMixin, assigned_attributes
 from pyrs.frontend.objects import _ObjectsMixin
 from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.frontend.plain_classes import constructor_name
-from pyrs.frontend.prepare import ConstantValue, prepare
+from pyrs.frontend.prepare import ConstantValue, Prepared, prepare
 from pyrs.frontend.scopes import captures, local_names
 from pyrs.frontend.stmts import OuterRetype, Retype, _StmtsMixin
 from pyrs.frontend.types import (
@@ -79,6 +81,7 @@ from pyrs.ir import (
     TupleType,
     Type,
     UnionType,
+    VarTupleType,
     called_functions,
     has_unknown,
     walk,
@@ -87,6 +90,7 @@ from pyrs.ir import (
 
 class _FunctionLowerer(
     _NarrowingMixin,
+    _DispatchMixin,
     _StmtsMixin,
     _ExprsMixin,
     _BuiltinsMixin,
@@ -125,6 +129,7 @@ class _FunctionLowerer(
         attribute_writes: dict[str, frozenset[str]] | None = None,
         func_values: dict[str, FuncValue] | None = None,
         generators: Generators | None = None,
+        generic_classes: dict[str, GenericClass] | None = None,
     ) -> None:
         self.func = func
         self.attribute_writes = attribute_writes or {}
@@ -143,6 +148,7 @@ class _FunctionLowerer(
         self.known_class_types: dict[str, ClassType] = {
             name: cm.ty for name, cm in self.module_classes.items()
         }
+        self.known_class_types.update(generic_classes or {})  # type: ignore[arg-type]
         self.known_class_types.update(type_env or {})  # type: ignore[arg-type]
         self.instances = instances or Instances()
         self.generics = generics or {}
@@ -398,12 +404,13 @@ def _extract_signature(
         raise err(func, f"Function name '{func.name}' is reserved in Rust")
 
     args = func.args
-    if args.vararg or args.kwarg:
+    if args.kwarg:
         raise err(
             func,
-            f"Function '{func.name}' uses unsupported parameter features (*args or **kwargs)",
+            f"Function '{func.name}' uses unsupported parameter features (**kwargs)",
             hint="Use explicit typed parameters",
         )
+    star = [args.vararg] if args.vararg else []
 
     positional = [*args.posonlyargs, *args.args]
     raw_defaults: dict[str, ast.expr] = {
@@ -417,11 +424,12 @@ def _extract_signature(
     )
     kinds = {a.arg: "posonly" for a in args.posonlyargs}
     kinds.update({a.arg: "kwonly" for a in args.kwonlyargs})
+    kinds.update({a.arg: "vararg" for a in star})
 
     params: list[tuple[str, PyrsType]] = []
     defaults: dict[str, Expr] = {}
     iterables: set[str] = set()
-    for arg in [*positional, *args.kwonlyargs]:
+    for arg in [*positional, *star, *args.kwonlyargs]:
         if arg.arg in FORBIDDEN_IDENTS:
             raise err(arg, f"Parameter name '{arg.arg}' is reserved in Rust")
         if arg.annotation is None:
@@ -437,6 +445,9 @@ def _extract_signature(
             allow_none=False,
             known_classes=known_classes,
         )
+        if arg in star:
+            params.append((arg.arg, VarTupleType(ty)))
+            continue
         params.append((arg.arg, ty))
         if _generic_name(arg.annotation) in LIST_LIKE:
             iterables.add(arg.arg)
@@ -695,6 +706,67 @@ def lower_module(
     `exports` names the functions callable from Python; by default, those without a leading `_`.
     `home` is the Python module whose exceptions are raised, instead of compiled copies of them.
     """
+    options: dict[str, Any] = {
+        "module_name": module_name,
+        "checked_overflow": checked_overflow,
+        "exports": exports,
+        "home": home,
+    }
+    copies: list[Copy] = []
+    every_family = False
+    first: PyrsCompileError | None = None
+    while True:
+        try:
+            return _lower_module(parsed, every_family=every_family, copies=tuple(copies), **options)
+        except MissingCopies as missing:
+            copies += [c for c in missing.copies if c not in copies]
+            if missing.endless or len(copies) > MAX_COPIES:
+                raise PyrsCompileError(
+                    f"'{missing.endless or copies[-1][0]}' is used with too many different "
+                    "type arguments",
+                    filename=parsed.filename,
+                ) from None
+        except _WithFamilies as failed:
+            # A concrete class with subclasses means exactly that class if the program allows it.
+            first, every_family = failed.error, True
+        except PyrsCompileError as exc:
+            if first is None or (exc.lineno or 0) > (first.lineno or 0):
+                raise
+            raise first from None
+
+
+class _WithFamilies(Exception):
+    """Compilation failed, but might not if annotations accepted subclasses."""
+
+    def __init__(self, error: PyrsCompileError) -> None:
+        self.error = error
+
+
+def _lower_module(
+    parsed: ParsedSource, *, every_family: bool, copies: tuple[Copy, ...] = (), **options: Any
+) -> ModuleIR:
+    def fail(node: ast.AST, message: str, hint: str | None) -> Exception:
+        return _make_compile_error(parsed, node, message, hint=hint)
+
+    body = _hoist_imports(parsed.module.body)
+    prepared = prepare(body, fail, every_family=every_family, copies=copies)
+    try:
+        return _lower_prepared(parsed, prepared, **options)
+    except PyrsCompileError as exc:
+        if prepared.more_families:
+            raise _WithFamilies(exc) from None
+        raise
+
+
+def _lower_prepared(
+    parsed: ParsedSource,
+    prepared: Prepared,
+    *,
+    module_name: str,
+    checked_overflow: bool,
+    exports: frozenset[str] | None,
+    home: str | None,
+) -> ModuleIR:
     func_nodes: list[ast.FunctionDef] = []
     generics: dict[str, Generic] = {}
     library_names: dict[str, tuple[str, str]] = {}
@@ -710,7 +782,6 @@ def lower_module(
         return _make_compile_error(parsed, node, message, hint=hint)
 
     imported = imported_names(parsed.module)
-    prepared = prepare(_hoist_imports(parsed.module.body), fail)
     for node in map(_implicit_final(parsed.module), prepared.body):
         if isinstance(node, ast.FunctionDef):
             if is_template(node):
@@ -899,6 +970,22 @@ def lower_module(
             name=cls_node.name, frozen=frozen, hashable=frozen and simple, ordered=order and simple
         )
 
+    for name, generic in prepared.generics.items():
+        known_classes[name] = generic  # type: ignore[assignment]
+    for generic in prepared.generics.values():
+        for args, label in generic.copies.items():
+            meant = prepared.aliases.get(label)
+            if label not in known_classes and meant is None:
+                continue  # an abstract class without subclasses
+
+            def read(text: ast.expr, at: ast.ClassDef = generic.node) -> PyrsType:
+                return _parse_type_annotation(
+                    text, parsed=parsed, fallback_node=at, known_classes=known_classes
+                )
+
+            generic.types[label] = known_classes.get(label) or read(meant)  # type: ignore[arg-type]
+            generic.args[label] = tuple(read(ast.parse(a, mode="eval").body) for a in args)
+
     defined: list[ast.stmt] = [*func_nodes, *(c for c, _, _ in dataclass_nodes)]
     defined += [g.node for g in generics.values()]
     module_consts.update(_lower_constants(prepared.constants, defined, parsed))
@@ -963,7 +1050,7 @@ def lower_module(
                             parsed, dec, "Unsupported method decorator on @dataclass"
                         )
                 extras = item.args
-                if extras.kwonlyargs or extras.posonlyargs or extras.vararg or extras.kwarg:
+                if extras.posonlyargs or extras.kwarg:
                     raise _make_compile_error(
                         parsed, item, f"Method '{item.name}' may only use plain typed parameters"
                     )
@@ -976,12 +1063,18 @@ def lower_module(
                     m_params_raw = raw_args[1:]
                 else:
                     m_params_raw = raw_args
+                star = [extras.vararg] if extras.vararg else []
+                m_params_raw = [*m_params_raw, *star, *extras.kwonlyargs]
+                m_kinds = {a.arg: "vararg" for a in star}
+                m_kinds.update({a.arg: "kwonly" for a in extras.kwonlyargs})
                 m_params: list[tuple[str, PyrsType]] = []
                 m_defaults: dict[str, Expr] = {}
                 first = len(raw_args) - len(extras.defaults)
                 raw_defaults = dict(
                     zip((a.arg for a in raw_args[first:]), extras.defaults, strict=True)
                 )
+                named = zip(extras.kwonlyargs, extras.kw_defaults, strict=True)
+                raw_defaults.update({a.arg: d for a, d in named if d is not None})
                 for a in m_params_raw:
                     if a.arg in FORBIDDEN_IDENTS:
                         raise _make_compile_error(parsed, a, f"Parameter '{a.arg}' is reserved")
@@ -992,7 +1085,7 @@ def lower_module(
                         allow_none=False,
                         known_classes=known_classes,
                     )
-                    m_params.append((a.arg, pty))
+                    m_params.append((a.arg, VarTupleType(pty) if a in star else pty))
                     if a.arg in raw_defaults:
                         raw = raw_defaults[a.arg]
                         default_ir, default_fac = _parse_field_default(raw, pty, parsed)
@@ -1023,6 +1116,7 @@ def lower_module(
                     self_mut=s_mut,
                     defaults=m_defaults,
                     returns_self=getattr(item, "pyrs_returns_self", False),
+                    kinds=m_kinds,
                 )
                 methods_map[item.name] = msig
                 method_defs.append((item, msig))
@@ -1048,6 +1142,8 @@ def lower_module(
             members=len({m[0] for m in getattr(cls_node, "pyrs_members", {}).values()}),
             identity=not flags["eq"] and "__eq__" not in methods_map,
             shows_fields=flags["repr"],
+            families=getattr(cls_node, "pyrs_families", ()),
+            shown=getattr(cls_node, "pyrs_shown", ""),
         )
         cls_method_nodes[cls_node.name] = method_defs
 
@@ -1123,6 +1219,7 @@ def lower_module(
         extract_signature=extract,
         attribute_writes=_attribute_writes(func_nodes, cls_method_nodes),
         generators=prepared.generators,
+        generic_classes=prepared.generics,
     )
 
     # Pass 3: lower dataclass methods
@@ -1136,9 +1233,10 @@ def lower_module(
                     name=msig.name,
                     params=(("self", cmeta.ty), *msig.params),
                     return_ty=msig.return_ty,
+                    kinds=msig.kinds,
                 )
             else:
-                full_sig = FuncSig(name=msig.name, params=msig.params, return_ty=msig.return_ty)
+                full_sig = FuncSig(msig.name, msig.params, msig.return_ty, kinds=msig.kinds)
             lowered = _lower_function(
                 m_node,
                 full_sig,
@@ -1185,6 +1283,7 @@ def lower_module(
                 identity=cmeta.identity,
                 shows_fields=cmeta.shows_fields,
                 own_iterator=getattr(cls_node, "pyrs_own_iterator", False),
+                shown=cmeta.shown,
             )
         )
 
@@ -1220,6 +1319,20 @@ def lower_module(
                 "Pass plain values between Python and compiled functions",
             )
         lowered_classes = [replace(c, exported=c.name not in linked) for c in lowered_classes]
+    generic_copies = {n for g in prepared.generics.values() for n in g.copies.values()}
+    if exports is None and generic_copies:
+        for name in sorted(_reachable_classes(lowered_func_list, lowered_classes) & generic_copies):
+            node = next(c for c, *_ in dataclass_nodes if c.name == name)
+            shown = getattr(node, "pyrs_shown", name)
+            raise fail(
+                node,
+                f"Objects of the generic class '{shown}' cannot be passed from or to Python",
+                "Pass plain values, or use it only in functions whose names start with '_'",
+            )
+        lowered_classes = [
+            replace(c, exported=c.exported and c.name not in generic_copies)
+            for c in lowered_classes
+        ]
     module_ir = ModuleIR(
         name=module_name,
         functions=tuple(lowered_func_list),

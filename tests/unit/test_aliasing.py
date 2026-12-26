@@ -41,7 +41,8 @@ def _lower(src: str) -> None:
         (
             """
             def f(n: int) -> list[list[int]]:
-                g = [[0] * n for _ in range(n)]
+                same = [0] * n
+                g = [same, same]
                 for row in g:
                     row.append(1)
                 return g
@@ -106,6 +107,14 @@ def test_visible_sharing_is_rejected(src: str, match: str) -> None:
 @pytest.mark.parametrize(
     "src",
     [
+        # The loop variable stands for the element, see places.py.
+        """
+        def f(n: int) -> list[list[int]]:
+            g = [[0] * n for _ in range(n)]
+            for row in g:
+                row.append(1)
+            return g
+        """,
         # The alias is not read after the change.
         """
         def f(n: int) -> int:

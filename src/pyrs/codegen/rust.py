@@ -17,6 +17,7 @@ from pyrs.codegen.helpers import (
     EXC_TO_VARIANT,
     IN_PLACE_SUPPORT,
     PYTHON_ERROR,
+    VAR_TUPLE_SUPPORT,
     _rust_ident,
     _rust_str,
     _strip_outer_parens,
@@ -47,7 +48,9 @@ from pyrs.ir import (
     MethodCallExpr,
     ModuleIR,
     OptionalType,
+    ParamIR,
     ParamMode,
+    PositionExpr,
     PyrsType,
     ReturnStmt,
     SetType,
@@ -61,8 +64,10 @@ from pyrs.ir import (
     UnionWrapExpr,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
     called_functions,
     contains_float,
+    element_types,
     find_mutations,
     is_mutable,
     place_root,
@@ -90,6 +95,10 @@ _VARIANT_TO_PYEXC = {
     "StopIteration": "PyStopIteration",
     "Python": "PyRuntimeError",
 }
+
+
+def _has_var_tuple(ty: PyrsType) -> bool:
+    return isinstance(ty, VarTupleType) or any(_has_var_tuple(t) for t in element_types(ty))
 
 
 class _RustEmitter(
@@ -131,6 +140,7 @@ class _RustEmitter(
         self._tmp_counter = 0
         self._recursive_fns: set[str] = set()
         self._writes_back = False
+        self._var_tuples = False  # whether a `tuple[T, ...]` goes to or comes from Python
         self._clones: frozenset[str] = frozenset()
         self._cursors: frozenset[str] = frozenset()
         self._calls_python = any(
@@ -308,6 +318,11 @@ class _RustEmitter(
             kind = "deque" if isinstance(expr.value.ty, DequeType) else "list"
             found = self._prop(f"{self._use_helper(f'py_{kind}_get_mut')}({owner}, {idx})")
             return f"{{ {pre}{found} }}" if pre else f"({found})"
+        if isinstance(expr, IndexExpr) and isinstance(expr.index, PositionExpr):
+            owner = self._emit_place_mut(expr.value, checked=checked)
+            pre, at = self._hoist(expr.index.value, checked=checked)
+            found = self._prop(f"{self._use_helper('py_dict_at_mut')}({owner}, {at})")
+            return self._block(pre, found)
         if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, DictType):
             owner = self._emit_place_mut(expr.value, checked=checked)
             pre, key = self._hoist(expr.index, checked=checked)
@@ -330,7 +345,7 @@ class _RustEmitter(
         if key.ty == Type.STR:
             return f"CoreError::Key(({ref}).to_string())"
         self._use_helper("PyRepr")
-        return f"CoreError::KeyRepr(PyRepr::py_repr({ref}))"
+        return f"CoreError::KeyRepr({self._repr_of(key.ty, ref)})"
 
     def _ordering(self, ty: PyrsType, a: str, b: str) -> str:
         """Rust `Ordering` between references `a` and `b`, matching Python's `<`."""
@@ -396,9 +411,11 @@ class _RustEmitter(
             self._register_type(fn.return_ty)
 
     def _emit_core_union(self, uty: UnionType) -> str:
+        classes = [n.name for v in uty.variants for n in walk(v) if isinstance(n, ClassType)]
+        comparable = all(self._is_comparable(self._class_map[n]) for n in classes)
         lines = [
             "    #[allow(non_camel_case_types, dead_code)]",
-            "    #[derive(Debug, Clone, PartialEq)]",
+            f"    #[derive(Debug, Clone{', PartialEq' if comparable else ''})]",
             f"    pub enum {uty.enum_name} {{",
         ]
         for v in uty.variants:
@@ -452,7 +469,8 @@ class _RustEmitter(
         return "\n".join(lines)
 
     def _contains_class(self, ty: PyrsType) -> bool:
-        if isinstance(ty, (ClassType, UnionType)):
+        """Whether values look different on the Python side and need converting."""
+        if isinstance(ty, (ClassType, UnionType, VarTupleType)):
             return True
         if isinstance(ty, (ListType, SetType)):
             return self._contains_class(ty.elem)
@@ -469,6 +487,9 @@ class _RustEmitter(
             return py_class_ident(ty.name)
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}"
+        if isinstance(ty, VarTupleType):
+            self._var_tuples = True
+            return f"PyVarTuple<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, ListType):
             return f"Vec<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, SetType):
@@ -492,6 +513,11 @@ class _RustEmitter(
             return f"({expr}).inner"
         if isinstance(ty, UnionType):
             return f"({expr}).into()"
+        if isinstance(ty, VarTupleType):
+            return self._py_to_core(ListType(ty.elem), f"({expr}).0")
+        if isinstance(ty, SetType):
+            inner = self._py_to_core(ty.elem, "__v")
+            return f"({expr}).into_iter().map(|__v| {inner}).collect::<{ty.rust_type()}>()"
         if isinstance(ty, ListType):
             inner = self._py_to_core(ty.elem, "__v")
             return f"({expr}).into_iter().map(|__v| {inner}).collect::<Vec<_>>()"
@@ -519,6 +545,12 @@ class _RustEmitter(
             return f"{py_class_ident(ty.name)} {{ inner: {expr} }}"
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}::from({expr})"
+        if isinstance(ty, VarTupleType):
+            return f"PyVarTuple({self._core_to_py(ListType(ty.elem), expr)})"
+        if isinstance(ty, SetType):
+            inner = self._core_to_py(ty.elem, "__v")
+            made = self._py_rust_type(ty)
+            return f"({expr}).into_iter().map(|__v| {inner}).collect::<{made}>()"
         if isinstance(ty, ListType):
             inner = self._core_to_py(ty.elem, "__v")
             return f"({expr}).into_iter().map(|__v| {inner}).collect::<Vec<_>>()"
@@ -539,6 +571,34 @@ class _RustEmitter(
             return f"{{ let __t = {expr}; ({parts}) }}"
         return expr
 
+    def _repr_of(self, ty: PyrsType, ref: str) -> str:
+        """`repr()` of the value behind a reference."""
+        self._use_helper("PyRepr")
+        if not _has_var_tuple(ty):
+            return f"PyRepr::py_repr({ref})"
+        self._use_helper("VarTuple")
+        return f"PyRepr::py_repr(&{self._with_tuples(ty, f'(*{ref}).clone()')})"
+
+    def _with_tuples(self, ty: PyrsType, expr: str) -> str:
+        """`expr` with its `tuple[T, ...]` parts marked, as they are stored like lists."""
+        if not _has_var_tuple(ty):
+            return expr
+        if isinstance(ty, TupleType):
+            parts = ", ".join(self._with_tuples(e, f"__t.{i}") for i, e in enumerate(ty.elems))
+            return f"{{ let __t = {expr}; ({parts},) }}"
+        if isinstance(ty, OptionalType):
+            return f"({expr}).map(|__v| {self._with_tuples(ty.inner, '__v')})"
+        if isinstance(ty, DictType):
+            key, value = self._with_tuples(ty.key, "__k"), self._with_tuples(ty.value, "__v")
+            made = "indexmap::IndexMap<_, _>"
+            return f"({expr}).into_iter().map(|(__k, __v)| ({key}, {value})).collect::<{made}>()"
+        assert isinstance(ty, (ListType, SetType))
+        inner = f"({expr}).into_iter().map(|__v| {self._with_tuples(ty.elem, '__v')})"
+        if isinstance(ty, VarTupleType):
+            return f"VarTuple({inner}.collect::<Vec<_>>())"
+        made = ty.rust_type().split("<")[0]
+        return f"{inner}.collect::<{made}<_>>()"
+
     def _map_err_arms(self, variants: tuple[str, ...]) -> list[str]:
         arms: list[str] = []
         for v in variants:
@@ -551,11 +611,18 @@ class _RustEmitter(
                     f"                .unwrap_or_else(|| {exc}::new_err(msg)),"
                 )
             elif v == "KeyRepr":
-                # Rebuild integer keys so that `exc.args[0]` equals the missing key.
+                # Rebuild the key so that `exc.args[0]` equals the missing one.
                 arms.append(
                     "            CoreError::KeyRepr(msg) => match msg.parse::<i64>() {\n"
                     f"                Ok(key) => {exc}::new_err(key),\n"
-                    f"                Err(_) => {exc}::new_err(msg),\n"
+                    "                Err(_) => Python::attach(|py| {\n"
+                    '                    let ast = py.import("ast");\n'
+                    '                    match ast.and_then(|m| m.call_method1("literal_eval", '
+                    "(&msg,))) {\n"
+                    f"                        Ok(key) => {exc}::new_err((key.unbind(),)),\n"
+                    f"                        Err(_) => {exc}::new_err(msg),\n"
+                    "                    }\n"
+                    "                }),\n"
                     "            },"
                 )
             else:
@@ -599,7 +666,12 @@ class _RustEmitter(
         py_blocks += [self._emit_py_wrapper(f) for f in self.module.functions if not f.is_private]
         # Emitting bodies registers any union types they use.
         core_unions = [self._emit_core_union(u) for u in self._union_types.values()]
-        py_unions = [self._emit_py_union(u) for u in self._union_types.values()]
+        internal = {cls.name for cls in self.module.classes if not cls.exported}
+        py_unions = [
+            self._emit_py_union(u)
+            for u in self._union_types.values()
+            if not any(isinstance(t, ClassType) and t.name in internal for t in walk(u))
+        ]
 
         array_helpers = [ARRAY_HELPER_DEFS[h] for h in self._helpers if h in ARRAY_HELPER_DEFS]
         core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
@@ -624,6 +696,7 @@ class _RustEmitter(
             lines += [runtime_blocks[0], *const_lines]
             for block in runtime_blocks[1:]:
                 lines += ["", block]
+        asks_version = self._use_runtime_crate or any("fn set_python_version" in x for x in lines)
         for block in core_blocks:
             lines += ["", block]
         lines.append("}")
@@ -657,12 +730,14 @@ class _RustEmitter(
         for ce in own_exceptions:
             lines.append("    #[pymodule_export]")
             lines.append(f"    use super::{_rust_ident(ce.name)};")
-        if self.module.constants:
+        if self.module.constants or asks_version:
             lines += [
                 "",
                 "    #[pymodule_init]",
                 "    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
             ]
+            if asks_version:
+                lines.append("        core_impl::set_python_version(m.py().version_info().minor);")
             for c in self.module.constants:
                 value = f"core_impl::{_rust_ident(c.name)}"
                 if not isinstance(c.ty, Type):
@@ -682,6 +757,8 @@ class _RustEmitter(
             lines += ["", PYTHON_ERROR]
         if self._writes_back:
             lines += ["", IN_PLACE_SUPPORT]
+        if self._var_tuples:
+            lines += ["", VAR_TUPLE_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
             lines += ["", block]
         lines += ["}", ""]
@@ -704,29 +781,33 @@ class _RustEmitter(
                     stack.extend(graph.get(cur, ()))
         return recursive
 
-    def _py_signature(self, fn: FunctionIR) -> list[str]:
+    def _py_signature(self, params: tuple[ParamIR, ...], indent: str = "    ") -> list[str]:
         """`#[pyo3(signature)]` attribute when defaults or parameter kinds need one."""
-        if all(p.default is None and p.kind == "normal" for p in fn.params):
+        if all(p.default is None and p.kind == "normal" for p in params):
             return []
         parts: list[str] = []
         prev = None
-        for p in fn.params:
+        for p in params:
             if prev == "posonly" and p.kind != "posonly":
                 parts.append("/")
-            if p.kind == "kwonly" and prev != "kwonly":
+            if p.kind == "kwonly" and prev not in ("kwonly", "vararg"):
                 parts.append("*")
             ident = _rust_ident(p.name)
-            if p.default is None:
+            if p.kind == "vararg":
+                parts.append(f"*{ident}")
+            elif p.default is None:
                 parts.append(ident)
             else:
                 default = self._emit_expr(p.default, checked=False)
                 if isinstance(p.default, ConstructExpr):
-                    default = self._core_to_py(p.ty, f"core_impl::{default}")
+                    default = f"core_impl::{default}"
+                if isinstance(p.default, ConstructExpr) or _has_var_tuple(p.default.ty):
+                    default = self._core_to_py(p.ty, default)
                 parts.append(f"{ident}={default}")
             prev = p.kind
         if prev == "posonly":
             parts.append("/")
-        return [f"    #[pyo3(signature = ({', '.join(parts)}))]"]
+        return [f"{indent}#[pyo3(signature = ({', '.join(parts)}))]"]
 
     def _emit_py_wrapper(self, fn: FunctionIR) -> str:
         changed = [
@@ -846,7 +927,7 @@ class _RustEmitter(
             )
         else:
             body = "\n".join([*pre_lines, f"        {call_expr}"])
-        attrs = "\n".join(["    #[pyfunction]", *self._py_signature(fn)])
+        attrs = "\n".join(["    #[pyfunction]", *self._py_signature(fn.params)])
         return (
             f"{attrs}\n    fn {fname}{lt}({params_sig}) -> PyResult<{ret_rust}> {{\n{body}\n    }}"
         )
@@ -1063,12 +1144,18 @@ class _RustEmitter(
         if isinstance(expr.value.ty, TupleType):
             assert isinstance(expr.index, ConstExpr)
             return f"&({owner}).{expr.index.value}"
+        if isinstance(expr.index, PositionExpr):
+            at = _strip_outer_parens(self._emit_expr(expr.index.value, checked=checked))
+            return self._prop(f"{self._use_helper('py_dict_at')}({owner}, {at})")
         if isinstance(expr.value.ty, DictType):
             return self._emit_dict_lookup(
                 f"({owner}).get(__PYRS_KEY__)", expr.index, checked=checked
             )
         idx = self._emit_expr(expr.index, checked=checked)
-        return self._prop(f"{self._use_helper('py_list_get_ref')}({owner}, {idx})")
+        helper = (
+            "py_tuple_get_ref" if isinstance(expr.value.ty, VarTupleType) else "py_list_get_ref"
+        )
+        return self._prop(f"{self._use_helper(helper)}({owner}, {idx})")
 
     def _changed_inside(self, body: object) -> set[str]:
         """Variables that change in the middle of an expression, which rules out borrowing."""

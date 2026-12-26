@@ -1,0 +1,73 @@
+# --- comprehension changes elements
+@dataclass
+class C1:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C1(i) for i in range(k)]
+    ys = [x.bump() for x in xs]
+    return sum(ys) + sum(x.n for x in xs)
+
+# --- same object twice in a list
+class Base(ABC):
+    def __init__(self) -> None:
+        self.n = 0
+    @abstractmethod
+    def go(self) -> None: ...
+class A(Base):
+    def go(self) -> None:
+        self.n += 1
+class B(Base):
+    def go(self) -> None:
+        self.n += 2
+def f(k: int) -> int:
+    a = A()
+    xs: list[Base] = [a, a, B()]
+    for x in xs:
+        x.go()
+    return sum(x.n for x in xs)
+
+# --- method missing in one class
+class A:
+    def __init__(self) -> None:
+        self.n = 0
+    def go(self) -> int:
+        return 1
+class B:
+    def __init__(self) -> None:
+        self.n = 0
+def _g(x: A | B) -> int:
+    return x.go()
+def f(k: int) -> int:
+    return _g(A()) + _g(B())
+
+# --- abstract class is instantiated
+class Base(ABC):
+    @abstractmethod
+    def go(self) -> int: ...
+class A(Base):
+    def go(self) -> int:
+        return 1
+def f(k: int) -> int:
+    b = Base()
+    return b.go()
+
+# --- change through a base variable is seen elsewhere
+class Base(ABC):
+    def __init__(self) -> None:
+        self.n = 0
+    @abstractmethod
+    def go(self) -> None: ...
+class A(Base):
+    def go(self) -> None:
+        self.n += 1
+class B(Base):
+    def go(self) -> None:
+        self.n += 2
+def f(k: int) -> int:
+    a = A()
+    x: Base = a
+    x.go()
+    return a.n

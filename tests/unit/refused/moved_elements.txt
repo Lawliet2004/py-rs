@@ -1,0 +1,108 @@
+# --- pop moves positions
+def b1(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    row = g[1]
+    g.pop(0)
+    row.append(5)
+    return g
+
+# --- sort moves positions
+def b2(n: int) -> list[list[int]]:
+    g = [[-i] for i in range(n)]
+    row = g[0]
+    g.sort()
+    row.append(5)
+    return g
+
+# --- insert in loop
+def b3(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    for x in g:
+        if len(g) < 5:
+            g.insert(0, [9])
+        x.append(1)
+    return g
+
+# --- replaced element
+def b4(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    row = g[0]
+    g[0] = [7]
+    row.append(5)
+    return g
+
+# --- list rebound
+def b5(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    row = g[0]
+    old = len(g)
+    g = [[1, 2, 3]]
+    row.append(old)
+    return g
+
+# --- list rebound in loop
+def b6(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    for x in g:
+        x.append(1)
+        g = [[0]]
+    return g
+
+# --- helper replaces
+def _drop(g: list[list[int]]) -> None:
+    g.pop(0)
+def b7(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    row = g[1]
+    _drop(g)
+    row.append(5)
+    return g
+
+# --- method replaces
+class Bx:
+    def __init__(self) -> None:
+        self.g = [[1], [2], [3]]
+    def cut(self) -> None:
+        self.g = self.g[1:]
+    def go(self) -> list[list[int]]:
+        row = self.g[1]
+        self.cut()
+        row.append(5)
+        return self.g
+def b8(n: int) -> list[list[int]]:
+    return Bx().go()
+
+# --- dict grows while iterated
+def b9(n: int) -> dict[int, list[int]]:
+    d: dict[int, list[int]] = {1: [1]}
+    for k, v in d.items():
+        v.append(k)
+        d[k + n] = [0]
+    return d
+
+# --- stored twice
+def b10(n: int) -> list[list[int]]:
+    row = [0]
+    g: list[list[int]] = []
+    for i in range(n):
+        g.append(row)
+        row.append(i)
+    return g
+
+# --- loop carried removal
+def b11(n: int) -> list[list[int]]:
+    g = [[i] for i in range(n)]
+    last = g[0]
+    for i in range(n):
+        last.append(i)
+        if i == 1:
+            g.reverse()
+    return g
+
+# --- dict del then readd
+def b12(n: int) -> dict[str, list[int]]:
+    d = {"a": [1], "b": [2]}
+    v = d["b"]
+    del d["a"]
+    v.append(n)
+    return d

@@ -16,7 +16,7 @@ from pathlib import Path
 RUNTIME_DIR = Path(__file__).resolve().parents[1] / "_runtime"
 
 _NAME_RE = re.compile(
-    r"^(?:pub )?(?:fn|struct|enum|trait|const) (\w+)|^\s+static (\w+)|^macro_rules! (\w+)", re.M
+    r"^(?:pub )?(?:fn|struct|enum|trait|const) (\w+)|^\s*static (\w+)|^macro_rules! (\w+)", re.M
 )
 _IMPL_RE = re.compile(r"^impl(?:<.*?>)? (?:([\w:]+)(?:<.*?>)? for )?(\w+)", re.M)
 _WORD_RE = re.compile(r"\w+")
@@ -38,7 +38,8 @@ def _item_name(text: str) -> str:
     impl = _IMPL_RE.search(text)
     if impl is not None:
         # `impl PyRepr for X` belongs to the trait; `impl Iterator for PyRange` to the type.
-        return "PyRepr" if impl.group(1) == "PyRepr" else impl.group(2)
+        own = impl.group(2) == "VarTuple"
+        return "PyRepr" if impl.group(1) == "PyRepr" and not own else impl.group(2)
     match = _NAME_RE.search(text)
     if match is None:
         raise AssertionError(f"Unrecognised runtime item:\n{text}")
@@ -106,6 +107,8 @@ def inline_runtime(helpers: Iterable[str], body: str) -> tuple[list[str], tuple[
         needed |= pending
         text = "\n".join(i.text for i in items if i.name in pending)
         pending = (set(_WORD_RE.findall(text)) & names) - needed
+        if "PYTHON_MINOR" in pending:
+            pending.add("set_python_version")
         if with_message and "CoreError::Key(" in text and "py_str_repr" not in needed:
             pending.add("py_str_repr")
     chosen = [i.text for i in items if i.name in needed]

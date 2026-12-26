@@ -6,6 +6,7 @@ import ast
 from dataclasses import dataclass, field
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.generic_classes import GenericClass
 from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.ir import (
     ArrayType,
@@ -25,6 +26,7 @@ from pyrs.ir import (
     Type,
     UnaryOpKind,
     UnionType,
+    VarTupleType,
 )
 
 FORBIDDEN_CALLS = frozenset(
@@ -186,6 +188,7 @@ class MethodSig:
     self_mut: bool = False
     defaults: dict[str, Expr] = field(default_factory=dict)
     returns_self: bool = False
+    kinds: dict[str, str] = field(default_factory=dict)  # only "kwonly" and "vararg" entries
 
 
 @dataclass(frozen=True)
@@ -201,6 +204,8 @@ class ClassMeta:
     shows_fields: bool = True  # repr() lists the fields
     members: int = 0  # how many an enum has
     generators: dict[str, str] = field(default_factory=dict)  # functions behind such methods
+    shown: str = ""  # its name in the source, if that is a different one
+    families: tuple[str, ...] = ()  # base classes and protocols used as types, see families.py
 
     def field_by_name(self, name: str) -> FieldIR | None:
         for f in self.fields:
@@ -416,7 +421,15 @@ def _parse_type_annotation(
                 )
             return ty
         if known_classes and node.id in known_classes:
-            return known_classes[node.id]
+            known = known_classes[node.id]
+            if isinstance(known, GenericClass):
+                raise _make_compile_error(
+                    parsed,
+                    node,
+                    f"'{node.id}' needs its type arguments here",
+                    hint=f"Write {node.id}[{', '.join(known.params)}] with the actual types",
+                )
+            return known
 
     # PEP 604 `A | B | None`
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
@@ -454,6 +467,22 @@ def _parse_type_annotation(
 
     if isinstance(node, ast.Subscript) and _generic_name(node) is not None:
         container = _generic_name(node)
+        generic = (known_classes or {}).get(container or "")
+        if isinstance(generic, GenericClass):
+            given = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if len(given) != len(generic.params):
+                wanted = len(generic.params)
+                raise _make_compile_error(
+                    parsed, node, f"'{container}' has {wanted} type parameter(s), got {len(given)}"
+                )
+            return generic.of(
+                tuple(
+                    _parse_type_annotation(
+                        g, parsed=parsed, fallback_node=g, known_classes=known_classes
+                    )
+                    for g in given
+                )
+            )
         if container in ("Annotated", "Final"):
             first = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) else node.slice
             return _parse_type_annotation(
@@ -526,6 +555,19 @@ def _parse_type_annotation(
                     raise _make_compile_error(
                         parsed, node, "Empty tuple type 'tuple[()]' is not supported"
                     )
+                last = node.slice.elts[-1]
+                if len(node.slice.elts) == 2 and isinstance(last, ast.Constant):
+                    if last.value is Ellipsis:
+                        first = node.slice.elts[0]
+                        return VarTupleType(
+                            _parse_type_annotation(
+                                first,
+                                parsed=parsed,
+                                fallback_node=first,
+                                allow_none=False,
+                                known_classes=known_classes,
+                            )
+                        )
                 elems = tuple(
                     _parse_type_annotation(
                         e,

@@ -10,6 +10,7 @@ import ast
 from collections.abc import Iterable, Mapping
 
 from pyrs.frontend.classes import SETTER_PREFIX
+from pyrs.frontend.generic_classes import GenericClass
 from pyrs.frontend.types import (
     TYPE_MAP,
 )
@@ -157,7 +158,13 @@ class _NarrowingMixin:
             ty = ty.inner
         wanted = test.args[1]
         names = wanted.elts if isinstance(wanted, ast.Tuple) else [wanted]
-        targets = {self._named_type(n) for n in names}
+        targets: set[PyrsType | None] = set()
+        for n in names:
+            generic = self.known_class_types.get(n.id) if isinstance(n, ast.Name) else None
+            if isinstance(generic, GenericClass):
+                targets |= set(self._copies_in(generic, ty))
+            else:
+                targets.add(self._named_type(n))
         if Type.INT in targets:
             targets.add(Type.BOOL)  # bool is a subclass of int
         variants = ty.variants if isinstance(ty, UnionType) else (ty,)
@@ -204,6 +211,14 @@ class _NarrowingMixin:
         if seen is not None and (key := place_key(seen[0])) is not None:
             ruled_out[key] = ruled_out.get(key, frozenset()) | seen[1]
         rest.test.pyrs_ruled_out = ruled_out  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _copies_in(generic: GenericClass, ty: PyrsType) -> list[PyrsType]:
+        """The types that `Stack` in isinstance(x, Stack) can be, for `x` of type `ty`."""
+        if isinstance(ty, OptionalType):
+            ty = ty.inner
+        variants = ty.variants if isinstance(ty, UnionType) else (ty,)
+        return [v for v in variants if str(v) in generic.args]
 
     def _named_type(self, node: ast.expr) -> PyrsType | None:
         if isinstance(node, ast.Name):

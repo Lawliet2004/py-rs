@@ -13,6 +13,7 @@ from pyrs.ir import (
     ListType,
     MethodCallExpr,
     NoneExpr,
+    OptionalType,
     SetType,
     Type,
     VarExpr,
@@ -116,7 +117,8 @@ class _MethodsMixin:
             message = '"tuple.index(x): x not in tuple".to_string()'
         elif self._index_error_names_value:
             self._use_helper("PyRepr")
-            message = f'format!("{{}} is not in list", PyRepr::py_repr({tmp}))'
+            shown = self._repr_of(expr.args[0].ty, tmp)
+            message = f'format!("{{}} is not in list", {shown})'
         else:
             message = '"list.index(x): x not in list".to_string()'
         call = (
@@ -384,7 +386,9 @@ class _MethodsMixin:
             if method == "get_opt":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 k_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"({ref_d}).get({k_ref}).cloned()"
+                found = f"({ref_d}).get({k_ref}).cloned()"
+                nested = isinstance(expr.receiver.ty.value, OptionalType)
+                return f"{found}.flatten()" if nested else found
             if method == "get":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 k_ref = self._emit_ref_expr(expr.args[0], checked=checked)

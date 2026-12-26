@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 import pytest
 
@@ -84,10 +85,11 @@ def test_math_builtins_and_domain_errors():
     def take_sqrt(x: float) -> float:
         return math.sqrt(x)
 
-    with pytest.raises(ValueError, match="math domain error"):
-        take_sqrt(-4.0)
-    with pytest.raises(ValueError, match="math domain error"):
-        safe_log(0.0)
+    for compiled, original, value in ((take_sqrt, math.sqrt, -4.0), (safe_log, math.log, 0.0)):
+        with pytest.raises(ValueError) as expected:
+            original(value)
+        with pytest.raises(ValueError, match=re.escape(str(expected.value))):
+            compiled(value)
 
 
 def test_str_methods_and_unicode():

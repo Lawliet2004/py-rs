@@ -43,6 +43,13 @@ _CHECKED_MATH = {
 }
 
 
+# How CPython 3.14 describes the values that a function accepts.
+_ACCEPTED = {
+    **dict.fromkeys(("sin", "cos", "tan"), "a finite input"),
+    **dict.fromkeys(("asin", "acos"), "a number in range from -1 up to 1"),
+}
+
+
 class _BuiltinsMixin:
     """Builtin, math, sorted, and generator reduction emission mixin."""
 
@@ -70,7 +77,8 @@ class _BuiltinsMixin:
         if name in _CHECKED_MATH:
             tmp = self._next_tmp("m")
             helper = self._use_helper("py_math_check")
-            call = self._prop(f"{helper}({tmp}, {tmp}.{_CHECKED_MATH[name]}())")
+            result = f"{tmp}.{_CHECKED_MATH[name]}()"
+            call = self._prop(f'{helper}({tmp}, {result}, "{_ACCEPTED.get(name, "")}")')
             return f"{{ let {tmp}: f64 = {a0}; {call} }}"
         if name in ("atan2", "hypot", "copysign"):
             return f"({a0}).{name}({args_f[1]})"
@@ -153,6 +161,7 @@ class _BuiltinsMixin:
                 if expr.cond is not None
                 else None
             )
+        target = self._mut_if_changed(expr.target, (expr.elt, expr.cond)) + target
         acc = self._next_tmp("red")
         if expr.func == "next":
             step = f"{{ {acc} = Some({elt_code}); break; }}"
@@ -277,6 +286,22 @@ class _BuiltinsMixin:
             return self._block(setup, self._prop(f"{_rust_ident(expr.func_name)}({args_code})"))
 
         name = expr.func_name
+        if name in ("__position", "__find"):
+            container, key = expr.args
+            ref = self._emit_ref_expr(container, checked=checked)
+            if isinstance(container.ty, ListType):
+                idx = _strip_outer_parens(self._emit_expr(key, checked=checked))
+                return self._prop(f"{self._use_helper('py_position')}(({ref}).len(), {idx})")
+            found = f"({ref}).get_index_of(__PYRS_KEY__).map(|__i| __i as i64)"
+            if name == "__position":
+                return self._emit_dict_lookup(found, key, checked=checked)
+            pre, code = self._hoist_ref(key, checked=checked)
+            return self._block(pre, found.replace("__PYRS_KEY__", code))
+        if name == "__key_at":
+            ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            at = _strip_outer_parens(self._emit_expr(expr.args[1], checked=checked))
+            code = self._prop(f"{self._use_helper('py_dict_key_at')}({ref}, {at})")
+            return f"*{code}" if expr.ty.is_copy else f"({code}).clone()"
         if name == "__print":
             text = self._emit_ref_expr(expr.args[0], checked=checked)
             flush = self._emit_expr(expr.args[1], checked=checked)

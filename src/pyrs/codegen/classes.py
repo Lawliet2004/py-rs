@@ -103,17 +103,6 @@ class _ClassesMixin:
         others = {n.name for n in inner} - seen
         return all(self._is_comparable(self._class_map[n], seen) for n in others)
 
-    def _method_signature(self, m: MethodIR) -> list[str]:
-        if all(p.default is None for p in m.params):
-            return []
-        parts = [
-            _rust_ident(p.name)
-            if p.default is None
-            else f"{_rust_ident(p.name)}={self._emit_expr(p.default, checked=False)}"
-            for p in m.params
-        ]
-        return [f"        #[pyo3(signature = ({', '.join(parts)}))]"]
-
     def _emit_constructor(self, cls: ClassIR) -> list[str]:
         """`#[new]` for a class whose instances are built by a compiled function."""
         fn = self._func_map[cls.init]
@@ -124,7 +113,7 @@ class _ClassesMixin:
             params.append(f"{ident}: {self._py_rust_type(p.ty)}")
             value = self._py_to_core(p.ty, ident)
             args.append(f"&{value}" if p.mode == ParamMode.BORROW else value)
-        signature = [f"    {line}" for line in self._py_signature(fn)]
+        signature = [f"    {line}" for line in self._py_signature(fn.params)]
         checks = [
             f"            if {_rust_ident(p.name)}.is_some() {{ return Err(PyTypeError::new_err("
             f"\"{cls.name}() changes its argument '{p.name}' in place, which compiled code cannot "
@@ -245,7 +234,7 @@ class _ClassesMixin:
         elif "__print" in self._builtins_used(m.function):
             why = "prints while it runs"
         lines = [
-            *self._method_signature(shown),
+            *self._py_signature(shown.params, "        "),
             f"        fn {_rust_ident(m.name)}({', '.join(given)}) -> PyResult<PyrsGenerator> {{",
         ]
         if why or (refuses := self._changed_arguments(shown, title)):
@@ -296,7 +285,9 @@ class _ClassesMixin:
         for fld in cls.fields:
             value = f"self.{_rust_ident(fld.name)}"
             shown = (
-                f'format!("{{:?}}", {value})' if _opaque_repr(fld.ty) else f"({value}).py_repr()"
+                f'format!("{{:?}}", {value})'
+                if _opaque_repr(fld.ty)
+                else self._repr_of(fld.ty, f"&{value}")
             )
             if fld.is_boxed:
                 shown = f"{self._use_helper('py_boxed_repr')}(&*{value})"
@@ -304,11 +295,11 @@ class _ClassesMixin:
         if any(m.name == "__repr__" for m in cls.methods):
             body = "self.__repr__().unwrap_or_default()"
         elif not cls.shows_fields:
-            body = f'"<{cls.name} object>".to_string()'
+            body = f'"<{cls.shown or cls.name} object>".to_string()'
         elif parts:
-            body = f'format!("{cls.name}({{}})", [{", ".join(parts)}].join(", "))'
+            body = f'format!("{cls.shown or cls.name}({{}})", [{", ".join(parts)}].join(", "))'
         else:
-            body = f'"{cls.name}()".to_string()'
+            body = f'"{cls.shown or cls.name}()".to_string()'
         return [
             "",
             f"    impl PyRepr for {_rust_ident(cls.name)} {{",
@@ -504,7 +495,7 @@ class _ClassesMixin:
                 lines.append("        }")
             elif m.kind == "staticmethod":
                 lines.append("        #[staticmethod]")
-                lines += self._method_signature(m)
+                lines += self._py_signature(m.params, "        ")
                 p_sig = ", ".join(
                     ["__py: Python<'_>"]
                     + [f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params]
@@ -523,7 +514,7 @@ class _ClassesMixin:
                     lines.append(f"            {call}")
                 lines.append("        }")
             else:
-                lines += self._method_signature(m)
+                lines += self._py_signature(m.params, "        ")
                 self_sig = "&mut self" if m.self_mut else "&self"
                 p_list = [self_sig, "__py: Python<'_>"] + [
                     f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params

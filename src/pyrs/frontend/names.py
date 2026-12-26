@@ -63,7 +63,7 @@ def _annotations(node: ast.AST) -> list[ast.expr]:
 
 def _locals(fn: ast.FunctionDef) -> set[str]:
     args = fn.args
-    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
+    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg] if a}
     return names | {
         n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
     }

@@ -24,7 +24,7 @@ from pyrs.frontend.types import _make_compile_error
 RESERVED_PREFIX = "__pyrs_"
 
 # Builtins that consume a whole iterable, so a generator argument may be materialised first.
-_EAGER_CONSUMERS = frozenset({"min", "max", "sorted", "list", "set", "dict", "sum"})
+_EAGER_CONSUMERS = frozenset({"min", "max", "sorted", "list", "tuple", "set", "dict", "sum"})
 
 _PERCENT_RE = re.compile(
     r"%(?:(?P<pct>%)|(?P<flags>[-0+ ]*)(?P<width>\d*)(?P<prec>\.\d+)?(?P<conv>[sdifegEGxXor]))"
@@ -58,7 +58,20 @@ def _has_call(node: ast.AST) -> bool:
 
 _PURE_CALLS = frozenset(
     {"int", "float", "str", "bool", "len", "abs", "ord", "chr", "round", "repr", "min", "max"}
-    | {"sum", "sorted", "list", "set", "dict", "range", "divmod", "pow", "hex", "bin", "oct"}
+    | {
+        "sum",
+        "sorted",
+        "list",
+        "tuple",
+        "set",
+        "dict",
+        "range",
+        "divmod",
+        "pow",
+        "hex",
+        "bin",
+        "oct",
+    }
 )
 _PURE_METHODS = frozenset(
     {"strip", "lstrip", "rstrip", "lower", "upper", "split", "get", "isdigit", "isalpha", "join"}

@@ -445,7 +445,9 @@ class ClassRewriter:
         self, cls: ast.ClassDef, members: _Members
     ) -> tuple[list[ast.AnnAssign], ast.FunctionDef]:
         assert members.init is not None
-        init = _OwnClass(cls.name).visit(copy.deepcopy(members.init))
+        init = _OwnClass(cls.name, getattr(cls, "pyrs_shown", cls.name)).visit(
+            copy.deepcopy(members.init)
+        )
         init = self._constants(cls, members).visit(init)
         assert isinstance(init, ast.FunctionDef)
         if not init.args.args or init.args.args[0].arg != "self":
@@ -613,7 +615,7 @@ class ClassRewriter:
         elif not func.args.args or func.args.args[0].arg != "self":
             if "staticmethod" not in marks and func.args.args:
                 raise self.fail(func, f"Method '{func.name}' must take 'self' first", None)
-        func = _OwnClass(cls.name).visit(func)
+        func = _OwnClass(cls.name, getattr(cls, "pyrs_shown", cls.name)).visit(func)
         for n in ast.walk(func):
             if (isinstance(n, ast.Name) and n.id == "Self") or (
                 isinstance(n, ast.Constant) and n.value in ("Self", cls.name)
@@ -723,8 +725,9 @@ def is_type_of(node: ast.AST, name: str) -> bool:
 class _OwnClass(ast.NodeTransformer):
     """The class of `self` is known when a method is compiled, as each class has its own copy."""
 
-    def __init__(self, cls: str) -> None:
+    def __init__(self, cls: str, shown: str) -> None:
         self.cls = cls
+        self.shown = shown
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
         if is_type_of(node, "self"):
@@ -741,7 +744,7 @@ class _OwnClass(ast.NodeTransformer):
             and isinstance(node.value, ast.Name)
             and node.value.id == self.cls
         ):
-            return ast.copy_location(ast.Constant(self.cls), node)
+            return ast.copy_location(ast.Constant(self.shown), node)
         return node
 
 
@@ -1012,6 +1015,8 @@ class _FieldTypes:
                 return source if _base_name(source) == "dict" else None
             if name in ("int", "float", "str", "bool") or name in self.classes:
                 return _name(name)
+            if hasattr(node, "pyrs_own_copy"):
+                return _name(node.pyrs_own_copy)
             if name in self.returns:
                 return _unquote(self.returns[name])
             if name in ("min", "max", "abs", "sum") and node.args:

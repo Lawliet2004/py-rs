@@ -46,6 +46,7 @@ from pyrs.ir import (
     NoneExpr,
     OptionalType,
     ParamMode,
+    PositionExpr,
     PyrsType,
     SetCompExpr,
     SetLitExpr,
@@ -64,6 +65,7 @@ from pyrs.ir import (
     UnionWrapExpr,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
 )
 
 _MIRRORED_CMP = {
@@ -321,10 +323,16 @@ class _ExprsMixin:
         if isinstance(expr, IndexExpr):
             if isinstance(expr.value.ty, ListType):
                 is_deque = isinstance(expr.value.ty, DequeType)
-                helper = self._use_helper("py_deque_get" if is_deque else "py_list_get")
+                helper = "py_deque_get" if is_deque else "py_list_get"
+                if isinstance(expr.value.ty, VarTupleType):
+                    helper = "py_tuple_get"
+                helper = self._use_helper(helper)
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
                 idx = self._emit_expr(expr.index, checked=checked)
                 return self._prop(f"{helper}({ref_val}, {idx})")
+            if isinstance(expr.index, PositionExpr):
+                found = self._emit_borrow(expr, checked=checked)
+                return f"*{found}" if expr.ty.is_copy else f"({found}).clone()"
             if isinstance(expr.value.ty, DictType):
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
                 return self._emit_dict_lookup(
@@ -475,8 +483,7 @@ class _ExprsMixin:
             return f"{self._use_helper('py_float_str')}({code})"
         if expr.ty == Type.BOOL:
             return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
-        self._use_helper("PyRepr")
-        return f"PyRepr::py_repr({self._emit_ref_expr(expr, checked=checked)})"
+        return self._repr_of(expr.ty, self._emit_ref_expr(expr, checked=checked))
 
     def _emit_fstring(self, expr: FStringExpr, *, checked: bool) -> str:
         if all(isinstance(part, str) for part in expr.parts):
@@ -762,6 +769,10 @@ class _ExprsMixin:
             return f"({it_ref}).keys().cloned()"
         raise AssertionError(f"Unsupported comprehension iterable: {iterable.ty!r}")
 
+    def _mut_if_changed(self, name: str, body: object) -> str:
+        """`mut ` for the variable of a comprehension that changes it."""
+        return "mut " if self._changed_in(body, VarExpr(name, Type.INT)) else ""
+
     def _emit_seq_comp(self, expr: ListCompExpr | SetCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("comp")
         target = _rust_ident(expr.target)
@@ -783,7 +794,8 @@ class _ExprsMixin:
             body = f"if {cond_code} {{ {push} }}"
         else:
             body = push
-        return f"{{ {init} for {target} in {src} {{ {body} }} {out_tmp} }}"
+        mut = self._mut_if_changed(expr.target, (expr.elt, expr.cond))
+        return f"{{ {init} for {mut}{target} in {src} {{ {body} }} {out_tmp} }}"
 
     def _emit_dict_comp(self, expr: DictCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("dcomp")
@@ -797,16 +809,17 @@ class _ExprsMixin:
                 else None
             )
         ins = f"{out_tmp}.insert({k_code}, {v_code});"
+        parts = (expr.key_expr, expr.val_expr, expr.cond)
         if cond_code is not None:
             body = f"if {cond_code} {{ {ins} }}"
         else:
             body = ins
         if expr.val_target is not None:
-            kt = _rust_ident(expr.key_target)
-            vt = _rust_ident(expr.val_target)
+            kt = self._mut_if_changed(expr.key_target, parts) + _rust_ident(expr.key_target)
+            vt = self._mut_if_changed(expr.val_target, parts) + _rust_ident(expr.val_target)
             d_ref = self._emit_ref_expr(expr.iterable, checked=checked)
             src = f"({d_ref}).iter().map(|(k, v)| (k.clone(), v.clone()))"
             return f"{{ {init} for ({kt}, {vt}) in {src} {{ {body} }} {out_tmp} }}"
-        kt = _rust_ident(expr.key_target)
+        kt = self._mut_if_changed(expr.key_target, parts) + _rust_ident(expr.key_target)
         src = self._emit_comp_iter_source(expr.iterable, checked=checked)
         return f"{{ {init} for {kt} in {src} {{ {body} }} {out_tmp} }}"

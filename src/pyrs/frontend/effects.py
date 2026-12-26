@@ -204,7 +204,7 @@ def are_apart(call: CallExpr, i: int, j: int, effects: Effects) -> bool:
     return False
 
 
-def _field_below(owner: Expr, place: Expr) -> tuple[str, bool] | None:
+def field_below(owner: Expr, place: Expr) -> tuple[str, bool] | None:
     """The field of `owner` that `place` is in, and whether it is that field exactly."""
     exact = True
     while True:
@@ -233,7 +233,7 @@ def _call_changes(
         part = root_field(arg)
         if mode != ParamMode.BORROW_MUT or part is None or part[0] != at[0]:
             continue
-        inside = _field_below(arg, place)
+        inside = field_below(arg, place)
         if inside is not None:
             field, exact = inside
             known = effects.get((call.func_name, i), ANYTHING)

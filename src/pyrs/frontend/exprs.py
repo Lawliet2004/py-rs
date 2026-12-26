@@ -61,6 +61,8 @@ from pyrs.ir import (
     UnionWrapExpr,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
+    element_types,
     has_unknown,
     is_mutable,
     is_orderable,
@@ -362,9 +364,16 @@ class _ExprsMixin:
             const = self._library_constant(node)
             if const is not None:
                 return const
+            if node.attr == "__name__":
+                named = self._class_name(node.value, cur_init)
+                if named is not None:
+                    return named
             recv = self._lower_expr(node.value, cur_init)
             if isinstance(recv.ty, OptionalType):
                 recv = UnwrapOptExpr(value=recv, ty=recv.ty.inner, attr=node.attr)
+            chosen = self._dispatch_attribute(recv, node.attr, node)
+            if chosen is not None:
+                return chosen
             if isinstance(recv.ty, ArrayType):
                 self.uses_numpy = True
                 if node.attr == "shape":
@@ -436,13 +445,33 @@ class _ExprsMixin:
                 elem_ty = Type.FLOAT
             elif elem_expected == Type.FLOAT and all(e.ty.is_numeric for e in elems):
                 elem_ty = Type.FLOAT
+            if isinstance(elem_expected, UnionType):
+                elem_ty = elem_expected
+            elif any(e.ty != elem_ty for e in elems):
+                elem_ty = self._shared_union([e.ty for e in elems]) or elem_ty
             for raw_e, e in zip(node.elts, elems, strict=True):
                 coerced.append(self._coerce_assign(e, elem_ty, raw_e))
             return ListLitExpr(elements=tuple(coerced), ty=ListType(elem_ty))
 
         if isinstance(node, ast.Tuple):
+            if isinstance(expected_ty, VarTupleType) and not any(
+                isinstance(e, ast.Starred) for e in node.elts
+            ):
+                same = [
+                    self._coerce_assign(
+                        self._lower_expr(e, cur_init, expected_ty=expected_ty.elem),
+                        expected_ty.elem,
+                        e,
+                    )
+                    for e in node.elts
+                ]
+                return ListLitExpr(elements=tuple(same), ty=expected_ty)
             if not node.elts:
-                raise self._err(node, "Empty tuple '()' is not supported")
+                raise self._err(
+                    node,
+                    "Empty tuple '()' requires an explicit type annotation",
+                    hint="Annotate the variable, e.g. 'items: tuple[int, ...] = ()'",
+                )
             exp_elems = (
                 expected_ty.elems
                 if isinstance(expected_ty, TupleType) and len(expected_ty.elems) == len(node.elts)
@@ -588,6 +617,10 @@ class _ExprsMixin:
             if special is not None:
                 return special
             left, right = self._as_int(left), self._as_int(right)
+            if isinstance(left.ty, VarTupleType) and isinstance(right.ty, TupleType):
+                right = self._coerce_assign(right, left.ty, node)
+            elif isinstance(right.ty, VarTupleType) and isinstance(left.ty, TupleType):
+                left = self._coerce_assign(left, right.ty, node)
             if op == BinOpKind.MULT and any(
                 isinstance(e.ty, ListType) and is_mutable(e.ty.elem) for e in (left, right)
             ):
@@ -687,8 +720,19 @@ class _ExprsMixin:
             if expected_ty is not None and body.ty != orelse.ty and expected_ty != Type.VOID:
                 body = self._coerce_assign(body, expected_ty, node.body)
                 orelse = self._coerce_assign(orelse, expected_ty, node.orelse)
+            shared = None if body.ty == orelse.ty else self._shared_union([body.ty, orelse.ty])
+            if shared is not None:
+                body = self._coerce_assign(body, shared, node.body)
+                orelse = self._coerce_assign(orelse, shared, node.orelse)
             if body.ty == orelse.ty:
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=body.ty)
+            sides = (body.ty, orelse.ty)
+            if Type.VOID in sides and expected_ty is None:
+                other = sides[1] if sides[0] == Type.VOID else sides[0]
+                either = other if isinstance(other, OptionalType) else OptionalType(other)
+                body = self._coerce_assign(body, either, node.body)
+                orelse = self._coerce_assign(orelse, either, node.orelse)
+                return IfExpExpr(test=test, body=body, orelse=orelse, ty=either)
             if body.ty.is_numeric and orelse.ty.is_numeric:
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=Type.FLOAT)
             raise self._err(
@@ -712,9 +756,9 @@ class _ExprsMixin:
     ) -> FStringPart:
         """Lower `{value!conv:spec}`; the spec may itself contain replacement fields."""
         is_repr = node.conversion == ord("r")
-        value = self._shown(value, node.value, is_repr=is_repr)
-        if isinstance(value, MethodCallExpr) and value.method in ("__str__", "__repr__"):
-            is_repr = False
+        shown = self._shown(value, node.value, is_repr=is_repr)
+        if shown is not value:
+            value, is_repr = shown, False
         shown_ty = Type.STR if node.conversion != -1 else value.ty
         if node.conversion == ord("s") and value.ty != Type.STR:
             value = CallExpr("str", (value,), Type.STR, is_builtin=True)
@@ -736,20 +780,22 @@ class _ExprsMixin:
             raise self._err(node, f"Dynamic format spec on '{shown_ty}' is not supported")
         return FStringPart(expr=value, spec=self._lower_expr(spec_node, cur_init), is_repr=is_repr)
 
-    def _require_printable(self, ty: PyrsType, node: ast.AST) -> None:
+    def _require_printable(
+        self, ty: PyrsType, node: ast.AST, seen: frozenset[PyrsType] = frozenset()
+    ) -> None:
         """Reject values whose str()/repr() py-rs cannot reproduce exactly."""
-        if ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
+        if ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR) or ty in seen:
             return
-        if isinstance(ty, ListType):
-            return self._require_printable(ty.elem, node)
-        if isinstance(ty, OptionalType):
-            return self._require_printable(ty.inner, node)
-        if isinstance(ty, DictType):
-            self._require_printable(ty.key, node)
-            return self._require_printable(ty.value, node)
-        if isinstance(ty, TupleType) and len(ty.elems) <= 8:
-            for e in ty.elems:
-                self._require_printable(e, node)
+        inner: tuple[PyrsType, ...] | None = None
+        if isinstance(ty, UnionType):
+            inner = ty.variants
+        elif isinstance(ty, (ListType, OptionalType, DictType)):
+            inner = element_types(ty)
+        elif isinstance(ty, TupleType) and len(ty.elems) <= 8:
+            inner = ty.elems
+        if inner is not None:
+            for e in inner:
+                self._require_printable(e, node, seen)
             return
         if isinstance(ty, ClassType) and ty.name in self.module_classes:
             meta = self.module_classes[ty.name]
@@ -757,8 +803,7 @@ class _ExprsMixin:
                 return
             if meta.shows_fields:
                 for f in meta.fields:
-                    if f.ty not in (ty, OptionalType(ty)):
-                        self._require_printable(f.ty, node)
+                    self._require_printable(f.ty, node, seen | {ty})
                 return
             raise self._err(
                 node, f"'{ty}' has no __repr__, so its text would contain a memory address"
@@ -1042,9 +1087,33 @@ class _ExprsMixin:
             ty=DictType(k_ir.ty, v_ir.ty),
         )
 
+    def _class_name(self, node: ast.expr, cur_init: set[str]) -> Expr | None:
+        """`type(x).__name__` or `x.__class__.__name__`"""
+        value = None
+        if isinstance(node, ast.Attribute) and node.attr == "__class__":
+            value = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "type" and len(node.args) == 1 and not node.keywords:
+                value = node.args[0]
+        if value is None:
+            return None
+        shown = self._lower_expr(value, cur_init)
+        if isinstance(shown.ty, ClassType) and place_root(shown) is not None:
+            return ConstExpr(self._shown_name(shown.ty.name), Type.STR)
+        return self._dispatch_class_name(shown, node)
+
     def _coerce_assign(self, val: Expr, target_ty: PyrsType, node: ast.AST) -> Expr:
         if val.ty == target_ty:
             return val
+        if isinstance(target_ty, VarTupleType) and isinstance(val.ty, TupleType):
+            parts = val.elements if isinstance(val, TupleLitExpr) else None
+            if parts is None and place_root(val) is not None:
+                parts = tuple(
+                    IndexExpr(val, ConstExpr(i, Type.INT), ty) for i, ty in enumerate(val.ty.elems)
+                )
+            if parts is not None:
+                same = tuple(self._coerce_assign(p, target_ty.elem, node) for p in parts)
+                return ListLitExpr(elements=same, ty=target_ty)
         if isinstance(val, VarExpr) and has_unknown(val.ty):
             self._refine(ast.Name(id=val.name, ctx=ast.Load()), target_ty)
         if isinstance(val.ty, (ListType, DictType, SetType)) and has_unknown(val.ty):
@@ -1057,6 +1126,9 @@ class _ExprsMixin:
         if target_ty == Type.FLOAT and val.ty == Type.INT:
             return CallExpr("float", (val,), Type.FLOAT, is_builtin=True)
         if isinstance(target_ty, UnionType):
+            wide = self._converted_union(val, target_ty, node)
+            if wide is not None:
+                return wide
             if val.ty in target_ty.variants:
                 return UnionWrapExpr(
                     value=val, variant_name=target_ty.variant_name(val.ty), ty=target_ty
@@ -1068,6 +1140,10 @@ class _ExprsMixin:
                 return NoneExpr(ty=target_ty)
             if val.ty == target_ty.inner:
                 return SomeExpr(value=val, ty=target_ty)
+            if isinstance(target_ty.inner, UnionType):
+                wide = self._converted_union(val, target_ty.inner, node)
+                if wide is not None:
+                    return SomeExpr(value=wide, ty=target_ty)
             if isinstance(target_ty.inner, UnionType) and val.ty in target_ty.inner.variants:
                 wrapped = UnionWrapExpr(
                     value=val,

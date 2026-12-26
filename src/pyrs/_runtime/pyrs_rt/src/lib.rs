@@ -61,6 +61,37 @@ impl CoreError {
     }
 }
 
+/// The minor version of the running Python, whose wording of errors is used.
+static PYTHON_MINOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(12);
+
+pub fn set_python_version(minor: u8) {
+    PYTHON_MINOR.store(minor, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cold]
+fn python_minor() -> u8 {
+    PYTHON_MINOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// CPython 3.14 has the same message for every kind of division.
+#[cold]
+fn division_by_zero(before_3_14: &str) -> CoreError {
+    let text = match python_minor() {
+        ..14 => before_3_14,
+        _ => "division by zero",
+    };
+    CoreError::ZeroDivision(text.to_string())
+}
+
+/// `expected` is how CPython 3.14 describes the values that a math function accepts.
+#[cold]
+fn math_domain_error(expected: &str, x: f64) -> CoreError {
+    if expected.is_empty() || python_minor() < 14 {
+        return CoreError::Value("math domain error".to_string());
+    }
+    CoreError::Value(format!("expected {expected}, got {}", py_float_str(x)))
+}
+
 #[cold]
 fn float_to_int_error(x: f64) -> CoreError {
     if x.is_infinite() {
@@ -73,9 +104,7 @@ fn float_to_int_error(x: f64) -> CoreError {
 #[inline]
 pub fn py_floor_div_i64(a: i64, b: i64) -> Result<i64, CoreError> {
     if b == 0 {
-        return Err(CoreError::ZeroDivision(
-            "integer division or modulo by zero".to_string(),
-        ));
+        return Err(division_by_zero("integer division or modulo by zero"));
     }
     if a == i64::MIN && b == -1 {
         return Err(CoreError::Limit(
@@ -94,9 +123,7 @@ pub fn py_floor_div_i64(a: i64, b: i64) -> Result<i64, CoreError> {
 #[inline]
 pub fn py_mod_i64(a: i64, b: i64) -> Result<i64, CoreError> {
     if b == 0 {
-        return Err(CoreError::ZeroDivision(
-            "integer modulo by zero".to_string(),
-        ));
+        return Err(division_by_zero("integer modulo by zero"));
     }
     if a == i64::MIN && b == -1 {
         return Ok(0);
@@ -171,6 +198,16 @@ pub fn py_list_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, CoreError> {
 }
 
 #[inline]
+pub fn py_tuple_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, CoreError> {
+    py_list_get_ref(xs, idx).map_err(|_| CoreError::Index("tuple index out of range".to_string()))
+}
+
+#[inline]
+pub fn py_tuple_get<T: Clone>(xs: &[T], idx: i64) -> Result<T, CoreError> {
+    py_tuple_get_ref(xs, idx).cloned()
+}
+
+#[inline]
 pub fn py_list_get_mut<T>(xs: &mut [T], idx: i64) -> Result<&mut T, CoreError> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
@@ -178,6 +215,46 @@ pub fn py_list_get_mut<T>(xs: &mut [T], idx: i64) -> Result<&mut T, CoreError> {
         return Err(CoreError::Index("list index out of range".to_string()));
     }
     Ok(&mut xs[norm as usize])
+}
+
+/// The position of an element of a list with `len` elements, counted from the start.
+#[inline]
+pub fn py_position(len: usize, idx: i64) -> Result<i64, CoreError> {
+    let norm = if idx < 0 { idx + len as i64 } else { idx };
+    if norm < 0 || norm >= len as i64 {
+        return Err(CoreError::Index("list index out of range".to_string()));
+    }
+    Ok(norm)
+}
+
+#[inline]
+fn moved_entry() -> CoreError {
+    CoreError::Runtime("dictionary changed during iteration".to_string())
+}
+
+/// The value at a position of a dict.
+#[inline]
+pub fn py_dict_at<K, V>(d: &indexmap::IndexMap<K, V>, at: i64) -> Result<&V, CoreError> {
+    d.get_index(at as usize)
+        .map(|e| e.1)
+        .ok_or_else(moved_entry)
+}
+
+#[inline]
+pub fn py_dict_at_mut<K, V>(
+    d: &mut indexmap::IndexMap<K, V>,
+    at: i64,
+) -> Result<&mut V, CoreError> {
+    d.get_index_mut(at as usize)
+        .map(|e| e.1)
+        .ok_or_else(moved_entry)
+}
+
+#[inline]
+pub fn py_dict_key_at<K, V>(d: &indexmap::IndexMap<K, V>, at: i64) -> Result<&K, CoreError> {
+    d.get_index(at as usize)
+        .map(|e| e.0)
+        .ok_or_else(moved_entry)
 }
 
 #[inline]
@@ -329,9 +406,7 @@ pub fn py_round_i64(x: f64) -> Result<i64, CoreError> {
 #[inline]
 pub fn py_divmod_i64(a: i64, b: i64) -> Result<(i64, i64), CoreError> {
     if b == 0 {
-        return Err(CoreError::ZeroDivision(
-            "integer division or modulo by zero".to_string(),
-        ));
+        return Err(division_by_zero("integer division or modulo by zero"));
     }
     if a == i64::MIN && b == -1 {
         return Err(CoreError::Limit("integer overflow in divmod".to_string()));
@@ -1067,9 +1142,7 @@ pub fn py_comb(n: i64, k: i64) -> Result<i64, CoreError> {
 #[inline]
 pub fn py_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
     if b == 0.0 {
-        return Err(CoreError::ZeroDivision(
-            "float division by zero".to_string(),
-        ));
+        return Err(division_by_zero("float division by zero"));
     }
     Ok(a / b)
 }
@@ -1078,7 +1151,7 @@ pub fn py_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_divmod_f64(a: f64, b: f64) -> Result<(f64, f64), CoreError> {
     if b == 0.0 {
-        return Err(CoreError::ZeroDivision("float divmod()".to_string()));
+        return Err(division_by_zero("float divmod()"));
     }
     let mut rem = a % b;
     let mut div = (a - rem) / b;
@@ -1102,9 +1175,7 @@ pub fn py_divmod_f64(a: f64, b: f64) -> Result<(f64, f64), CoreError> {
 #[inline]
 pub fn py_floor_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
     if b == 0.0 {
-        return Err(CoreError::ZeroDivision(
-            "float floor division by zero".to_string(),
-        ));
+        return Err(division_by_zero("float floor division by zero"));
     }
     Ok(py_divmod_f64(a, b)?.0)
 }
@@ -1112,7 +1183,11 @@ pub fn py_floor_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_mod_f64(a: f64, b: f64) -> Result<f64, CoreError> {
     if b == 0.0 {
-        return Err(CoreError::ZeroDivision("float modulo by zero".to_string()));
+        return Err(division_by_zero(if python_minor() < 13 {
+            "float modulo"
+        } else {
+            "float modulo by zero"
+        }));
     }
     let r = a % b;
     if r == 0.0 {
@@ -1133,9 +1208,11 @@ pub fn py_pow_f64(a: f64, b: f64) -> Result<f64, CoreError> {
         return Ok(r);
     }
     if a == 0.0 {
-        return Err(CoreError::ZeroDivision(
-            "0.0 cannot be raised to a negative power".to_string(),
-        ));
+        let text = match python_minor() {
+            ..14 => "0.0 cannot be raised to a negative power",
+            _ => "zero to a negative power",
+        };
+        return Err(CoreError::ZeroDivision(text.to_string()));
     }
     if r.is_nan() {
         return Err(CoreError::Limit(
@@ -1260,12 +1337,12 @@ impl PyFloatSum {
 
 /// Apply CPython's libm error policy: new NaN is a domain error, new infinity is a range error.
 #[inline]
-pub fn py_math_check(x: f64, r: f64) -> Result<f64, CoreError> {
+pub fn py_math_check(x: f64, r: f64, expected: &str) -> Result<f64, CoreError> {
     if r.is_finite() || !x.is_finite() && !r.is_nan() || x.is_nan() {
         return Ok(r);
     }
     if r.is_nan() {
-        return Err(CoreError::Value("math domain error".to_string()));
+        return Err(math_domain_error(expected, x));
     }
     Err(CoreError::Overflow("math range error".to_string()))
 }
@@ -1273,7 +1350,7 @@ pub fn py_math_check(x: f64, r: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_math_sqrt(x: f64) -> Result<f64, CoreError> {
     if x < 0.0 {
-        return Err(CoreError::Value("math domain error".to_string()));
+        return Err(math_domain_error("a nonnegative input", x));
     }
     Ok(x.sqrt())
 }
@@ -1282,7 +1359,7 @@ pub fn py_math_sqrt(x: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_math_log_arg(x: f64) -> Result<f64, CoreError> {
     if x <= 0.0 {
-        return Err(CoreError::Value("math domain error".to_string()));
+        return Err(math_domain_error("a positive input", x));
     }
     Ok(x)
 }
@@ -1290,7 +1367,7 @@ pub fn py_math_log_arg(x: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_math_log1p(x: f64) -> Result<f64, CoreError> {
     if x <= -1.0 {
-        return Err(CoreError::Value("math domain error".to_string()));
+        return Err(math_domain_error("argument value > -1", x));
     }
     Ok(x.ln_1p())
 }
@@ -1531,6 +1608,18 @@ impl<T: PyRepr> PyRepr for Vec<T> {
     fn py_repr(&self) -> String {
         let items: Vec<String> = self.iter().map(PyRepr::py_repr).collect();
         format!("[{}]", items.join(", "))
+    }
+}
+
+/// Marks a list that Python shows as a tuple.
+#[derive(PartialEq, Eq, Hash)]
+pub struct VarTuple<T>(pub Vec<T>);
+
+impl<T: PyRepr> PyRepr for VarTuple<T> {
+    fn py_repr(&self) -> String {
+        let items: Vec<String> = self.0.iter().map(PyRepr::py_repr).collect();
+        let comma = if items.len() == 1 { "," } else { "" };
+        format!("({}{comma})", items.join(", "))
     }
 }
 

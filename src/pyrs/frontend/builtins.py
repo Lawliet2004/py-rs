@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 
 from pyrs.frontend.generators import UsesGenerator
+from pyrs.frontend.generic_classes import GenericClass
+from pyrs.frontend.library import load_library
 from pyrs.frontend.types import (
     FORBIDDEN_CALLS,
     INT_ONLY_MATH,
@@ -46,6 +48,7 @@ from pyrs.ir import (
     Type,
     UnionType,
     UnwrapOptExpr,
+    VarTupleType,
     is_orderable,
     walk,
 )
@@ -62,6 +65,10 @@ _CONTAINERS: dict[str, type] = {
 _TAKES_VALUES = frozenset(
     "sum min max sorted list tuple set frozenset any all enumerate zip map filter reversed".split()
 )
+
+
+def _load(name: str) -> ast.Name:
+    return ast.Name(name, ast.Load())
 
 
 class _BuiltinsMixin:
@@ -92,6 +99,9 @@ class _BuiltinsMixin:
         special = self._lower_special_call(node, cur_init, expected_ty)
         if special is not None:
             return special
+        chosen = self._generic_construction(node, cur_init, expected_ty)
+        if chosen is not None:
+            return self._lower_call(chosen, cur_init, expected_ty=expected_ty)
         if node.keywords and not self._accepts_keywords(node.func):
             raise self._err(node, "Keyword arguments are not supported on this call")
 
@@ -229,6 +239,8 @@ class _BuiltinsMixin:
                 if isinstance(tn, ast.Name):
                     if tn.id in TYPE_MAP and TYPE_MAP[tn.id] != Type.VOID:
                         target_tys.append(TYPE_MAP[tn.id])
+                    elif isinstance(generic := self.known_class_types.get(tn.id), GenericClass):
+                        target_tys += self._copies_in(generic, val_ir.ty)
                     elif tn.id in self.known_class_types:
                         target_tys.append(self.known_class_types[tn.id])
                     elif tn.id in _CONTAINERS and not isinstance(
@@ -412,6 +424,7 @@ class _BuiltinsMixin:
             "bin",
             "repr",
             "list",
+            "tuple",
             "dict",
         }:
             return self._lower_sibling_call(self.module_sigs[name], node, cur_init)
@@ -479,9 +492,22 @@ class _BuiltinsMixin:
             if len(args) == 1:
                 it = self._lower_iterable(node.args[0], cur_init)
                 if isinstance(args[0].ty, ListType):
-                    return CallExpr("list", (it,), it.ty, is_builtin=True)
+                    assert isinstance(it.ty, ListType)
+                    return CallExpr("list", (it,), ListType(it.ty.elem), is_builtin=True)
                 return it
             raise self._err(node, "list() expects 0 or 1 arguments")
+        if name == "tuple":
+            if len(args) == 0:
+                return self._lower_expr(
+                    ast.copy_location(ast.Tuple([], ast.Load()), node), cur_init, expected_ty
+                )
+            if len(args) == 1 and isinstance(args[0].ty, (TupleType, VarTupleType)):
+                return args[0]
+            if len(args) == 1:
+                it = self._lower_iterable(node.args[0], cur_init)
+                assert isinstance(it.ty, ListType)
+                return CallExpr("list", (it,), VarTupleType(it.ty.elem), is_builtin=True)
+            raise self._err(node, "tuple() expects 0 or 1 arguments")
         if name == "dict":
             if len(args) == 0:
                 if isinstance(expected_ty, DictType):
@@ -801,18 +827,53 @@ class _BuiltinsMixin:
                 args = (it, start)
             pair = TupleType((Type.INT, it.ty.elem))
             return CallExpr("enumerate", args, ListType(pair), is_builtin=True)
+        if name == "zip" and len(node.args) == 1 and isinstance(node.args[0], ast.Starred):
+            rows = ast.copy_location(ast.Call(node.func, [node.args[0].value], []), node)
+            return self._lower_generic_call(load_library("itertools")["_transpose"], rows, cur_init)
         if name == "zip" and len(node.args) >= 2:
             its = tuple(self._lower_iterable(a, cur_init) for a in node.args)
             row = TupleType(tuple(i.ty.elem for i in its))  # type: ignore[union-attr]
             return CallExpr("zip", its, ListType(row), is_builtin=True)
         raise self._err(node, f"Unsupported arguments for {name}()")
 
+    def _pack_rest(
+        self, name: str, params: list[str], kinds: dict[str, str], node: ast.Call
+    ) -> ast.Call:
+        """`f(1, 2, 3)` as `f(1, rest=(2, 3))` for a function `f(a, *rest)`."""
+        rest = next((p for p in params if kinds.get(p) == "vararg"), None)
+        if rest is None:
+            return node
+        count = params.index(rest)
+        if any(isinstance(a, ast.Starred) for a in node.args[:count]):
+            raise self._err(node, "Argument unpacking (*args) is not supported here")
+        if any(k.arg == rest for k in node.keywords):
+            raise self._err(node, f"{name}() got an unexpected keyword argument '{rest}'")
+        pieces: list[ast.expr] = []
+        plain: list[ast.expr] = []
+        for a in node.args[count:]:
+            if isinstance(a, ast.Starred):
+                if plain:
+                    pieces.append(ast.Call(_load("tuple"), [ast.List(plain, ast.Load())], []))
+                    plain = []
+                pieces.append(ast.Call(_load("tuple"), [a.value], []))
+            else:
+                plain.append(a)
+        if plain or not pieces:
+            pieces.append(ast.Tuple(plain, ast.Load()))
+        packed = pieces[0]
+        for piece in pieces[1:]:
+            packed = ast.BinOp(packed, ast.Add(), piece)
+        packed = ast.fix_missing_locations(ast.copy_location(packed, node))
+        keywords = [ast.keyword(rest, packed), *node.keywords]
+        return ast.copy_location(ast.Call(node.func, node.args[:count], keywords), node)
+
     def _lower_sibling_call(self, callee: FuncSig, node: ast.Call, cur_init: set[str]) -> CallExpr:
         """Bind positional, keyword and default arguments the way CPython does."""
         name = callee.name
         params = [p for p, _ in callee.params]
         types = dict(callee.params)
-        positional = [p for p in params if callee.kinds.get(p) != "kwonly"]
+        positional = [p for p in params if callee.kinds.get(p) not in ("kwonly", "vararg")]
+        node = self._pack_rest(name, params, callee.kinds, node)
         if any(isinstance(a, ast.Starred) for a in node.args):
             raise self._err(node, "Argument unpacking (*args) is not supported")
         if len(node.args) > len(positional):

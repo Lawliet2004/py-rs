@@ -78,3 +78,9 @@ def _permutations3[T](items: list[T]) -> list[tuple[T, T, T]]:
         for k in range(n)
         if i != j and i != k and j != k
     ]
+
+
+def _transpose[T](rows: list[list[T]]) -> list[tuple[T, ...]]:
+    """`zip(*rows)`"""
+    size = min((len(row) for row in rows), default=0)
+    return [tuple([row[i] for row in rows]) for i in range(size)]

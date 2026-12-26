@@ -114,6 +114,18 @@ class DequeType(ListType):
 
 
 @dataclass(frozen=True)
+class VarTupleType(ListType):
+    """`tuple[T, ...]`: stored like a list, but it cannot change and can be a key."""
+
+    @property
+    def is_hashable(self) -> bool:
+        return self.elem.is_hashable
+
+    def __str__(self) -> str:
+        return f"tuple[{self.elem}, ...]"
+
+
+@dataclass(frozen=True)
 class CallableType:
     """Type of a parameter that takes a function; only occurs in signatures of templates."""
 
@@ -294,7 +306,8 @@ def _type_variant_tag(ty: PyrsType) -> str:
     if isinstance(ty, ClassType):
         return ty.name
     if isinstance(ty, ListType):
-        return f"List{_type_variant_tag(ty.elem)}"
+        kind = "Seq" if isinstance(ty, VarTupleType) else "List"
+        return f"{kind}{_type_variant_tag(ty.elem)}"
     if isinstance(ty, SetType):
         return f"Set{_type_variant_tag(ty.elem)}"
     if isinstance(ty, DictType):
@@ -534,6 +547,14 @@ class IndexExpr:
 
 
 @dataclass(frozen=True)
+class PositionExpr:
+    """As the index of a dict: the entry at a position instead of the one with a key."""
+
+    value: Expr
+    ty: PyrsType = Type.INT
+
+
+@dataclass(frozen=True)
 class SliceExpr:
     value: Expr
     start: Expr | None
@@ -767,6 +788,7 @@ Expr = (
     | SortedCallExpr
     | GenReduceExpr
     | IndexExpr
+    | PositionExpr
     | SliceExpr
     | MethodCallExpr
     | MathConstExpr
@@ -1117,6 +1139,7 @@ class ClassIR:
     ordered: bool = False
     shows_fields: bool = True
     own_iterator: bool = False  # __iter__ returns the object itself
+    shown: str = ""  # its name in the source, if that is a different one
 
 
 @dataclass(frozen=True)
@@ -1286,6 +1309,8 @@ def is_mutable(ty: PyrsType) -> bool:
     """Whether CPython objects of this type can be changed in place (so aliasing matters)."""
     if isinstance(ty, TupleType):
         return any(is_mutable(e) for e in ty.elems)
+    if isinstance(ty, VarTupleType):
+        return is_mutable(ty.elem)
     if isinstance(ty, OptionalType):
         return is_mutable(ty.inner)
     if isinstance(ty, UnionType):

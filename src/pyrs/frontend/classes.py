@@ -13,13 +13,17 @@ from pyrs.ir import (
     ConstExpr,
     DictType,
     Expr,
+    ListLitExpr,
     ListType,
     NoneExpr,
     OptionalType,
     PyrsType,
     SetType,
     SomeExpr,
+    TupleLitExpr,
+    TupleType,
     Type,
+    VarTupleType,
 )
 
 ALLOWED_DUNDERS = frozenset(
@@ -147,6 +151,19 @@ def _parse_field_default(
                 return ConstExpr(v, Type.STR), None
             if isinstance(fty, OptionalType) and fty.inner == Type.STR:
                 return SomeExpr(ConstExpr(v, Type.STR), fty), None
+    if isinstance(inner, ast.Tuple) and not neg:
+        types: tuple[PyrsType, ...] = ()
+        if isinstance(fty, VarTupleType):
+            types = (fty.elem,) * len(inner.elts)
+        elif isinstance(fty, TupleType) and len(fty.elems) == len(inner.elts):
+            types = fty.elems
+        parts = tuple(
+            _parse_field_default(e, ty, parsed)[0] for e, ty in zip(inner.elts, types, strict=False)
+        )
+        if isinstance(fty, VarTupleType):
+            return ListLitExpr(tuple(p for p in parts if p), fty), None
+        if types and all(parts):
+            return TupleLitExpr(tuple(p for p in parts if p), fty), None
     raise _make_compile_error(
         parsed,
         val_node,

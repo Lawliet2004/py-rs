@@ -71,6 +71,7 @@ from pyrs.ir import (
     Stmt,
     TryStmt,
     TupleLitExpr,
+    TupleType,
     TupleUnpackStmt,
     UnionType,
     UnionUnwrapExpr,
@@ -340,6 +341,27 @@ class _Checker:
             if isinstance(t, UnionType):
                 todo += t.variants
         return found
+
+    def has_two_paths(self, name: str, ty: PyrsType | None) -> bool:
+        """Whether an object of type `ty` can be at two places inside the variable `name`."""
+        outer = self.type_of(name)
+        if outer is None or ty is None:
+            return True
+        kinds = self.kinds(ty)
+
+        def paths(t: PyrsType, within: tuple[PyrsType, ...]) -> int:
+            if t in within:
+                return 2  # any number of them
+            if isinstance(t, (OptionalType, UnionType)):
+                return max((paths(k, within) for k in self.kinds(t)), default=0)
+            count = int(t in kinds)
+            if isinstance(t, ClassType):
+                return count + sum(paths(f, (*within, t)) for f in self.fields.get(t.name, ()))
+            if isinstance(t, TupleType):
+                return count + sum(paths(e, (*within, t)) for e in t.elems)
+            return count + 2 * sum(paths(e, (*within, t)) for e in element_types(t))
+
+        return paths(outer, ()) > 1
 
     def can_contain(self, outer: PyrsType | None, ty: PyrsType) -> bool:
         """Whether an object of type `ty` can be somewhere inside one of type `outer`."""
@@ -719,9 +741,13 @@ class _Checker:
 
     def changes(self, node: object) -> Iterator[_Change]:
         """Every in-place change made by an expression or statement, including inside calls."""
+        local = _comprehensions(node)
         for m in find_mutations(node, call_modes=self.call_modes, self_mut=self.self_mut):
             n = m.node
             if m.kind in ("rebind", "call"):
+                continue
+            if m.root in local:
+                yield from self.element_changes(node, m.root, n, local)
                 continue
             ty: PyrsType | None = None
             if isinstance(n, MethodCallExpr):
@@ -750,8 +776,47 @@ class _Checker:
                 by_value = modes[i] == ParamMode.OWNED if i < len(modes) else not is_self
                 lost = f"{key}()" if change.lost or by_value or root is None else ""
                 deep = change.deep or change.lost or not isinstance(args[i], VarExpr)
-                for name in [root] if root is not None else self.sources(args[i], {})[0]:
-                    yield _Change(name, change.ty, deep, n, lost)
+                scope = {name: {name} for name in local}
+                for name in [root] if root is not None else self.sources(args[i], scope)[0]:
+                    if name in local:
+                        yield from self.element_changes(node, name, n, local)
+                    else:
+                        yield _Change(name, change.ty, deep, n, lost)
+
+    def element_changes(
+        self, node: object, name: str, change: object, local: dict[str, _Comprehension]
+    ) -> Iterator[_Change]:
+        """Changes of `name`, a variable of a comprehension: they are made to copies of elements.
+
+        That goes unnoticed if nothing looks at the elements again.
+        """
+        outer = {name}
+        iterables = []
+        todo = [name]
+        while todo:
+            made_by = local[todo.pop()]
+            iterables.append(made_by.iterable)
+            if isinstance(made_by, SortedCallExpr) or self.doubles(made_by.iterable, set(local)):
+                raise self.lost_change(change, name)
+            scope = {n: {n} for n in local}
+            found = self.contents(made_by.iterable, scope) - outer
+            outer |= found
+            todo += found & local.keys()
+        sources = outer - local.keys()
+        near = outer.union(*(self.state.neighbours(s) | self.state.holders(s) for s in sources))
+        first = {id(n) for it in iterables for n in walk(it)}
+        for n in walk(node):
+            if isinstance(n, VarExpr) and n.name in near - {name} and id(n) not in first:
+                raise self.lost_change(change, name)
+        for source in sources:
+            yield _Change(source, None, True, change, _readable(name))
+
+    def lost_change(self, node: object, name: str) -> PyrsCompileError:
+        return self.fail(
+            node,
+            f"'{name}' is a copy of an element here, so changing it would not change the element",
+            "Use a 'for' loop",
+        )
 
     def check_overlap(
         self, node: object, args: tuple[Expr, ...], i: int, ty: PyrsType | None
@@ -784,7 +849,7 @@ class _Checker:
                 "Mutate the element directly (e.g. xs[i].field = ... or xs[i].append(...)), "
                 "or call '.copy()' if you want an independent copy.",
             )
-        if c.deep and name in state.doubled:
+        if c.deep and name in state.doubled and self.has_two_paths(name, c.ty):
             raise self.fail(
                 c.node,
                 f"Elements of '{name}' may be the same object, so changing one is ambiguous",
@@ -1154,6 +1219,45 @@ class _Checker:
         scan(stmt.body, False)
 
 
+_Comprehension = ListCompExpr | SetCompExpr | DictCompExpr | GenReduceExpr | SortedCallExpr
+
+
+def _comprehensions(node: object) -> dict[str, _Comprehension]:
+    """The variables of all comprehensions and key functions inside `node`."""
+    found: dict[str, _Comprehension] = {}
+    for n in walk(node):
+        if isinstance(n, _Comprehension):
+            for attr in ("target", "key_target", "val_target", "key_param"):
+                name = getattr(n, attr, None)
+                if name is not None:
+                    found[name] = n
+    return found
+
+
+class SharingError(PyrsCompileError):
+    """A change that another name for the same object would have to show."""
+
+    def __init__(
+        self,
+        error: PyrsCompileError,
+        function: FunctionIR,
+        call_modes: Callable[[CallExpr], tuple[ParamMode, ...]],
+        effects: Effects,
+    ) -> None:
+        super().__init__(
+            error.message,
+            filename=error.filename,
+            lineno=error.lineno,
+            col_offset=error.col_offset,
+            end_col_offset=error.end_col_offset,
+            source_line=error.source_line,
+            hint=error.hint,
+        )
+        self.function = function
+        self.call_modes = call_modes
+        self.effects = effects
+
+
 def _nested_bodies(s: Stmt) -> tuple[tuple[Stmt, ...], ...]:
     return (
         getattr(s, "body", ()),
@@ -1218,8 +1322,9 @@ def check_aliasing(
     summaries: dict[str, _Summary] = {}
     doubled: frozenset[str] = frozenset()
     while True:
-        updated = {
-            key: _Checker(
+        updated: dict[str, _Summary] = {}
+        for key, fn in units:
+            checker = _Checker(
                 parsed,
                 params[key],
                 fn.body,
@@ -1231,9 +1336,11 @@ def check_aliasing(
                 fields=fields,
                 doubled_classes=doubled,
                 effects=effects,
-            ).run()
-            for key, fn in units
-        }
+            )
+            try:
+                updated[key] = checker.run()
+            except PyrsCompileError as exc:
+                raise SharingError(exc, fn, call_modes, effects) from None
         if updated == summaries and doubled_classes(updated) == doubled:
             return {
                 (key, params[key][c.index][0])

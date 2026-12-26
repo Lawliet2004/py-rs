@@ -58,6 +58,7 @@ from pyrs.ir import (
     UnionType,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
     WhileStmt,
     find_mutations,
     has_unknown,
@@ -283,7 +284,7 @@ class _StmtsMixin:
                     if vname not in cur_init or vname not in self.var_types:
                         raise self._err(tgt.value, f"Variable '{vname}' referenced before del")
                     cty = self.var_types[vname]
-                    if isinstance(cty, ListType):
+                    if isinstance(cty, ListType) and not isinstance(cty, VarTupleType):
                         idx_ir = self._lower_expr(tgt.slice, cur_init)
                         if idx_ir.ty != Type.INT:
                             raise self._err(tgt.slice, "List index must be 'int'")
@@ -439,6 +440,8 @@ class _StmtsMixin:
                     target_node.value, f"Variable '{var_name}' referenced before assignment"
                 )
             container_ty = self.var_types[var_name]
+            if isinstance(container_ty, VarTupleType):
+                raise self._err(target_node, "'tuple' object does not support item assignment")
             if isinstance(container_ty, ListType):
                 idx = self._lower_expr(target_node.slice, cur_init)
                 if idx.ty != Type.INT:
@@ -644,13 +647,16 @@ class _StmtsMixin:
 
     def _lower_place_assign(
         self, target: ast.Subscript | ast.Attribute, node: ast.Assign, cur_init: set[str]
-    ) -> PlaceAssignStmt:
+    ) -> Stmt:
         """`g[i][j] = v`, `self.items[i] = v`, `d[k].field = v`."""
         owner = self._lower_place(target.value, cur_init)
         place: IndexExpr | FieldAccessExpr
         if isinstance(target, ast.Attribute):
             if isinstance(owner.ty, OptionalType):
                 owner = UnwrapOptExpr(value=owner, ty=owner.ty.inner, attr=target.attr)
+            stored = self._dispatch_store(owner, target, node.value, cur_init)
+            if stored is not None:
+                return ExprStmt(stored)
             if not isinstance(owner.ty, ClassType):
                 raise self._err(target, f"Type '{owner.ty}' does not support field assignment")
             cls_meta = self.module_classes[owner.ty.name]
@@ -664,6 +670,8 @@ class _StmtsMixin:
                 )
             slot_ty = fld.ty
             place = FieldAccessExpr(owner, fld.name, fld.ty, is_boxed=fld.is_boxed)
+        elif isinstance(owner.ty, VarTupleType):
+            raise self._err(target, "'tuple' object does not support item assignment")
         elif isinstance(owner.ty, ListType):
             idx = self._lower_expr(target.slice, cur_init)
             if idx.ty != Type.INT:
@@ -689,7 +697,7 @@ class _StmtsMixin:
     ) -> ExprStmt:
         assert isinstance(target.slice, ast.Slice)
         owner = self._lower_place(target.value, cur_init)
-        if not isinstance(owner.ty, ListType):
+        if not isinstance(owner.ty, ListType) or isinstance(owner.ty, VarTupleType):
             raise self._err(target, f"Slice assignment requires a list, got '{owner.ty}'")
         if target.slice.step is not None:
             raise self._err(target, "Slice assignment with a step is not supported")
@@ -789,6 +797,8 @@ class _StmtsMixin:
                     value=BinOpExpr(op=op, left=lhs, right=rhs, ty=cty.elem_py_type),
                     container_ty=cty,
                 )
+            if isinstance(cty, VarTupleType):
+                raise self._err(node, "'tuple' object does not support item assignment")
             if isinstance(cty, (ListType, DictType)):
                 op_type = type(node.op)
                 if op_type not in BINOP_MAP:
@@ -867,6 +877,8 @@ class _StmtsMixin:
                 )
             op = BINOP_MAP[op_type]
             rhs = self._lower_expr(node.value, cur_init)
+            if isinstance(fld.ty, VarTupleType) and isinstance(rhs.ty, TupleType):
+                rhs = self._coerce_assign(rhs, fld.ty, node)
             result_ty = self._check_binop_types(op, fld.ty, rhs.ty, node)
             if result_ty != fld.ty:
                 raise self._err(
@@ -929,6 +941,8 @@ class _StmtsMixin:
                 )
             op = BINOP_MAP[op_type]
             rhs = self._lower_expr(node.value, cur_init)
+            if isinstance(fld.ty, VarTupleType) and isinstance(rhs.ty, TupleType):
+                rhs = self._coerce_assign(rhs, fld.ty, node)
             result_ty = self._check_binop_types(op, fld.ty, rhs.ty, node)
             if result_ty != fld.ty:
                 raise self._err(
@@ -963,6 +977,8 @@ class _StmtsMixin:
         op = BINOP_MAP[op_type]
         target_ty = self.var_types[target]
         rhs = self._lower_expr(node.value, cur_init)
+        if isinstance(target_ty, VarTupleType) and isinstance(rhs.ty, TupleType):
+            rhs = self._coerce_assign(rhs, target_ty, node)
         self._refine(node.target, rhs.ty)
         result_ty = self._check_binop_types(op, target_ty, rhs.ty, node)
         if result_ty != target_ty:

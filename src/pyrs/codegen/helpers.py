@@ -68,8 +68,31 @@ def _rust_ident(name: str) -> str:
     return f"r#{name}" if name in RUST_KEYWORDS else name
 
 
+def _is_tuple(code: str) -> bool:
+    """Whether the outermost parentheses may be those of a tuple."""
+    depth = 0
+    in_string = skip = False
+    for ch in code if code.startswith("(") else "":
+        if skip:
+            skip = False
+        elif in_string:
+            skip = ch == "\\"
+            in_string = ch != '"'
+        elif ch == '"':
+            in_string = True
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 1:
+            return True
+    return False
+
+
 def _strip_outer_parens(code: str) -> str:
     """Remove redundant matching outermost parentheses (e.g., `(a < b)` -> `a < b`)."""
+    if _is_tuple(code):
+        return code
     while len(code) >= 2 and code[0] == "(" and code[-1] == ")":
         depth = 0
         matched_end = False
@@ -125,6 +148,36 @@ def _rust_float_literal(value: float) -> str:
         text += ".0"
     return f"{text}_f64"
 
+
+# `tuple[T, ...]` is a list in compiled code and becomes a tuple again for Python.
+VAR_TUPLE_SUPPORT = """\
+    #[derive(PartialEq, Eq, Hash)]
+    struct PyVarTuple<T>(Vec<T>);
+
+    impl<'a, 'py, T> FromPyObject<'a, 'py> for PyVarTuple<T>
+    where
+        T: pyo3::conversion::FromPyObjectOwned<'py>,
+    {
+        type Error = PyErr;
+
+        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+            let items = ob.cast::<pyo3::types::PyTuple>()?;
+            let read = items.iter().map(|x| x.extract::<T>().map_err(Into::into));
+            Ok(PyVarTuple(read.collect::<PyResult<Vec<T>>>()?))
+        }
+    }
+
+    impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for PyVarTuple<T> {
+        type Target = pyo3::types::PyTuple;
+        type Output = Bound<'py, pyo3::types::PyTuple>;
+        type Error = PyErr;
+
+        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+            use pyo3::IntoPyObjectExt;
+            let made = self.0.into_iter().map(|x| x.into_bound_py_any(py));
+            pyo3::types::PyTuple::new(py, made.collect::<PyResult<Vec<_>>>()?)
+        }
+    }"""
 
 # NumPy helpers depend on `ndarray`, which only array modules link against, so they are emitted
 # inline instead of living in the runtime crate.

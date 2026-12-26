@@ -6,12 +6,13 @@ from dataclasses import replace
 from typing import Any
 
 from pyrs.errors import PyrsCompileError
-from pyrs.frontend.aliasing import check_aliasing
+from pyrs.frontend.aliasing import SharingError, check_aliasing
 from pyrs.frontend.cursors import find_cursors
 from pyrs.frontend.effects import Effects, are_apart, field_effects
 from pyrs.frontend.in_place import fixed_params, is_rows, is_writable, reshaped_params
 from pyrs.frontend.lift import lift_methods
 from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.places import follow_elements
 from pyrs.frontend.updating import NotUpdatable, drop_unused_self, update_in_place
 from pyrs.ir import (
     MUTATING_METHODS,
@@ -83,6 +84,7 @@ from pyrs.ir import (
     UnionWrapExpr,
     UnwrapOptExpr,
     VarExpr,
+    VarTupleType,
     WhileStmt,
     find_mutations,
     is_mutable,
@@ -1057,23 +1059,51 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
     module = drop_unused_self(lift_methods(module))
     first: PyrsCompileError | None = None
     excluded: frozenset[str] = frozenset()
+    tried: set[str] = set()
     while True:
         version = update_in_place(module, excluded)
+        failed: list[PyrsCompileError] = []
         # Handing a list over and back is cheaper, but only works if the caller is done with it.
         try:
             for keep_private in (False, True):
                 try:
                     return _analyze(version, parsed, keep_private=keep_private)
                 except PyrsCompileError as exc:
-                    first = first or exc
+                    failed.append(exc)
         except NotUpdatable as exc:
             excluded |= {str(exc)}
+            continue
+        first = first or failed[0]
+        followed = _with_positions(module, failed, tried)
+        if followed is not None:
+            module = followed
             continue
         if version is module:
             break
         excluded |= {f.name for f in module.functions}
     assert first is not None
     raise first
+
+
+def _with_positions(
+    module: ModuleIR, errors: list[PyrsCompileError], tried: set[str]
+) -> ModuleIR | None:
+    """Try to let the variables of a refused function refer to elements, see places.py."""
+    known = {f.name: f for f in module.functions}
+    for exc in errors:
+        if not isinstance(exc, SharingError):
+            continue
+        name = exc.function.name
+        if name not in known:
+            name = name.rpartition("__update")[0]
+        if name in tried or name not in known:
+            continue
+        tried.add(name)
+        fixed = follow_elements(known[name], exc.call_modes, exc.effects)
+        if fixed is not None:
+            functions = tuple(fixed if f.name == name else f for f in module.functions)
+            return replace(module, functions=functions)
+    return None
 
 
 def _unshared_params(
@@ -1136,7 +1166,11 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
             if (
                 fn_modes[p.name] == ParamMode.BORROW_MUT
                 and not isinstance(p.ty, ArrayType)
-                and ((fn.name, p.name) not in in_place or fn.name in constructors)
+                and (
+                    (fn.name, p.name) not in in_place
+                    or fn.name in constructors
+                    or any(isinstance(t, VarTupleType) for t in walk(p.ty))
+                )
             ):
                 raise PyrsCompileError(
                     f"Cannot mutate '{p.ty}' parameter '{p.name}' in public function '{fn.title}'",

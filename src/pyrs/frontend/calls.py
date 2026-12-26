@@ -7,15 +7,15 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.generic_classes import GenericClass, TypeVarType
 from pyrs.frontend.library import (
     LIBRARY_CONSTANTS,
     Generic,
-    TypeVarType,
     load_library,
     unify,
 )
 from pyrs.frontend.scopes import free_names, nested_functions
-from pyrs.frontend.types import FuncSig, _make_compile_error
+from pyrs.frontend.types import FuncSig, _make_compile_error, _parse_type_annotation
 from pyrs.ir import (
     CallableType,
     CallExpr,
@@ -27,9 +27,11 @@ from pyrs.ir import (
     FStringPart,
     FunctionIR,
     ListType,
+    OptionalType,
     PyrsType,
     Type,
     VarExpr,
+    VarTupleType,
     has_unknown,
 )
 
@@ -271,10 +273,55 @@ class _CallsMixin:
         call = self._lower_sibling_call(replace(sig, name=where), node, cur_init)
         return replace(call, func_name=name, args=(*(v for _, v in extra), *call.args))
 
+    def _generic_construction(
+        self, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None
+    ) -> ast.Call | None:
+        """`Stack(5)` or `Stack.of(5)` as the same call on the copy it means."""
+        owner = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+        if not isinstance(owner, ast.Name) or owner.id in self.var_types:
+            return None
+        generic = self.known_class_types.get(owner.id)
+        if not isinstance(generic, GenericClass):
+            return None
+        method = node.func.attr if isinstance(node.func, ast.Attribute) else None
+        kinds = expected_ty.inner if isinstance(expected_ty, OptionalType) else expected_ty
+        wanted = [] if kinds is None else self._copies_in(generic, kinds)
+        label = str(wanted[0]) if len(wanted) == 1 else None
+        if label is None:
+            env_vars: dict[str, Any] = {p: TypeVarType(p) for p in generic.params}
+            params = generic.signature(method)
+            given = dict(zip((p for p, _ in params), node.args, strict=False))
+            given.update({k.arg: k.value for k in node.keywords if k.arg})
+            env: dict[str, PyrsType] = {}
+            for p, annotation in params:
+                if p in given and annotation is not None:
+                    pattern = _parse_type_annotation(
+                        annotation,
+                        parsed=self.parsed,
+                        fallback_node=node,
+                        known_classes={**self.known_class_types, **env_vars},
+                    )
+                    unify(pattern, self._lower_expr(given[p], cur_init).ty, env)
+            if all(p in env and not has_unknown(env[p]) for p in generic.params):
+                label = str(generic.of(tuple(env[p] for p in generic.params)))
+            else:
+                label = getattr(node, "pyrs_own_copy", None)
+        if label is None:
+            shown = f"{owner.id}[{', '.join(generic.params)}]"
+            raise self._err(
+                node,
+                f"Cannot tell the type arguments of '{owner.id}' here",
+                hint=f"Write {shown}(...) with the actual types, or annotate the variable",
+            )
+        func: ast.expr = ast.copy_location(ast.Name(label, ast.Load()), owner)
+        if method is not None:
+            func = ast.copy_location(ast.Attribute(func, method, ast.Load()), node.func)
+        return ast.copy_location(ast.Call(func, node.args, node.keywords), node)
+
     def _listed(self, node: ast.expr, cur_init: set[str]) -> ast.expr:
         """`node`, or `list(node)` for the strings, sets, ranges and other iterables."""
         ty = self._lower_expr_or_none(node, cur_init)
-        if isinstance(ty, ListType) and not isinstance(ty, DequeType):
+        if isinstance(ty, ListType) and not isinstance(ty, (DequeType, VarTupleType)):
             return node
         listed = ast.Call(ast.Name("list", ast.Load()), [node], [])
         return ast.fix_missing_locations(ast.copy_location(listed, node))

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import pyrs
 from pyrs import PyrsCompileError, rust
 from pyrs.builder.loader import load_extension
 from pyrs.decorator import build_file
@@ -35,7 +36,8 @@ def _run(script: Path, *path: Path) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize("name", sorted(p.stem for p in (HERE / "modules").glob("*.py")))
 def test_module_behaves_like_cpython(name: str) -> None:
     script = HERE / "modules" / f"{name}.py"
-    plain, compiled = _run(script, HERE / "plain"), _run(script)
+    tested = Path(pyrs.__file__).parents[1]
+    plain, compiled = _run(script, HERE / "plain"), _run(script, tested)
     assert plain.returncode == 0, plain.stderr
     assert compiled.returncode == 0, compiled.stderr
     assert compiled.stdout == plain.stdout

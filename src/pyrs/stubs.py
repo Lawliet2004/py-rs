@@ -16,12 +16,15 @@ from pyrs.ir import (
     TupleType,
     Type,
     UnionType,
+    VarTupleType,
 )
 
 
 def _pyi_type(ty: PyrsType) -> str:
     if isinstance(ty, Type):
         return ty.value
+    if isinstance(ty, VarTupleType):
+        return f"tuple[{_pyi_type(ty.elem)}, ...]"
     if isinstance(ty, ListType):
         return f"list[{_pyi_type(ty.elem)}]"
     if isinstance(ty, SetType):
@@ -51,7 +54,11 @@ def _pyi_type(ty: PyrsType) -> str:
 def _pyi_params(params: tuple[ParamIR, ...]) -> str:
     parts: list[str] = []
     for i, p in enumerate(params):
-        if p.kind == "kwonly" and "*" not in parts:
+        if p.kind == "vararg":
+            assert isinstance(p.ty, VarTupleType)
+            parts.append(f"*{p.name}: {_pyi_type(p.ty.elem)}")
+            continue
+        if p.kind == "kwonly" and not any(x.startswith("*") for x in parts):
             parts.append("*")
         suffix = " = ..." if p.default is not None else ""
         parts.append(f"{p.name}: {_pyi_type(p.ty)}{suffix}")

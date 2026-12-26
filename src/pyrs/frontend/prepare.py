@@ -12,7 +12,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pyrs.frontend.constants import NotConstant, evaluate, is_small
+from pyrs.frontend.families import Families, is_protocol
 from pyrs.frontend.generators import Generators, compile_generators
+from pyrs.frontend.generic_classes import (
+    Copy,
+    GenericClass,
+    MissingCopies,
+    add_copies,
+    generic_classes,
+    named_copy,
+)
 from pyrs.frontend.library import LIBRARY_CONSTANTS
 from pyrs.frontend.plain_classes import (
     ClassRewriter,
@@ -41,6 +50,9 @@ class Prepared:
     body: list[ast.stmt]
     constants: dict[str, ConstantValue] = field(default_factory=dict)
     generators: Generators | None = None
+    generics: dict[str, GenericClass] = field(default_factory=dict)
+    aliases: dict[str, ast.expr] = field(default_factory=dict)
+    more_families: bool = False  # whether `every_family` would change something
 
 
 def _is_type_expr(node: ast.expr, known: set[str]) -> bool:
@@ -64,9 +76,18 @@ def _is_type_expr(node: ast.expr, known: set[str]) -> bool:
 class _Annotations(ast.NodeTransformer):
     """Replace type aliases, but only where a type is expected."""
 
-    def __init__(self, aliases: dict[str, ast.expr]) -> None:
+    def __init__(
+        self,
+        aliases: dict[str, ast.expr],
+        generics: dict[str, GenericClass] | None = None,
+        variables: set[str] | None = None,
+        missing: list[Copy] | None = None,
+    ) -> None:
         self.aliases = aliases
         self.used: set[str] = set()
+        self.generics = generics or {}
+        self.variables = variables or set()  # type parameters of the function being visited
+        self.missing = [] if missing is None else missing
 
     def resolve(self, node: ast.expr | None) -> ast.expr | None:
         if node is None:
@@ -90,8 +111,30 @@ class _Annotations(ast.NodeTransformer):
         return node
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        outside = self.variables
+        self.variables = outside | {p.name for p in node.type_params if isinstance(p, ast.TypeVar)}
         self.generic_visit(node)
         node.returns = self.resolve(node.returns)
+        self.variables = outside
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.ClassDef:
+        node.bases = [
+            (self.resolve(b) or b) if isinstance(b, ast.Subscript) else b for b in node.bases
+        ]
+        self.generic_visit(node)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        made = node.func.value if isinstance(node.func, ast.Attribute) else node.func
+        if isinstance(made, ast.Subscript) and isinstance(made.value, ast.Name):
+            if made.value.id in self.generics:
+                found = self.resolve(made) or made
+                if isinstance(node.func, ast.Attribute):
+                    node.func.value = found
+                else:
+                    node.func = found
         return node
 
 
@@ -110,17 +153,19 @@ class _Substitution(ast.NodeTransformer):
                 ast.copy_location(n, node)
         return out
 
+    def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
+        self.generic_visit(node)
+        owner = self.owner
+        found = named_copy(node, owner.generics, owner.variables, owner.missing)
+        return found if found is node else self.visit(found)  # type: ignore[no-any-return]
+
 
 def _type_variable(value: ast.expr | None) -> bool:
-    return (
-        isinstance(value, ast.Call)
-        and (
-            isinstance(value.func, ast.Name)
-            and value.func.id == "TypeVar"
-            or isinstance(value.func, ast.Attribute)
-            and value.func.attr == "TypeVar"
-        )
-        and not any(k.arg == "bound" for k in value.keywords)
+    return isinstance(value, ast.Call) and (
+        isinstance(value.func, ast.Name)
+        and value.func.id == "TypeVar"
+        or isinstance(value.func, ast.Attribute)
+        and value.func.attr == "TypeVar"
     )
 
 
@@ -142,10 +187,18 @@ def _imported_modules(body: list[ast.stmt]) -> tuple[dict[str, str], dict[str, A
     return modules, names
 
 
-def prepare(body: list[ast.stmt], fail: Fail | None = None) -> Prepared:
+def prepare(
+    body: list[ast.stmt],
+    fail: Fail | None = None,
+    *,
+    every_family: bool = False,
+    copies: tuple[Copy, ...] = (),
+) -> Prepared:
     """Prepare the statements of one module; statements it cannot handle are left unchanged.
 
     Classes are only rewritten when `fail`, which makes the error for a source node, is given.
+    With `every_family`, annotations accept subclasses of concrete classes, too. `copies` are the
+    generic classes to compile, with their type arguments.
     """
     bound: dict[str, int] = {}
     for n in ast.walk(ast.Module(body=body, type_ignores=[])):
@@ -161,20 +214,42 @@ def prepare(body: list[ast.stmt], fail: Fail | None = None) -> Prepared:
     variables: set[str] = set()
     out = Prepared([])
     kept: list[ast.stmt] = []
+    missing: list[Copy] = []
+    if fail is not None:
+        assigned = [_assignment(n) for n in body]
+        type_variables = {n for n, _, value in assigned if n is not None and _type_variable(value)}
+        out.generics = generic_classes(body, type_variables)
+        body = add_copies(body, out.generics, copies)
+        resolver = _Annotations({}, out.generics, type_variables, missing)
+        for n in body:
+            if isinstance(n, ast.ClassDef):
+                n.bases = [resolver.resolve(b) or b for b in n.bases]
     classes = {n.name for n in body if isinstance(n, ast.ClassDef)}
+    families = Families(body, every=every_family)
+    if fail is not None:
+        out.more_families = families.optional and not every_family
+        aliases.update(families.aliases())
+        body = [
+            n
+            for n in body
+            if not (isinstance(n, ast.ClassDef) and is_protocol(n) and n.name in aliases)
+        ]
     for node in body:
         name, annotation, value = _assignment(node)
         if name is None or value is None or bound.get(name) != 1 or name.startswith("__"):
             if isinstance(node, ast.TypeAlias) and not node.type_params:
-                aliases[node.name.id] = _Annotations(aliases).resolve(node.value) or node.value
+                reader = _Annotations(aliases, out.generics, variables, missing)
+                aliases[node.name.id] = reader.resolve(node.value) or node.value
                 continue
             kept.append(node)
             continue
         if _type_variable(value):
             variables.add(name)
             continue
-        if annotation is None and _is_type_expr(value, classes | aliases.keys()):
-            aliases[name] = _Annotations(aliases).resolve(value) or value
+        types = classes | aliases.keys() | out.generics.keys()
+        if annotation is None and _is_type_expr(value, types):
+            reader = _Annotations(aliases, out.generics, variables, missing)
+            aliases[name] = reader.resolve(value) or value
             continue
         try:
             result = evaluate(value, env, modules)
@@ -187,14 +262,23 @@ def prepare(body: list[ast.stmt], fail: Fail | None = None) -> Prepared:
         env[name] = result
         out.constants[name] = ConstantValue(node, annotation, result)
     for node in kept:
-        if (aliases or variables) and isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            rewriter = _Annotations(aliases)
+        if (aliases or variables or out.generics) and isinstance(
+            node, (ast.FunctionDef, ast.ClassDef)
+        ):
+            rewriter = _Annotations(aliases, out.generics, variables, missing)
             node = rewriter.visit(copy.deepcopy(node))
+            if families.members and fail is not None:
+                node = families.rewrite_tests(node)
+                if isinstance(node, ast.ClassDef):
+                    node.pyrs_families = families.of(node.name)  # type: ignore[attr-defined]
             used = sorted(rewriter.used & variables)
             if used and isinstance(node, ast.FunctionDef):
                 node.type_params = [*node.type_params, *(ast.TypeVar(name=v) for v in used)]
         out.body.append(node)
+    if missing:
+        raise MissingCopies(list(dict.fromkeys(missing)))
     if fail is not None:
+        out.aliases = aliases
         out.body, out.generators = compile_generators(_rewrite_classes(out.body, fail), fail)
     return out
 
@@ -204,7 +288,11 @@ def _rewrite_classes(body: list[ast.stmt], fail: Fail) -> list[ast.stmt]:
     out: list[ast.stmt] = []
     for node in body:
         if isinstance(node, ast.ClassDef) and _needs_rewriting(node) and rewriter.handles(node):
-            out += rewriter.rewrite(node)
+            made = rewriter.rewrite(node)
+            for n in made:
+                n.pyrs_families = getattr(node, "pyrs_families", ())  # type: ignore[attr-defined]
+                n.pyrs_shown = getattr(node, "pyrs_shown", "")  # type: ignore[attr-defined]
+            out += made
         else:
             out.append(node)
     if rewriter.constants:

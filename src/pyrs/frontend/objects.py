@@ -60,12 +60,14 @@ class _ObjectsMixin:
         """Bind positional, keyword and default arguments of a method call."""
         names = [n for n, _ in msig.params]
         types = dict(msig.params)
-        if len(node.args) > len(names):
+        node = self._pack_rest(f"{owner}.{msig.name}", names, msig.kinds, node)
+        positional = [n for n in names if msig.kinds.get(n) != "kwonly"]
+        if len(node.args) > len(positional):
             raise self._err(
                 node,
                 f"{owner}.{msig.name}() expects {len(names)} argument(s), got {len(node.args)}",
             )
-        given: dict[str, ast.expr] = dict(zip(names, node.args, strict=False))
+        given: dict[str, ast.expr] = dict(zip(positional, node.args, strict=False))
         for kw in node.keywords:
             if kw.arg is None or kw.arg not in types:
                 raise self._err(kw, f"{owner}.{msig.name}() has no parameter '{kw.arg}'")
@@ -306,5 +308,8 @@ class _ObjectsMixin:
         for name in ("__repr__",) if is_repr else ("__str__", "__repr__"):
             if self._special_method(value.ty, name) is not None:
                 return self._call_special(value, name, (), node)
+        chosen = self._dispatch_text(value, node, is_repr=is_repr)
+        if chosen is not None:
+            return chosen
         self._require_printable(value.ty, node)
         return value

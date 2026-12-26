@@ -1,0 +1,100 @@
+# --- list comprehension, read later
+@dataclass
+class C1:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C1(i) for i in range(k)]
+    ys = [x.bump() for x in xs]
+    return sum(ys) + sum(x.n for x in xs)
+
+# --- sum over a generator expression, read later
+@dataclass
+class C2:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C2(i) for i in range(k)]
+    t = sum(x.bump() for x in xs)
+    return t + xs[0].n
+
+# --- same expression
+@dataclass
+class C3:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C3(i) for i in range(k)]
+    return sum(x.bump() for x in xs) + xs[0].n
+
+# --- twice
+@dataclass
+class C4:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C4(i) for i in range(k)]
+    t = 0
+    for _ in range(2):
+        t += sum(x.bump() for x in xs)
+    return t
+
+# --- dict comprehension
+@dataclass
+class C5:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    d = {str(i): C5(i) for i in range(k)}
+    e = {a: b.bump() for a, b in d.items()}
+    return e["0"] + d["0"].n
+
+# --- argument of a public function
+def f(m: list[list[int]]) -> list[int]:
+    return [r.pop() for r in m]
+
+# --- nested
+@dataclass
+class C7:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [[C7(i)] for i in range(k)]
+    ys = [[y.bump() for y in x] for x in xs]
+    return ys[0][0] + xs[0][0].n
+
+# --- key function
+@dataclass
+class C8:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C8(i) for i in range(k)]
+    a = max(xs, key=lambda x: x.bump())
+    return a.n + xs[0].n
+
+# --- any
+@dataclass
+class C9:
+    n: int
+    def bump(self) -> int:
+        self.n += 1
+        return self.n
+def f(k: int) -> int:
+    xs = [C9(i) for i in range(k)]
+    a = any(x.bump() > 100 for x in xs)
+    return xs[0].n + int(a)
