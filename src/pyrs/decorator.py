@@ -19,8 +19,9 @@ from pyrs.builder.cargo import (
 )
 from pyrs.builder.loader import load_extension
 from pyrs.codegen.rust import emit_module
+from pyrs.context import check_classes, parse_decorated
 from pyrs.errors import PyrsBuildError, PyrsCompileError
-from pyrs.frontend.parser import ParsedSource, parse_file, parse_function, parse_source
+from pyrs.frontend.parser import ParsedSource, parse_file, parse_source
 from pyrs.frontend.typecheck import lower_module
 from pyrs.hybrid import functions_with_output, with_fallback
 from pyrs.ir import ModuleIR
@@ -115,14 +116,15 @@ def _compile_decorated(
     source_locations: bool = False,
 ) -> Callable[..., Any]:
     try:
-        parsed = parse_function(fn)
+        parsed, name = parse_decorated(fn)
         mod, module_ir, artifact = _build_and_load(
             parsed,
-            exports=frozenset({fn.__name__}),
+            exports=frozenset({name}),
             checked_overflow=checked_overflow,
             cache_dir=cache_dir,
             release=release,
             source_locations=source_locations or _env_source_locations(),
+            decorated=name,
         )
     except (PyrsCompileError, PyrsBuildError, OSError) as exc:
         if fallback:
@@ -133,13 +135,13 @@ def _compile_decorated(
             )
             return fn
         raise
-    compiled_fn = getattr(mod, fn.__name__)
+    compiled_fn = getattr(mod, name)
     if fallback and checked_overflow:
         compiled_fn = with_fallback(
             compiled_fn,
             fn,
-            module_ir.functions[0],
-            has_output=module_ir.functions[0].name in functions_with_output(module_ir),
+            next(f for f in module_ir.functions if f.name == name),
+            has_output=name in functions_with_output(module_ir),
         )
     _ARTIFACT_REGISTRY[id(compiled_fn)] = replace(artifact, py_func=fn)
     # Ids are only unique among live objects, so keep the registered function alive.
@@ -155,6 +157,7 @@ def _build_and_load(
     cache_dir: str | Path | None,
     release: bool,
     source_locations: bool,
+    decorated: str | None = None,
 ) -> tuple[ModuleType, ModuleIR, CompiledArtifact]:
     """Compile a parsed module into an extension named after its content and import it."""
     cache_key = compute_cache_key(
@@ -171,6 +174,8 @@ def _build_and_load(
     module_ir = lower_module(
         parsed, module_name=module_name, checked_overflow=checked_overflow, exports=exports
     )
+    if decorated is not None:
+        check_classes(module_ir, decorated, parsed.filename)
     artifact = compile_module_ir(
         module_ir,
         cache_key=cache_key,

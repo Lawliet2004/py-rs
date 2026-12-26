@@ -12,6 +12,7 @@ import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from pyrs.frontend.library import full_name
 from pyrs.ir import MUTATING_METHODS
 
 _KINDS = {"defaultdict", "Counter"}
@@ -32,19 +33,15 @@ def _parse(source: str) -> ast.expr:
     return ast.parse(source, mode="eval").body
 
 
-def rewrite_default_dicts(func: ast.FunctionDef, spelled: dict[str, str], fail: Fail) -> None:
-    """Rewrite every `defaultdict` and `Counter` of one function, nested functions included.
-
-    `spelled` maps the names this file uses to those of `collections`.
-    """
+def rewrite_default_dicts(func: ast.FunctionDef, imported: dict[str, str], fail: Fail) -> None:
+    """Rewrite every `defaultdict` and `Counter` of one function, nested functions included."""
 
     def _kind_of(node: ast.AST | None) -> str | None:
         if isinstance(node, ast.Subscript):
             node = node.value
-        if not isinstance(node, (ast.Name, ast.Attribute)):
-            return None
-        kind = spelled.get(ast.unparse(node))
-        return kind if kind in _KINDS else None
+        name = full_name(node, imported) if node is not None else None
+        module, _, kind = (name or "").rpartition(".")
+        return kind if module == "collections" and kind in _KINDS else None
 
     if not any(_kind_of(n) for n in ast.walk(func)):
         return
@@ -330,6 +327,9 @@ class _Uses(ast.NodeTransformer):
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
         var = self.variable(node.value)
+        direct = self.counted(node.value)
+        if direct is not None:
+            node.value, var = direct, _Variable("Counter", ast.Constant(0))
         if var is None:
             node.value, node.slice = self.visit(node.value), self.visit(node.slice)
             return node

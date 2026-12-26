@@ -19,10 +19,11 @@ from pyrs.frontend.classes import (
     _parse_field_default,
     _self_mutating_methods,
 )
-from pyrs.frontend.constants import infer_type, literal, unsafe_use
+from pyrs.frontend.constants import infer_type, is_immutable, literal, unsafe_use
+from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.desugar import desugar_function
 from pyrs.frontend.exprs import _ExprsMixin
-from pyrs.frontend.library import Generic, exported_names, library_modules
+from pyrs.frontend.library import Generic, exported_names, imported_names, library_modules
 from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
@@ -552,6 +553,20 @@ def _reachable_classes(functions: list[FunctionIR], classes: list[ClassIR]) -> s
     return found
 
 
+def _check_cached(
+    node: ast.FunctionDef, fn: FunctionIR, fail: Callable[[ast.AST, str, str | None], Exception]
+) -> None:
+    for p in fn.params:
+        if not p.ty.is_hashable and p.ty != Type.FLOAT:
+            raise fail(node, f"Parameter '{p.name}' of a cached function is unhashable", None)
+    if not is_immutable(fn.return_ty):
+        raise fail(
+            node,
+            f"Cached function returns '{fn.return_ty}', which its callers would share",
+            "Return a tuple",
+        )
+
+
 def lower_module(
     parsed: ParsedSource,
     *,
@@ -577,10 +592,13 @@ def lower_module(
     def fail(node: ast.AST, message: str, hint: str | None) -> Exception:
         return _make_compile_error(parsed, node, message, hint=hint)
 
+    imported = imported_names(parsed.module)
     prepared = prepare(_hoist_imports(parsed.module.body), fail)
     for node in map(_implicit_final(parsed.module), prepared.body):
         if isinstance(node, ast.FunctionDef):
             if node.type_params:
+                if cache_of(node, imported, fail) is not None:
+                    raise fail(node, "Generic functions cannot be cached", None)
                 generics[node.name] = Generic(node, parsed, "")
             else:
                 func_nodes.append(node)
@@ -1043,6 +1061,10 @@ def lower_module(
         fn_ir = lowered_fn.ir
         if exports is not None:
             fn_ir = replace(fn_ir, is_private=fn_ir.name not in exports)
+        cache = cache_of(func, imported, fail)
+        if cache is not None and cache.limit != 0:
+            _check_cached(func, fn_ir, fail)
+            fn_ir = replace(fn_ir, cached=True, cache_limit=cache.limit)
         lowered_func_list.append(fn_ir)
         if lowered_fn.lowerer.uses_numpy:
             module_uses_numpy = True

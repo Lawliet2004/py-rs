@@ -52,7 +52,7 @@ def parse_file(path: str | Path) -> ParsedSource:
 
 
 def parse_function(fn: Callable[..., Any]) -> ParsedSource:
-    """Extract and parse the AST of a live Python function, stripping decorators."""
+    """Extract and parse the AST of a live Python function."""
     try:
         lines, start_line = inspect.getsourcelines(fn)
     except (OSError, TypeError) as exc:
@@ -71,7 +71,4 @@ def parse_function(fn: Callable[..., Any]) -> ParsedSource:
             lineno=start_line,
         )
 
-    # Strip decorators so hashing and lowering operate solely on the function definition.
-    func_node = parsed.module.body[0]
-    func_node.decorator_list = []
     return parsed

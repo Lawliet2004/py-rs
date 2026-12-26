@@ -24,6 +24,8 @@ from typing import Any
 
 from pyrs.errors import PyrsBuildError, PyrsCompileError
 from pyrs.frontend.constants import unsafe_use
+from pyrs.frontend.decorators import cache_of
+from pyrs.frontend.library import imported_names
 from pyrs.frontend.parser import ParsedSource, parse_file
 from pyrs.frontend.prepare import ConstantValue, prepare
 from pyrs.frontend.scopes import local_names
@@ -69,7 +71,7 @@ class AccelerationReport:
         return "\n".join(lines)
 
 
-def _bound_names(node: ast.stmt) -> set[str]:
+def bound_names(node: ast.stmt) -> set[str]:
     """Module-level names that `node` may bind."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return {node.name}
@@ -80,10 +82,15 @@ def _bound_names(node: ast.stmt) -> set[str]:
     } | {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
 
 
-def _split_import(node: ast.stmt) -> list[ast.stmt]:
-    """`import math, json` as two statements, so that one unsupported module does not hide both."""
+def split_import(node: ast.stmt) -> list[ast.stmt]:
+    """One statement for each name, so that one unsupported import does not hide the others."""
     if isinstance(node, ast.Import):
         return [ast.copy_location(ast.Import(names=[a]), node) for a in node.names]
+    if isinstance(node, ast.ImportFrom):
+        return [
+            ast.copy_location(ast.ImportFrom(module=node.module, names=[a], level=node.level), node)
+            for a in node.names
+        ]
     return [node]
 
 
@@ -108,7 +115,7 @@ def _accepts(parsed: ParsedSource, body: list[ast.stmt]) -> str | None:
     return result if isinstance(result, str) else None
 
 
-def _reads(node: ast.AST) -> set[str]:
+def reads(node: ast.AST) -> set[str]:
     """Names used in a definition, including those in quoted annotations."""
     names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
     for ann in _annotations(node):
@@ -128,27 +135,27 @@ def _annotations(node: ast.AST) -> list[ast.expr]:
     return [a for a in found if a is not None]
 
 
-def _uses(node: ast.FunctionDef | ast.ClassDef) -> set[str]:
+def uses(node: ast.FunctionDef | ast.ClassDef) -> set[str]:
     """Module-level names a function or class depends on."""
     if isinstance(node, ast.FunctionDef):
-        return _reads(node) - _locals(node)
+        return reads(node) - _locals(node)
     inside: set[str] = set()
     names: set[str] = set()
     for item in node.body:
         if isinstance(item, ast.FunctionDef):
-            names |= _reads(item) - _locals(item)
+            names |= reads(item) - _locals(item)
         else:
-            names |= _reads(item)
-            inside |= _bound_names(item)
+            names |= reads(item)
+            inside |= bound_names(item)
     for part in (*node.bases, *node.decorator_list):
-        names |= _reads(part)
+        names |= reads(part)
     return names - inside - {node.name}
 
 
-def _is_exception(node: ast.ClassDef, classes: dict[str, ast.ClassDef]) -> bool:
+def is_exception(node: ast.ClassDef, classes: dict[str, ast.ClassDef]) -> bool:
     for base in node.bases:
         name = ast.unparse(base)
-        if name in classes and name != node.name and _is_exception(classes[name], classes):
+        if name in classes and name != node.name and is_exception(classes[name], classes):
             return True
         known = getattr(builtins, name, None)
         if isinstance(known, type) and issubclass(known, BaseException):
@@ -174,26 +181,26 @@ class _Plan:
             cur = todo.pop()
             if cur not in needed:
                 needed.add(cur)
-                todo += _reads(self.functions[cur]) & self.functions.keys()
+                todo += reads(self.functions[cur]) & self.functions.keys()
         # Constants and generic functions are only worth analysing where they are used.
-        reads = {name for f in needed for name in _reads(self.functions[f])}
+        used = {name for f in needed for name in reads(self.functions[f])}
         for node in reversed(self.shared):
-            if isinstance(node, ast.FunctionDef) and node.name in reads:
-                reads |= _reads(node)
+            if isinstance(node, ast.FunctionDef) and node.name in used:
+                used |= reads(node)
         shared = [
             node
             for node in self.shared
-            if isinstance(node, (ast.Import, ast.ImportFrom)) or _bound_names(node) & reads
+            if isinstance(node, (ast.Import, ast.ImportFrom)) or bound_names(node) & used
         ]
         return [*shared, *(f for n, f in self.functions.items() if n in needed)]
 
 
 def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
     prepared = prepare(parsed.module.body)
-    body = [part for node in prepared.body for part in _split_import(node)]
+    body = [part for node in prepared.body for part in split_import(node)]
     times_bound: dict[str, int] = {}
     for node in body:
-        for name in _bound_names(node):
+        for name in bound_names(node):
             times_bound[name] = times_bound.get(name, 0) + 1
     rebound = {n for n, count in times_bound.items() if count > 1}
     rebound |= {g for n in ast.walk(parsed.module) if isinstance(n, ast.Global) for g in n.names}
@@ -204,8 +211,8 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
     constants: dict[str, Any] = {}
     opaque: set[str] = set(rebound)
     for name, const in prepared.constants.items():
-        node = _as_literal(const)
-        if name not in stale and _constant_is_safe(parsed, name, node, probe):
+        node = as_literal(const)
+        if name not in stale and constant_is_safe(parsed, name, node, probe):
             shared.append(node)
             constants[name] = const.value
         else:
@@ -223,7 +230,7 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
     usable_classes = {
         name
         for name, n in classes.items()
-        if name not in rebound | patched and not _is_exception(n, classes)
+        if name not in rebound | patched and not is_exception(n, classes)
     }
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -233,7 +240,7 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             continue
         if isinstance(node, ast.ClassDef) and node.name in usable_classes:
             continue
-        names = _bound_names(node)
+        names = bound_names(node)
         usable = (
             isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
             and not names & rebound
@@ -245,6 +252,13 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             # Exceptions stay in Python: a compiled copy would be a different type.
             opaque |= names
 
+    imported = imported_names(parsed.module)
+    # `f.cache_info()` counts calls that compiled code makes without Python noticing.
+    inspected = {
+        ast.unparse(n.value)
+        for n in ast.walk(parsed.module)
+        if isinstance(n, ast.Attribute) and n.attr in ("cache_info", "cache_clear")
+    }
     reasons: dict[str, str] = {}
     candidates: dict[str, ast.FunctionDef | ast.ClassDef] = {}
     for fn in all_functions:
@@ -256,8 +270,10 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             reasons[fn.name] = "A star import may redefine any name in this module"
         elif fn.type_params:
             reasons[fn.name] = "Generic: compiled into the functions that call it"
-        elif fn.decorator_list:
+        elif fn.decorator_list and not _is_cached(fn, imported):
             reasons[fn.name] = "Decorated functions are left unchanged"
+        elif fn.name in inspected:
+            reasons[fn.name] = "The module inspects or clears the cache of this function"
         else:
             candidates[fn.name] = fn
 
@@ -272,7 +288,7 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
         changed = False
         unavailable = opaque | (reasons.keys() - generic)
         for name, node in list(candidates.items()):
-            blocked = sorted(_uses(node) & unavailable)
+            blocked = sorted(uses(node) & unavailable)
             if blocked:
                 reason = f"Uses '{blocked[0]}', which stays in Python"
                 if blocked[0] in classes and blocked[0] in reasons:
@@ -314,7 +330,19 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
     return replace(plan, report=report, constants=constants, skipped_classes=skipped)
 
 
-def _as_literal(const: ConstantValue) -> ast.stmt:
+def _is_cached(fn: ast.FunctionDef, imported: dict[str, str]) -> bool:
+    """Whether the only decorators are `functools.cache` and `functools.lru_cache`."""
+
+    def fail(node: ast.AST, message: str, hint: str | None) -> Exception:
+        return PyrsCompileError(message)
+
+    try:
+        return cache_of(fn, imported, fail) is not None
+    except PyrsCompileError:
+        return False
+
+
+def as_literal(const: ConstantValue) -> ast.stmt:
     """The constant with its value written out, so that it does not depend on other constants."""
     try:
         value = ast.parse(repr(const.value), mode="eval").body
@@ -331,7 +359,7 @@ def _as_literal(const: ConstantValue) -> ast.stmt:
     return node
 
 
-def _constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: ast.stmt) -> bool:
+def constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: ast.stmt) -> bool:
     """Whether compiled code may keep its own copy of a module-level constant."""
     module = ast.Module(body=[node, probe], type_ignores=[])
     try:
@@ -346,7 +374,7 @@ def _constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: as
         return isinstance(fn, ast.FunctionDef) and name in local_names(fn)
 
     # The defining statement binds the name; every other statement may only read it.
-    rest = [n for n in parsed.module.body if name not in _bound_names(n) or _is_function(n)]
+    rest = [n for n in parsed.module.body if name not in bound_names(n) or _is_function(n)]
     body = ast.Module(body=rest, type_ignores=[])
     return unsafe_use(body, name, found.ty, hides) is None
 
@@ -361,10 +389,13 @@ def _is_function(node: ast.stmt) -> bool:
 def _is_unchanged(live: object, node: ast.FunctionDef | ast.ClassDef, module: str) -> bool:
     """Whether a function or class is still the one in the source file, not a replacement."""
     if isinstance(node, ast.FunctionDef):
+        if node.decorator_list and isinstance(live, functools._lru_cache_wrapper):
+            live = live.__wrapped__
         return (
             isinstance(live, FunctionType)
             and live.__module__ == module
-            and live.__code__.co_firstlineno == node.lineno
+            and live.__code__.co_firstlineno
+            == min([node.lineno, *(d.lineno for d in node.decorator_list)])
         )
     if not isinstance(live, type) or live.__module__ != module:
         return False
@@ -489,7 +520,7 @@ def accelerate(
         if not _is_unchanged(getattr(module, name, None), node, module.__name__)
     }
     while more := {
-        n for n, node in plan.functions.items() if n not in replaced and _uses(node) & replaced
+        n for n, node in plan.functions.items() if n not in replaced and uses(node) & replaced
     }:
         replaced |= more
     kept = {n: node for n, node in plan.functions.items() if n not in replaced}
@@ -522,9 +553,16 @@ def accelerate(
         by_name = {f.name: f for f in module_ir.functions}
         printing = functions_with_output(module_ir)
         for name in names:
+            original = live[name]
+            cached = isinstance(original, functools._lru_cache_wrapper)
             wrapped = with_fallback(
-                getattr(native, name), live[name], by_name[name], has_output=name in printing
+                getattr(native, name),
+                original.__wrapped__ if cached else original,
+                by_name[name],
+                has_output=name in printing,
             )
+            if cached:  # keeps cache_info() and the other attributes
+                wrapped = functools.lru_cache(**original.cache_parameters())(wrapped)
             setattr(module, name, wrapped)
 
     functions = []

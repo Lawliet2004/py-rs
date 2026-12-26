@@ -57,6 +57,16 @@ class PyrsCompileError(PyrsError):
         return "\n".join(lines)
 
 
+def _without_warnings(cargo_output: str) -> str:
+    """Cargo's messages, which blank lines separate, minus warnings about the generated code."""
+    kept = [
+        part
+        for part in cargo_output.split("\n\n")
+        if not part.lstrip().startswith("warning") or "\nerror" in part
+    ]
+    return "\n\n".join(kept)
+
+
 class PyrsBuildError(PyrsError):
     """Raised when Rust compilation or extension loading fails."""
 
@@ -64,6 +74,6 @@ class PyrsBuildError(PyrsError):
         self.message = message
         self.stdout = stdout
         self.stderr = stderr
-        details = stderr.strip() or stdout.strip()
+        details = _without_warnings(stderr).strip() or stdout.strip()
         full = f"{message}\n{details}" if details else message
         super().__init__(full)

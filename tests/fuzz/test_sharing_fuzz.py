@@ -97,7 +97,8 @@ EXPRESSIONS = {
     "grid": """{grid}|[{row}]|[{row}, {row}]|{grid}[:]|_wrap({row})|_pair({row}, {row})
         |{grid} + {grid}|[x for x in {grid}]|[{row} for _ in range(2)]|list({grid})
         |sorted({grid})|[x.copy() for x in {grid}]|[[{n}]]|list({queue})|[x for x in {queue}]
-        |list({table}.values())|list(chain({grid}, {grid}))|[x for x, _ in combinations({grid}, 2)]""",
+        |list({table}.values())|list(chain({grid}, {grid}))
+        |[x for x, _ in combinations({grid}, 2)]""",
     "queue": """{queue}|deque({grid})|deque([{row}])|deque([{row}, {row}])|{queue}.copy()
         |deque({queue})|_queue({row}, {queue})""",
     "p": "{p}|P({n})|{s}.first()|{s}.ps[0]|{s}.ps.pop()",

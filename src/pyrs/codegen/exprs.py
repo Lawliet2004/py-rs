@@ -647,7 +647,7 @@ class _ExprsMixin:
             op = _MIRRORED_CMP.get(op, op)
         if left_ty == Type.INT and right_ty == Type.FLOAT:
             if _SMALL_INT_LITERAL.fullmatch(left_code):
-                return f"({left_code} as f64 {op.value} {right_code})"
+                return f"(({left_code} as f64) {op.value} {right_code})"
             helper = self._use_helper("py_cmp_i64_f64")
             cmp = f"{helper}({left_code}, {right_code})"
             if op == CmpOpKind.EQ:

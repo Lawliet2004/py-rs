@@ -347,7 +347,8 @@ class _CallsMixin:
         fn = load_library(module).get(name)
         if fn is not None and not name.startswith("_"):
             return self._lower_generic_call(fn, node, cur_init)
-        raise self._err(node, f"Unsupported function '{module}.{name}()'")
+        hint = "Assign it to a variable first" if module == "collections" else None
+        raise self._err(node, f"Unsupported use of '{module}.{name}()'", hint=hint)
 
     def _library_constant(self, node: ast.expr) -> ConstExpr | None:
         target = self._library_target(node)

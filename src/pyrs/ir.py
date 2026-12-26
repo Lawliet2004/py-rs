@@ -1017,6 +1017,8 @@ class FunctionIR:
     is_private: bool = False
     clones: frozenset[str] = frozenset()  # variables copied, not moved, when stored elsewhere
     unshared: frozenset[str] = frozenset()  # parameters Python code may not pass, see moves.py
+    cached: bool = False  # results are kept, up to `cache_limit` of them
+    cache_limit: int | None = None
 
 
 @dataclass(frozen=True)

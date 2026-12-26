@@ -836,10 +836,47 @@ class _RustEmitter(
         if fn.return_ty == Type.VOID and (not fn.body or not isinstance(fn.body[-1], ReturnStmt)):
             body_lines.append("        Ok(())")
 
+        if fn.cached:
+            body_lines = self._cached_body(fn, params_sig, body_lines)
         header = f"    pub fn {fname}({params_sig}) -> Result<{ret_rust}, CoreError> {{"
         if not body_lines:
             return f"{header}\n        Ok(())\n    }}"
         return f"{header}\n" + "\n".join(body_lines) + "\n    }"
+
+    def _cached_body(self, fn: FunctionIR, params_sig: str, body: list[str]) -> list[str]:
+        """Look the arguments up among the kept results before running `body`."""
+        ret = fn.return_ty.rust_type()
+        types, keys = [], []
+        for p in fn.params:
+            ident = _rust_ident(p.name)
+            if p.ty == Type.FLOAT:
+                types.append("u64")
+                keys.append(f"({ident} + 0.0).to_bits()")  # -0.0 and 0.0 are equal
+            else:
+                types.append(p.ty.rust_type())
+                deref = "*" if p.mode == ParamMode.BORROW else ""
+                keys.append(f"({deref}{ident}).clone()")
+        key_type, key = (f"({''.join(x + ', ' for x in part).strip()})" for part in (types, keys))
+        cache = self._use_helper("LruCache")
+        limit = "None" if fn.cache_limit is None else f"Some({fn.cache_limit})"
+        args = ", ".join(_rust_ident(p.name) for p in fn.params)
+        return [
+            f"        fn __pyrs_uncached({params_sig}) -> Result<{ret}, CoreError> {{",
+            *(f"    {line}" for line in body),
+            "        }",
+            "        thread_local! {",
+            f"            static __PYRS_CACHE: std::cell::RefCell<{cache}<{key_type}, {ret}>> =",
+            f"                std::cell::RefCell::new({cache}::new({limit}));",
+            "        }",
+            f"        let __pyrs_key: {key_type} = {key};",
+            "        if let Some(found) = __PYRS_CACHE.with(|c| c.borrow_mut().get(&__pyrs_key)) {",
+            "            return Ok(found);",
+            "        }",
+            f"        let __pyrs_value = __pyrs_uncached({args})?;",
+            "        let __pyrs_kept = __pyrs_value.clone();",
+            "        __PYRS_CACHE.with(|c| c.borrow_mut().insert(__pyrs_key, __pyrs_kept));",
+            "        Ok(__pyrs_value)",
+        ]
 
     def _emit_tail_return(self, stmt: ReturnStmt, *, indent: int, checked: bool) -> list[str]:
         pad = " " * indent
