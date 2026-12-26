@@ -19,10 +19,13 @@ from pyrs.frontend.types import FuncSig, _make_compile_error
 from pyrs.ir import (
     CallExpr,
     ConstExpr,
+    DequeType,
+    DictType,
     Expr,
     FStringExpr,
     FStringPart,
     FunctionIR,
+    ListType,
     PyrsType,
     Type,
     VarExpr,
@@ -65,6 +68,11 @@ class Instances:
         self.functions.pop(name, None)
         self.sigs.pop(name, None)
         self.names = {k: v for k, v in self.names.items() if v != name}
+
+
+COUNTER_HELPERS = frozenset(
+    {"__pyrs_count", "__pyrs_count_items", "__pyrs_count_into", "__pyrs_most_common"}
+)
 
 
 class _CallsMixin:
@@ -157,6 +165,14 @@ class _CallsMixin:
         ):
             raise self._err(node, "Argument unpacking (*args) is not supported")
         positional = [p for p, _ in pattern.params if pattern.kinds.get(p) != "kwonly"]
+        if fn.module in ("collections", "itertools"):
+            types_of = dict(pattern.params)
+            args = [
+                self._listed(a, cur_init) if isinstance(types_of[p], ListType) else a
+                for p, a in zip(positional, node.args, strict=False)
+            ]
+            args += node.args[len(args) :]
+            node = ast.copy_location(ast.Call(node.func, args, node.keywords), node)
         given = dict(zip(positional, node.args, strict=False))
         given.update({k.arg: k.value for k in node.keywords if k.arg})
         env: dict[str, PyrsType] = {}
@@ -194,6 +210,14 @@ class _CallsMixin:
         call = self._lower_sibling_call(replace(sig, name=where), node, cur_init)
         return replace(call, func_name=name)
 
+    def _listed(self, node: ast.expr, cur_init: set[str]) -> ast.expr:
+        """`node`, or `list(node)` for the strings, sets, ranges and other iterables."""
+        ty = self._lower_expr_or_none(node, cur_init)
+        if isinstance(ty, ListType) and not isinstance(ty, DequeType):
+            return node
+        listed = ast.Call(ast.Name("list", ast.Load()), [node], [])
+        return ast.fix_missing_locations(ast.copy_location(listed, node))
+
     # --- dispatch ---
 
     def _library_target(self, func: ast.expr) -> tuple[str, str] | None:
@@ -204,6 +228,9 @@ class _CallsMixin:
             return self.library_names.get(func.id)
         if isinstance(func, ast.Attribute):
             value = func.value
+            if func.attr == "from_iterable":
+                outer = self._library_target(value)
+                return ("itertools", "chain.from_iterable") if outer else None
             if (
                 isinstance(value, ast.Attribute)
                 and isinstance(value.value, ast.Name)
@@ -216,6 +243,81 @@ class _CallsMixin:
                     return module, func.attr
         return None
 
+    def _lower_deque(
+        self, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None
+    ) -> Expr:
+        if node.keywords or len(node.args) > 1:
+            raise self._err(node, "deque() supports one iterable; maxlen is not supported")
+        if node.args:
+            items = self._lower_iterable(node.args[0], cur_init)
+            assert isinstance(items.ty, ListType)
+            if isinstance(expected_ty, DequeType):
+                items = self._coerce_assign(items, ListType(expected_ty.elem), node)
+                assert isinstance(items.ty, ListType)
+            return CallExpr("deque", (items,), DequeType(items.ty.elem), is_builtin=True)
+        ty = expected_ty if isinstance(expected_ty, DequeType) else DequeType(Type.UNKNOWN)
+        return CallExpr("deque", (), ty, is_builtin=True)
+
+    def _lower_counter_helper(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        """Counting reads a dict as counts and anything else as items to count."""
+        if name in ("__pyrs_count", "__pyrs_count_into", "__pyrs_count_items"):
+            given = node.args[-1]
+            if isinstance(self._lower_expr_or_none(given, cur_init), DictType):
+                if name == "__pyrs_count_items":
+                    raise self._err(node, "Comparing Counters made from dicts is not supported")
+                if name == "__pyrs_count":
+                    func = ast.copy_location(ast.Name("dict", ast.Load()), node)
+                    call = ast.copy_location(ast.Call(func, [given], []), node)
+                    return self._lower_expr(call, cur_init)
+                name = "__pyrs_add_counts"
+            elif name == "__pyrs_count_items":
+                name = "__pyrs_count"
+        return self._lower_generic_call(load_library("collections")[name], node, cur_init)
+
+    def _lower_expr_or_none(self, node: ast.expr, cur_init: set[str]) -> PyrsType | None:
+        try:
+            return self._lower_expr(node, cur_init).ty
+        except PyrsCompileError:
+            return None
+
+    def _itertools_call(self, node: ast.Call, name: str) -> tuple[ast.Call, str]:
+        """Choose the compiled variant whose tuples have the right length."""
+
+        def call(args: list[ast.expr]) -> ast.Call:
+            return ast.copy_location(ast.Call(node.func, args, []), node)
+
+        args = node.args
+        if name == "chain.from_iterable" and len(args) == 1:
+            return call(args), "_flatten"
+        if name == "chain" and len(args) == 1 and isinstance(args[0], ast.Starred):
+            return call([args[0].value]), "_flatten"
+        if name == "chain" and args:
+            joined = args[0]
+            for a in args[1:-1]:
+                inner = ast.Call(ast.Name("__pyrs_chain2", ast.Load()), [joined, a], [])
+                joined = ast.copy_location(inner, node)
+            if len(args) > 1:
+                return call([joined, args[-1]]), "_chain2"
+        if name in ("combinations", "permutations", "combinations_with_replacement"):
+            size = args[1].value if len(args) == 2 and isinstance(args[1], ast.Constant) else None
+            variant = f"_{name}{size}"
+            if variant in load_library("itertools"):
+                return call(args[:1]), variant
+            raise self._err(node, f"{name}() needs a literal length of 2 or 3")
+        if name == "product":
+            if len(args) == 1 and [k.arg for k in node.keywords] == ["repeat"]:
+                times = node.keywords[0].value
+                if isinstance(times, ast.Constant) and times.value in (2, 3):
+                    args = args * int(times.value)
+            elif node.keywords:
+                args = []
+            if len(args) in (2, 3):
+                return call(args), f"_product{len(args)}"
+            raise self._err(node, "product() supports 2 or 3 iterables, or repeat=2 or 3")
+        if name in load_library("itertools") and not name.startswith("_"):
+            return node, name
+        raise self._err(node, f"Unsupported function 'itertools.{name}()'")
+
     def _lower_special_call(
         self, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None
     ) -> Expr | None:
@@ -226,12 +328,22 @@ class _CallsMixin:
                 return self._lower_nested_call(func.id, node, cur_init)
             if func.id in self.generics:
                 return self._lower_generic_call(self.generics[func.id], node, cur_init)
+            if func.id in COUNTER_HELPERS:
+                return self._lower_counter_helper(func.id, node, cur_init)
+            if func.id == "__pyrs_chain2":
+                chain = load_library("itertools")["_chain2"]
+                return self._lower_generic_call(chain, node, cur_init)
             if func.id == "print" and func.id not in self.module_sigs:
                 return self._lower_print(node, cur_init)
         target = self._library_target(func)
         if target is None:
             return None
         module, name = target
+        if module == "itertools":
+            node, name = self._itertools_call(node, name)
+            return self._lower_generic_call(load_library(module)[name], node, cur_init)
+        if (module, name) == ("collections", "deque"):
+            return self._lower_deque(node, cur_init, expected_ty)
         fn = load_library(module).get(name)
         if fn is not None and not name.startswith("_"):
             return self._lower_generic_call(fn, node, cur_init)

@@ -25,6 +25,7 @@ from pyrs.ir import (
     CompareExpr,
     ConstExpr,
     ConstRefExpr,
+    DequeType,
     DictCompExpr,
     DictLitExpr,
     DictType,
@@ -194,7 +195,7 @@ class _ExprsMixin:
 
     def _lower_iterable(self, node: ast.expr, cur_init: set[str]) -> Expr:
         """Lower any supported iterable to a list-typed expression."""
-        it = self._lower_sequence(node, cur_init)
+        it = self._as_list(self._lower_sequence(node, cur_init))
         if isinstance(it.ty, ListType):
             return it
         if it.ty == Type.STR:
@@ -204,6 +205,21 @@ class _ExprsMixin:
         if isinstance(it.ty, DictType):
             return CallExpr("list", (it,), ListType(it.ty.key), is_builtin=True)
         raise self._err(node, f"Cannot iterate over '{it.ty}'")
+
+    def _spread_tuple(self, node: ast.Starred, cur_init: set[str]) -> list[Expr]:
+        """The elements of `*t` inside a tuple; `t` must be a variable holding a tuple."""
+        source = self._lower_expr(node.value, cur_init)
+        if not isinstance(source.ty, TupleType) or place_root(source) is None:
+            raise self._err(node, "Only a tuple variable can be unpacked inside a tuple")
+        return [
+            IndexExpr(source, ConstExpr(i, Type.INT), ty) for i, ty in enumerate(source.ty.elems)
+        ]
+
+    def _as_list(self, expr: Expr) -> Expr:
+        """A deque is read by most operations as a list of its elements."""
+        if isinstance(expr.ty, DequeType):
+            return CallExpr("__deque_list", (expr,), ListType(expr.ty.elem), is_builtin=True)
+        return expr
 
     def _as_int(self, expr: Expr) -> Expr:
         """bool operands take part in arithmetic as 0 and 1."""
@@ -381,6 +397,9 @@ class _ExprsMixin:
             )
             elems_out: list[Expr] = []
             for idx, raw_e in enumerate(node.elts):
+                if isinstance(raw_e, ast.Starred):
+                    elems_out.extend(self._spread_tuple(raw_e, cur_init))
+                    continue
                 exp_i = exp_elems[idx] if exp_elems is not None else None
                 e = self._lower_expr(raw_e, cur_init, expected_ty=exp_i)
                 if e.ty == Type.VOID:
@@ -703,7 +722,9 @@ class _ExprsMixin:
 
         # Slicing: xs[start:stop:step] or s[start:stop:step]
         if isinstance(node.slice, ast.Slice):
-            if not isinstance(container.ty, ListType) and container.ty != Type.STR:
+            if isinstance(container.ty, DequeType) or (
+                not isinstance(container.ty, ListType) and container.ty != Type.STR
+            ):
                 raise self._err(
                     node, f"Slicing is only supported on list and str, got '{container.ty}'"
                 )
@@ -805,7 +826,7 @@ class _ExprsMixin:
                 if a.ty != Type.INT:
                     raise self._err(iter_node.args[idx], "range() arguments must be 'int'")
             return CallExpr("__range", r_args, ListType(Type.INT), is_builtin=True), Type.INT
-        it = self._lower_sequence(iter_node, cur_init)
+        it = self._as_list(self._lower_sequence(iter_node, cur_init))
         if isinstance(it.ty, (ListType, SetType)):
             return it, it.ty.elem
         if isinstance(it.ty, DictType):
@@ -1009,6 +1030,8 @@ class _ExprsMixin:
             (left == Type.STR and right == Type.INT) or (left == Type.INT and right == Type.STR)
         ):
             return Type.STR
+        if isinstance(left, DequeType) or isinstance(right, DequeType):
+            raise self._err(node, f"Operator '{op.value}' is not supported on a deque")
         if op == BinOpKind.ADD and isinstance(left, ListType) and left == right:
             return left
         if op == BinOpKind.MULT and (

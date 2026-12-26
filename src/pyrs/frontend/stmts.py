@@ -85,7 +85,7 @@ def _merge_unknown(known: PyrsType, found: PyrsType) -> PyrsType:
     if known == Type.UNKNOWN:
         return found
     if isinstance(known, ListType) and isinstance(found, ListType):
-        return ListType(_merge_unknown(known.elem, found.elem))
+        return type(known)(_merge_unknown(known.elem, found.elem))
     if isinstance(known, SetType) and isinstance(found, SetType):
         return SetType(_merge_unknown(known.elem, found.elem))
     if isinstance(known, DictType) and isinstance(found, DictType):
@@ -570,7 +570,7 @@ class _StmtsMixin:
         learned = _merge_unknown(ty, found)
         for outer in reversed(path):
             if isinstance(outer, ListType):
-                learned = ListType(learned)
+                learned = type(outer)(learned)
             else:
                 assert isinstance(outer, DictType)
                 learned = DictType(outer.key, learned)
@@ -1354,7 +1354,7 @@ class _StmtsMixin:
             raw_iter_node = node.iter.args[0]
 
         # 3. `for x in xs:` (list, set, or dict keys)
-        iterable = self._lower_sequence(raw_iter_node, cur_init)
+        iterable = self._as_list(self._lower_sequence(raw_iter_node, cur_init))
         if iterable.ty == Type.STR:
             iterable = CallExpr("list", (iterable,), ListType(Type.STR), is_builtin=True)
         elif reversed_iter and isinstance(iterable.ty, DictType):

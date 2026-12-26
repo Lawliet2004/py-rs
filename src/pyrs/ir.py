@@ -103,6 +103,17 @@ class ListType:
 
 
 @dataclass(frozen=True)
+class DequeType(ListType):
+    """`collections.deque[T]`. Everything a list can do goes through `list(q)` instead."""
+
+    def rust_type(self) -> str:
+        return f"std::collections::VecDeque<{self.elem.rust_type()}>"
+
+    def __str__(self) -> str:
+        return f"deque[{self.elem}]"
+
+
+@dataclass(frozen=True)
 class TupleType:
     """Fixed-size heterogeneous Python tuple lowered to a Rust tuple."""
 
@@ -1126,6 +1137,10 @@ def is_orderable(ty: PyrsType) -> bool:
 # Methods that mutate their receiver in place.
 MUTATING_METHODS = frozenset(
     {
+        "appendleft",
+        "popleft",
+        "extendleft",
+        "rotate",
         "append",
         "pop",
         "popitem",

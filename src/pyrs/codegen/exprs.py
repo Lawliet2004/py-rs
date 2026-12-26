@@ -26,6 +26,7 @@ from pyrs.ir import (
     ConstExpr,
     ConstRefExpr,
     ConstructExpr,
+    DequeType,
     DictCompExpr,
     DictLitExpr,
     DictType,
@@ -319,7 +320,8 @@ class _ExprsMixin:
 
         if isinstance(expr, IndexExpr):
             if isinstance(expr.value.ty, ListType):
-                helper = self._use_helper("py_list_get")
+                is_deque = isinstance(expr.value.ty, DequeType)
+                helper = self._use_helper("py_deque_get" if is_deque else "py_list_get")
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
                 idx = self._emit_expr(expr.index, checked=checked)
                 return self._prop(f"{helper}({ref_val}, {idx})")

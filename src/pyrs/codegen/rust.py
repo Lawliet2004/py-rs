@@ -32,11 +32,13 @@ from pyrs.ir import (
     ConstDeclIR,
     ConstExpr,
     ConstRefExpr,
+    DequeType,
     DictType,
     Expr,
     ExprStmt,
     FieldAccessExpr,
     FunctionIR,
+    IfExpExpr,
     IndexExpr,
     ListType,
     MethodCallExpr,
@@ -270,7 +272,8 @@ class _RustEmitter(
         if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, ListType):
             owner = self._emit_place_mut(expr.value, checked=checked)
             pre, idx = self._hoist(expr.index, checked=checked)
-            found = self._prop(f"{self._use_helper('py_list_get_mut')}({owner}, {idx})")
+            kind = "deque" if isinstance(expr.value.ty, DequeType) else "list"
+            found = self._prop(f"{self._use_helper(f'py_{kind}_get_mut')}({owner}, {idx})")
             return f"{{ {pre}{found} }}" if pre else f"({found})"
         if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, DictType):
             owner = self._emit_place_mut(expr.value, checked=checked)
@@ -859,7 +862,30 @@ class _RustEmitter(
             return f"&*{_rust_ident(expr.name)}"
         if not expr.ty.is_copy and self._can_borrow(expr):
             return self._emit_borrow(expr, checked=checked)
+        if isinstance(expr, IfExpExpr) and expr.ty.is_move_type:
+            if self._is_place(expr.body) and self._is_place(expr.orelse):
+                test = _strip_outer_parens(self._emit_expr(expr.test, checked=checked))
+                body = self._emit_ref_expr(expr.body, checked=checked)
+                orelse = self._emit_ref_expr(expr.orelse, checked=checked)
+                return f"(if {test} {{ {body} }} else {{ {orelse} }})"
+            return f"&{self._emit_copied(expr, checked=checked)}"
         return f"&({self._emit_expr(expr, checked=checked)})"
+
+    def _is_place(self, expr: Expr) -> bool:
+        if isinstance(expr, IfExpExpr):
+            return self._is_place(expr.body) and self._is_place(expr.orelse)
+        return isinstance(expr, VarExpr) or self._can_borrow(expr)
+
+    def _emit_copied(self, expr: Expr, *, checked: bool) -> str:
+        """An owned value that leaves the variables it is read from usable."""
+        if isinstance(expr, VarExpr) and expr.ty.is_move_type:
+            return f"(*({self._emit_ref_expr(expr, checked=checked)})).clone()"
+        if isinstance(expr, IfExpExpr) and expr.ty.is_move_type:
+            test = _strip_outer_parens(self._emit_expr(expr.test, checked=checked))
+            body = self._emit_copied(expr.body, checked=checked)
+            orelse = self._emit_copied(expr.orelse, checked=checked)
+            return f"(if {test} {{ {body} }} else {{ {orelse} }})"
+        return self._emit_expr(expr, checked=checked)
 
     def _can_borrow(self, expr: Expr) -> bool:
         """Whether an element can be borrowed in place instead of being cloned."""

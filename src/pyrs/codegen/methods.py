@@ -7,6 +7,7 @@ from pyrs.codegen.helpers import (
 )
 from pyrs.ir import (
     ClassType,
+    DequeType,
     DictType,
     Expr,
     ListType,
@@ -130,8 +131,39 @@ class _MethodsMixin:
         pre, val = self._hoist(expr, checked=checked)
         return pre, f"Some({val})"
 
+    def _emit_deque_method(self, expr: MethodCallExpr, *, checked: bool) -> str:
+        method = expr.method
+        if method == "copy":
+            return f"(*({self._emit_ref_expr(expr.receiver, checked=checked)})).clone()"
+        if method == "count":
+            ref_q = self._emit_ref_expr(expr.receiver, checked=checked)
+            val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            return f"(({ref_q}).iter().filter(|x| *x == {val_ref}).count() as i64)"
+        place = self._emit_place_mut(expr.receiver, checked=checked)
+        if method == "clear":
+            return f"({place}).clear()"
+        if method == "reverse":
+            return f"({place}).make_contiguous().reverse()"
+        if method in ("pop", "popleft"):
+            end = "back" if method == "pop" else "front"
+            error = 'CoreError::Index("pop from an empty deque".to_string())'
+            return self._prop(f"({place}).pop_{end}().ok_or_else(|| {error})")
+        if method in ("extend", "extendleft"):
+            pre, other = self._hoist_other(expr, checked=checked)
+            if method == "extend":
+                return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
+            each = f"({place}).push_front(__x.clone());"
+            return self._block(pre, f"for __x in ({other}).iter() {{ {each} }}")
+        pre, arg = self._hoist(expr.args[0], checked=checked)
+        if method == "rotate":
+            return self._block(pre, f"{self._use_helper('py_deque_rotate')}({place}, {arg})")
+        end = "back" if method == "append" else "front"
+        return self._block(pre, f"({place}).push_{end}({arg})")
+
     def _emit_method_call(self, expr: MethodCallExpr, *, checked: bool) -> str:
         method = expr.method
+        if isinstance(expr.receiver.ty, DequeType):
+            return self._emit_deque_method(expr, checked=checked)
         if isinstance(expr.receiver.ty, ListType):
             if method == "copy":
                 ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
@@ -356,8 +388,10 @@ class _MethodsMixin:
             if method == "get":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 k_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                pre, default = self._hoist(expr.args[1], checked=checked)
-                return self._block(pre, f"({ref_d}).get({k_ref}).cloned().unwrap_or({default})")
+                tmp = self._next_tmp("default")
+                default = self._emit_copied(expr.args[1], checked=checked)
+                found = f"({ref_d}).get({k_ref}).cloned().unwrap_or({tmp})"
+                return f"{{ let {tmp}: {expr.ty.rust_type()} = {default}; {found} }}"
             if method == "keys":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"({ref_d}).keys().cloned().collect::<Vec<_>>()"

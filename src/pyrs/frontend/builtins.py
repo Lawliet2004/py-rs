@@ -350,6 +350,8 @@ class _BuiltinsMixin:
             return self._lower_sibling_call(self.module_sigs[name], node, cur_init)
 
         args = tuple(self._lower_expr(a, cur_init) for a in node.args)
+        if name not in ("len", "bool", "str", "repr", "isinstance"):
+            args = tuple(map(self._as_list, args))
 
         # Safe built-in conversions and helpers.
         if name == "len":

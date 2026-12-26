@@ -22,6 +22,7 @@ from pyrs.ir import (
     ContinueStmt,
     DeclLocalStmt,
     DelSubscriptStmt,
+    DequeType,
     DictType,
     Expr,
     ExprStmt,
@@ -68,6 +69,10 @@ def _is_cheap_key(key: Expr) -> bool:
 
 class _StmtsMixin:
     """Statement and control-flow code emission mixin."""
+
+    @staticmethod
+    def _set_helper(ty: PyrsType) -> str:
+        return "py_deque_set" if isinstance(ty, DequeType) else "py_list_set"
 
     def _with_location(self, msg_code: str, has_message: bool, lineno: int | None) -> str:
         """Append `file:line` to an error message when source locations are switched on."""
@@ -204,7 +209,7 @@ class _StmtsMixin:
             owner = self._emit_place_mut(stmt.place.value, checked=checked)
             pre, idx_code = self._hoist(stmt.place.index, checked=checked)
             if isinstance(stmt.place.value.ty, ListType):
-                helper = self._use_helper("py_list_set")
+                helper = self._use_helper(self._set_helper(stmt.place.value.ty))
                 store = self._prop(f"{helper}({owner}, {idx_code}, {tmp_val})")
             else:
                 store = f"let _ = ({owner}).insert({idx_code}, {tmp_val})"
@@ -218,7 +223,7 @@ class _StmtsMixin:
                 pre_idx, idx_code = self._hoist(stmt.index, checked=checked)
                 pre_lines = [f"{pad}{pre_idx.strip()}"] if pre_idx else []
             if isinstance(stmt.container_ty, ListType):
-                helper = self._use_helper("py_list_set")
+                helper = self._use_helper(self._set_helper(stmt.container_ty))
                 mut_ref = self._emit_mut_ref_var(stmt.target)
                 call = self._prop(f"{helper}({mut_ref}, {idx_code}, {tmp_val})")
                 return [

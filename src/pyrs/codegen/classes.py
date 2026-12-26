@@ -10,6 +10,7 @@ from pyrs.ir import (
     ClassIR,
     ClassType,
     ConstExpr,
+    DequeType,
     MethodIR,
     NoneExpr,
     OptionalType,
@@ -333,6 +334,8 @@ class _ClassesMixin:
 
         # Getters and setters
         for fld in cls.fields:
+            if any(isinstance(t, DequeType) for t in walk(fld.ty)):
+                continue  # not visible from Python
             fname = _rust_ident(fld.name)
             py_ty = self._py_rust_type(fld.ty)
             if fld.is_boxed:

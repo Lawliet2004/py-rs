@@ -419,6 +419,14 @@ class _BuiltinsMixin:
                 f"{{ let mut {acc}: {expr.ty.rust_type()} = {init}; "
                 f"for __x in ({ref_it}).iter() {{ {step} }} {acc} }}"
             )
+        if name == "__deque_list":
+            ref_it = self._emit_ref_expr(expr.args[0], checked=checked)
+            return f"({ref_it}).iter().cloned().collect::<Vec<_>>()"
+        if name == "deque":
+            if not expr.args:
+                return "std::collections::VecDeque::new()"
+            items = self._emit_copied(expr.args[0], checked=checked)
+            return f"std::collections::VecDeque::from({items})"
         if name == "any":
             ref_it = self._emit_ref_expr(expr.args[0], checked=checked)
             return f"({ref_it}).iter().any(|&b| b)"
@@ -441,7 +449,7 @@ class _BuiltinsMixin:
             )
             if len(expr.args) == 2:
                 tmp = self._next_tmp("default")
-                dflt = self._emit_expr(expr.args[1], checked=checked)
+                dflt = self._emit_copied(expr.args[1], checked=checked)
                 return f"{{ let {tmp} = {dflt}; {best}.unwrap_or({tmp}) }}"
             return self._prop(
                 f'{best}.ok_or_else(|| CoreError::Value("{fn}() iterable argument is empty"'

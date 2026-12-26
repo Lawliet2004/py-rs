@@ -29,6 +29,7 @@ from pyrs.ir import (
     ContinueStmt,
     DeclLocalStmt,
     DelSubscriptStmt,
+    DequeType,
     DictCompExpr,
     DictLitExpr,
     Expr,
@@ -1067,6 +1068,13 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
     for fn in module.functions:
         if fn.is_private and fn.name not in constructors:
             continue
+        for ty in (fn.return_ty, *(p.ty for p in fn.params)):
+            if any(isinstance(t, DequeType) for t in walk(ty)):
+                raise PyrsCompileError(
+                    f"'{ty}' cannot be passed between Python and '{fn.name}'",
+                    filename=parsed.filename,
+                    hint="Use list in the signature, and deque inside the function",
+                )
         fn_modes = modes[fn.name]
         for p in fn.params:
             if (

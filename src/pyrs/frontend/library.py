@@ -91,7 +91,9 @@ LIBRARY_CONSTANTS: dict[str, dict[str, int | float | str]] = {
 # Modules whose supported names come from the compiler itself.
 SPECIAL_NAMES: dict[str, frozenset[str]] = {
     "collections": frozenset({"deque", "defaultdict", "Counter"}),
-    "copy": frozenset({"copy", "deepcopy"}),
+    "itertools": frozenset(
+        {"chain", "product", "combinations", "permutations", "combinations_with_replacement"}
+    ),
 }
 
 

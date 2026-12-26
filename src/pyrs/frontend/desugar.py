@@ -14,6 +14,7 @@ import string
 from collections.abc import Iterable
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.default_dicts import rewrite_default_dicts
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.scopes import box_nonlocals
 from pyrs.frontend.types import _make_compile_error
@@ -556,6 +557,19 @@ class Desugarer:
     def err(self, node: ast.AST, message: str, *, hint: str | None = None) -> PyrsCompileError:
         return _make_compile_error(self.parsed, node, message, hint=hint)
 
+    def _imported_from(self, module: str) -> dict[str, str]:
+        """How this file spells the names of `module`: `{"Counter": "Counter", "c.Counter": …}`."""
+        found: dict[str, str] = {}
+        for n in ast.walk(self.parsed.module):
+            if isinstance(n, ast.ImportFrom) and n.module == module:
+                found.update({a.asname or a.name: a.name for a in n.names})
+            elif isinstance(n, ast.Import):
+                for a in n.names:
+                    if a.name == module:
+                        names = ("defaultdict", "Counter")
+                        found.update({f"{a.asname or module}.{x}": x for x in names})
+        return found
+
     def fresh(self, kind: str) -> str:
         self.counter += 1
         return f"{RESERVED_PREFIX}{kind}{self.counter}"
@@ -574,6 +588,9 @@ class Desugarer:
             ident = getattr(n, "id", None) or getattr(n, "arg", None)
             if isinstance(ident, str) and ident.startswith(RESERVED_PREFIX):
                 raise self.err(n, f"Names starting with '{RESERVED_PREFIX}' are reserved")
+        spelled = self._imported_from("collections")
+        if spelled:
+            rewrite_default_dicts(func, spelled, lambda n, m, h: self.err(n, m, hint=h))
         self._persist_loop_vars(func)
         func.body = self.block(func.body)
         for n in ast.walk(func):

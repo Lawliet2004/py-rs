@@ -26,6 +26,7 @@ from pyrs.ir import (
     ConstructExpr,
     ContinueStmt,
     DelSubscriptStmt,
+    DequeType,
     DictCompExpr,
     DictLitExpr,
     DictType,
@@ -394,7 +395,7 @@ class _Checker:
             found = self.contents(expr.receiver, scope)
             for a in expr.args:
                 found |= self.sources(a, scope)[0]
-            if expr.method in ("pop", "popitem"):
+            if expr.method in ("pop", "popitem", "popleft"):
                 root = place_root(expr.receiver)
                 if root is None or root in scope or not isinstance(expr.receiver, VarExpr):
                     return found, bool(found)
@@ -781,9 +782,9 @@ class _Checker:
                     pass
                 elif root is not None and n.method in (
                     "append", "extend", "insert", "update", "setdefault", "setdefault_append",
-                    "set_slice", "add",
+                    "set_slice", "add", "appendleft", "extendleft",
                 ):  # fmt: skip
-                    spreads = n.method in ("extend", "update", "set_slice")
+                    spreads = n.method in ("extend", "update", "set_slice", "extendleft")
                     for a in n.args:
                         self.store(root, a, state, spreads=spreads)
             target = self.callee(n)
@@ -975,7 +976,11 @@ class _Checker:
             return
         if isinstance(source, MethodCallExpr) and source.method in ("keys", "values", "items"):
             source = source.receiver
-        if not isinstance(source, VarExpr) or not isinstance(source.ty, (DictType, SetType)):
+        if isinstance(source, CallExpr) and source.func_name == "__deque_list":
+            source = source.args[0]
+        if not isinstance(source, VarExpr) or not isinstance(
+            source.ty, (DictType, SetType, DequeType)
+        ):
             return
 
         def scan(body: tuple[Stmt, ...], leaves: bool) -> None:

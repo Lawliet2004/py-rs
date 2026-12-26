@@ -10,11 +10,13 @@ from pyrs.ir import (
     CallExpr,
     ClassType,
     ConstExpr,
+    DequeType,
     DictType,
     Expr,
     ListType,
     MethodCallExpr,
     OptionalType,
+    PyrsType,
     SetType,
     TupleType,
     Type,
@@ -34,6 +36,46 @@ class NotAList(Exception):
 
 class _MethodsMixin:
     """Type-directed method call lowering mixin."""
+
+    def _lower_deque_method(
+        self, receiver: Expr, node: ast.Call, cur_init: set[str]
+    ) -> MethodCallExpr:
+        assert isinstance(node.func, ast.Attribute) and isinstance(receiver.ty, DequeType)
+        method, place, elem = node.func.attr, node.func.value, receiver.ty.elem
+        counts = {
+            **dict.fromkeys(("append", "appendleft", "extend", "extendleft", "count"), (1, 1)),
+            **dict.fromkeys(("pop", "popleft", "clear", "copy", "reverse"), (0, 0)),
+            "rotate": (0, 1),
+        }
+        if method not in counts:
+            raise self._err(node, f"Unsupported deque method '{method}'")
+        low, high = counts[method]
+        if not low <= len(node.args) <= high or node.keywords:
+            raise self._err(node, f"deque.{method}() got the wrong number of arguments")
+        args: tuple[Expr, ...] = ()
+        ty: PyrsType = Type.VOID
+        if method in ("append", "appendleft", "count"):
+            arg = self._lower_expr(node.args[0], cur_init, expected_ty=elem)
+            self._refine(place, DequeType(arg.ty))
+            args = (self._coerce_assign(arg, elem, node.args[0]),)
+            ty = Type.INT if method == "count" else Type.VOID
+        elif method in ("extend", "extendleft"):
+            items = self._lower_iterable(node.args[0], cur_init)
+            assert isinstance(items.ty, ListType)
+            self._refine(place, DequeType(items.ty.elem))
+            args = (self._coerce_assign(items, ListType(elem), node.args[0]),)
+        elif method == "rotate":
+            steps: Expr = ConstExpr(1, Type.INT)
+            if node.args:
+                steps = self._lower_expr(node.args[0], cur_init)
+            args = (self._coerce_assign(steps, Type.INT, node),)
+        elif method in ("pop", "popleft"):
+            ty = elem
+        elif method == "copy":
+            ty = receiver.ty
+        if method not in ("count", "copy"):
+            self._lower_place(place, cur_init)
+        return MethodCallExpr(receiver=receiver, method=method, args=args, ty=ty)
 
     def _lower_method_call(self, node: ast.Call, cur_init: set[str]) -> MethodCallExpr:
         assert isinstance(node.func, ast.Attribute)
@@ -60,6 +102,8 @@ class _MethodsMixin:
                 if i.ty != Type.INT:
                     raise self._err(a, f"List index must be 'int', got '{i.ty}'")
             return MethodCallExpr(receiver, "__swap", idx, Type.VOID)
+        if isinstance(receiver.ty, DequeType):
+            return self._lower_deque_method(receiver, node, cur_init)
         special = self._lower_optional_method(receiver, node, cur_init)
         if special is not None:
             return special

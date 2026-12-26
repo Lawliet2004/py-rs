@@ -12,6 +12,7 @@ from pyrs.ir import (
     BinOpKind,
     ClassType,
     CmpOpKind,
+    DequeType,
     DictType,
     Expr,
     FieldIR,
@@ -451,7 +452,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return _build_union_type([inner, Type.VOID])
-        if container in ("list", "List") or container in LIST_LIKE:
+        if container in ("list", "List", "deque", "Deque") or container in LIST_LIKE:
             elem_ty = _parse_type_annotation(
                 node.slice,
                 parsed=parsed,
@@ -459,7 +460,7 @@ def _parse_type_annotation(
                 allow_none=False,
                 known_classes=known_classes,
             )
-            return ListType(elem_ty)
+            return DequeType(elem_ty) if container in ("deque", "Deque") else ListType(elem_ty)
         if container in ("set", "Set"):
             elem_ty = _parse_type_annotation(
                 node.slice,

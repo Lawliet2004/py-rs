@@ -1348,6 +1348,54 @@ impl<T: PyRepr> PyRepr for Vec<T> {
     }
 }
 
+impl<T: PyRepr> PyRepr for std::collections::VecDeque<T> {
+    fn py_repr(&self) -> String {
+        let items: Vec<String> = self.iter().map(PyRepr::py_repr).collect();
+        format!("deque([{}])", items.join(", "))
+    }
+}
+
+fn deque_index(len: usize, index: i64) -> Result<usize, CoreError> {
+    let at = if index < 0 { index + len as i64 } else { index };
+    if at < 0 || at >= len as i64 {
+        return Err(CoreError::Index("deque index out of range".to_string()));
+    }
+    Ok(at as usize)
+}
+
+pub fn py_deque_get<T: Clone>(
+    q: &std::collections::VecDeque<T>,
+    index: i64,
+) -> Result<T, CoreError> {
+    Ok(q[deque_index(q.len(), index)?].clone())
+}
+
+pub fn py_deque_get_mut<T>(
+    q: &mut std::collections::VecDeque<T>,
+    index: i64,
+) -> Result<&mut T, CoreError> {
+    let at = deque_index(q.len(), index)?;
+    Ok(&mut q[at])
+}
+
+pub fn py_deque_set<T>(
+    q: &mut std::collections::VecDeque<T>,
+    index: i64,
+    value: T,
+) -> Result<(), CoreError> {
+    let at = deque_index(q.len(), index)?;
+    q[at] = value;
+    Ok(())
+}
+
+/// Move the last `steps` elements to the front, or the first ones to the back if negative.
+pub fn py_deque_rotate<T>(q: &mut std::collections::VecDeque<T>, steps: i64) {
+    if !q.is_empty() {
+        let by = steps.rem_euclid(q.len() as i64) as usize;
+        q.rotate_right(by);
+    }
+}
+
 impl<K: PyRepr, V: PyRepr> PyRepr for indexmap::IndexMap<K, V> {
     fn py_repr(&self) -> String {
         let items: Vec<String> =

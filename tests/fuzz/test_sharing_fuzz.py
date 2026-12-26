@@ -20,6 +20,10 @@ from pyrs.frontend.parser import parse_source
 from pyrs.frontend.typecheck import lower_module
 
 HELPERS = """
+from collections import defaultdict, deque
+from itertools import chain, combinations
+
+
 class P:
     def __init__(self, x: int) -> None:
         self.x = x
@@ -74,18 +78,28 @@ def _set(g: list[list[int]], v: int) -> None:
 
 def _pick(r: list[int], s: list[int], c: bool) -> list[int]:
     return r if c else s
+
+
+def _queue(r: list[int], w: deque[list[int]]) -> deque[list[int]]:
+    w.append(r)
+    return w
 """
 
 NAMES = {"row": ["a", "b", "c"], "grid": ["g", "h"], "p": ["p", "q"], "s": ["s", "t"]}
+NAMES |= {"queue": ["u", "w"], "table": ["d", "e"]}
 TYPES = {"row": "list[int]", "grid": "list[list[int]]", "p": "P", "s": "S"}
-# {row}, {grid}, {p}, {s}: a variable; {+row}, {+p}: an expression; {n}: a small number
+TYPES |= {"queue": "deque[list[int]]"}
+# {row}, {grid}, {p}, {s}: a variable; {+row}, {+p}: an expression; {n}, {k}: a small number
 EXPRESSIONS = {
     "row": """{row}|{row}|[{n}]|{grid}[0]|{row}.copy()|_id({row})|{row} + {row}|{grid}.pop()
         |_pick({row}, {row}, {p}.x > 3)|({row} if {p}.x > 2 else {row})|{p}.tags|max({grid})
-        |{row}[:]""",
+        |{row}[:]|{queue}.popleft()|{queue}[0]|{table}[{k}]|{table}[{k}]|{table}.get({k}, {row})""",
     "grid": """{grid}|[{row}]|[{row}, {row}]|{grid}[:]|_wrap({row})|_pair({row}, {row})
         |{grid} + {grid}|[x for x in {grid}]|[{row} for _ in range(2)]|list({grid})
-        |sorted({grid})|[x.copy() for x in {grid}]|[[{n}]]""",
+        |sorted({grid})|[x.copy() for x in {grid}]|[[{n}]]|list({queue})|[x for x in {queue}]
+        |list({table}.values())|list(chain({grid}, {grid}))|[x for x, _ in combinations({grid}, 2)]""",
+    "queue": """{queue}|deque({grid})|deque([{row}])|deque([{row}, {row}])|{queue}.copy()
+        |deque({queue})|_queue({row}, {queue})""",
     "p": "{p}|P({n})|{s}.first()|{s}.ps[0]|{s}.ps.pop()",
     "s": "{s}|S({p})|S({p})",
 }
@@ -95,7 +109,15 @@ STATEMENTS = """{row} = {+row}|{row} = {+row}|{row} = {+row}|{grid} = {+grid}|{g
     |{grid}[0].append({n})|{grid}[-1][0] = {n}|_put({grid}, {+row})|_set({grid}, {n})
     |{grid}.extend({grid})|_push({grid}[0], {n})|{p}.bump()|{p}.x = {n}|{p}.tag({n})
     |{p}.tags = {+row}|{p}.tags.append({n})|{s}.add({+p})|{s}.count()|{s}.move()
-    |{s}.ps.append({+p})|{s}.ps[0].bump()|{s}.ps[0].tags.append({n})"""
+    |{s}.ps.append({+p})|{s}.ps[0].bump()|{s}.ps[0].tags.append({n})|{queue} = {+queue}
+    |{queue}.append({+row})|{queue}.appendleft({+row})|{queue}.extend({grid})|{queue}.rotate(1)
+    |{queue}[0].append({n})|{queue}[-1] = {+row}|{queue}.extendleft({queue})
+    |{table}[{k}].append({n})|{table}[{k}].append({n})|{table}[{k}] = {+row}
+    |{table}[{k}] += {row}|{grid}.append({table}[{k}])|{table}[{k}].extend({row})"""
+TABLES = [
+    "d: defaultdict[int, list[int]] = defaultdict(list)",
+    "e: defaultdict[int, list[int]] = defaultdict(list)",
+]
 SIGNATURE = "a: list[int], b: list[int], g: list[list[int]], p: P, s: S, out: list[str]"
 
 
@@ -108,6 +130,8 @@ class Generator:
             key = m[1]
             if key == "n":
                 return str(self.rng.randint(1, 9))
+            if key == "k":
+                return str(self.rng.randint(0, 2))
             if key.startswith("+"):
                 return self.fill(EXPRESSIONS[key[1:]])
             return self.rng.choice(NAMES[key])
@@ -116,7 +140,8 @@ class Generator:
         return re.sub(r"\{([+\w]+)\}", part, template)
 
     def show(self) -> str:
-        return self.fill("out.append(str({row}))|out.append(str({grid}))|out.append(str({s}))")
+        shown = "{row}|{grid}|{s}|{queue}|sorted({table}.items())"
+        return f"out.append(str({self.fill(shown)}))"
 
     def block(self, depth: int) -> list[str]:
         lines: list[str] = []
@@ -139,6 +164,9 @@ class Generator:
             rng.choice(["h = g", "h = [a, b]", "h = g[:]", "h = [a.copy()]"]),
             rng.choice(["q = p", "q = P(3)", "q = s.first()"]),
             rng.choice(["t = s", "t = S(p)", "t = S(P(2))"]),
+            rng.choice(["u = deque(g)", "u = deque([a, b])", "u = deque([[5], [6]])"]),
+            rng.choice(["w = u", "w = u.copy()", "w = deque([a])", "w = deque([[1]])"]),
+            *TABLES,
         ]
         kind = rng.choice([*TYPES, "None"])
         end = [] if kind == "None" else [f"return {self.fill(EXPRESSIONS[kind])}"]
@@ -152,11 +180,14 @@ class Generator:
             "g": rng.choice(["gs", "gs.copy()", "[[7], [8]]"]),
         }
         fresh = {"row": "[{n}]", "grid": "[[{n}], [{n}]]", "p": "P({n})", "s": "S(P({n}))"}
+        fresh["queue"] = "deque([[{n}], [{n}]])"
         start = ["out: list[str] = []"] + [
             f"{name}: {TYPES[t]} = {first.get(name) or self.fill(fresh[t])}"
             for t, names in NAMES.items()
+            if t in fresh
             for name in names
         ]
+        start += TABLES
         main = self.function(
             f"def f{i}(xs: list[int], gs: list[list[int]]) -> list[str]:",
             start,
