@@ -39,18 +39,46 @@ Measured on Linux x86_64 (Python 3.12, Rust 1.99, `--release`, checked overflow 
 | :--- | ---: | ---: | ---: |
 | `count_primes(100_000)` | 55.09 | 2.09 | **26.3x** |
 | `nbody(@dataclass, 20k)` | 66.29 | 0.77 | **85.8x** |
-| `word_frequency(dict/str)` | 3.30 | 0.95 | **3.5x** |
-| `tokenizer(union/exc)` | 6.58 | 2.18 | **3.0x** |
+| `word_frequency(dict/str)` | 3.30 | 0.79 | **4.2x** |
+| `tokenizer(union/exc)` | 6.79 | 1.79 | **3.8x** |
 | `mandelbrot(160x160 np)` | 44.78 | 1.11 | **40.4x** |
 | `conv3x3(200x200 vs pure Python)` | 41.13 | 0.08 | **547.5x** |
 | `conv3x3(200x200 vs NumPy vectorized)` | 0.16 | 0.08 | **2.1x** |
+
+Speedups come from replacing interpreted Python loops. Numeric loops gain the most (25-100x, more for array kernels), dict and string code gains 2-6x, and tiny functions called in a loop get *slower*, because each call into native code costs about 0.1 µs.
+
+---
+
+## Using it with PyTorch, TensorFlow, Matplotlib and other libraries
+
+These libraries already run compiled C++/CUDA kernels. py-rs does not translate them and cannot make them faster. It speeds up *your* typed Python code around them, such as preprocessing, geometry, simulation, parsing and post-processing, and leaves the library calls on CPython:
+
+```python
+import torch
+import pyrs
+
+
+def moving_average(xs: list[float], k: int) -> list[float]:  # compiled to Rust
+    return [sum(xs[i : i + k]) / k for i in range(len(xs) - k + 1)]
+
+
+def train_step(model, batch):  # uses torch: stays in Python
+    return model(torch.tensor(moving_average(batch, 5)))
+
+
+pyrs.accelerate()  # at the end of the module
+```
+
+- `pyrs.accelerate()` compiles every function that can be compiled and leaves the rest alone. Inputs that Rust cannot represent, such as integers beyond 64 bits, are run again by the original Python function.
+- `pyrs report FILE` lists which functions compile and why the others do not.
+- `@rust(fallback=True)` gives a single function the same safety net.
 
 ---
 
 ## Quick Start
 
 ### Prerequisites
-- Python **3.11+**
+- Python **3.12+**
 - Rust toolchain (`rustc` and `cargo` on `PATH`, Rust 2024 edition)
 
 ### Installation
@@ -92,6 +120,9 @@ print(inspect_rust(count_primes))
 ```bash
 # Fast static typecheck + inspect inferred borrow/move modes
 pyrs check --explain examples/nbody.py
+
+# Which functions of any Python file can be compiled, and why not the others
+pyrs report examples/nbody.py
 
 # Inspect generated Rust + PyO3 without compiling
 pyrs emit examples/nbody.py

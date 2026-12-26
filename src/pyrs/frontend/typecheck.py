@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Any
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.builtins import _BuiltinsMixin
 from pyrs.frontend.classes import (
     ALLOWED_DUNDERS,
-    _method_mutates_self,
     _parse_dataclass_decorator,
     _parse_field_default,
+    _self_mutating_methods,
 )
+from pyrs.frontend.desugar import desugar_function
 from pyrs.frontend.exprs import _ExprsMixin
-from pyrs.frontend.methods import _MethodsMixin
+from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
 from pyrs.frontend.narrowing import _NarrowingMixin
 from pyrs.frontend.parser import ParsedSource
-from pyrs.frontend.stmts import _StmtsMixin
+from pyrs.frontend.stmts import Retype, _StmtsMixin
 from pyrs.frontend.types import (
     BUILTIN_EXCEPTIONS,
     FORBIDDEN_IDENTS,
@@ -44,10 +48,13 @@ from pyrs.ir import (
     FunctionIR,
     MethodIR,
     ModuleIR,
+    NoneExpr,
     OptionalType,
     ParamIR,
     PyrsType,
+    ReturnStmt,
     Type,
+    has_unknown,
 )
 
 
@@ -73,6 +80,8 @@ class _FunctionLowerer(
         module_classes: dict[str, ClassMeta] | None = None,
         numpy_aliases: frozenset[str] = frozenset({"np", "numpy"}),
         allow_self_param: bool = False,
+        hints: dict[str, PyrsType] | None = None,
+        infer_empty: bool = True,
     ) -> None:
         self.func = func
         self.sig = sig
@@ -96,6 +105,10 @@ class _FunctionLowerer(
         self.var_types: dict[str, PyrsType] = {name: ty for name, ty in sig.params}
         self.param_names: set[str] = {name for name, _ in sig.params}
         self.mutated_vars: set[str] = set()
+        # Types learned by earlier attempts at lowering this function (see `_lower_function`).
+        self.hints: dict[str, PyrsType] = hints or {}
+        self.literal_ints: set[str] = set()
+        self.infer_empty = infer_empty
         self.hoisted_vars: set[str] = set()
         self.narrowed: dict[str, PyrsType] = {}
         self._loop_depth = 0
@@ -145,6 +158,9 @@ class _FunctionLowerer(
             in_nested_branch=False,
         )
 
+        if isinstance(self.sig.return_ty, OptionalType) and not definitely_returns:
+            stmts.append(ReturnStmt(NoneExpr(ty=self.sig.return_ty)))  # implicit `return None`
+            definitely_returns = True
         if self.sig.return_ty != Type.VOID and not definitely_returns:
             raise self._err(
                 self.func,
@@ -155,8 +171,16 @@ class _FunctionLowerer(
         # Rewrite declaration/mutability flags cleanly now that full mutation info is known.
         final_stmts = self._finalize_stmts(stmts, declared_so_far=set(self.param_names))
 
+        if any(has_unknown(ty) for ty in self.var_types.values()):
+            raise _UnresolvedEmpty
         params = tuple(
-            ParamIR(name=name, ty=ty, is_mut=(name in self.mutated_vars))
+            ParamIR(
+                name=name,
+                ty=ty,
+                is_mut=(name in self.mutated_vars),
+                default=self.sig.defaults.get(name),
+                kind=self.sig.kinds.get(name, "normal"),
+            )
             for name, ty in self.sig.params
         )
         return FunctionIR(
@@ -169,10 +193,52 @@ class _FunctionLowerer(
         )
 
 
+class _UnresolvedEmpty(Exception):
+    """An unannotated `[]`, `{}` or `set()` was never given an element type."""
+
+
+def _lower_function(func: ast.FunctionDef, sig: FuncSig, **options: Any) -> _LoweredFunction:
+    """Desugar and lower one function, retrying as variable types become known."""
+    parsed: ParsedSource = options["parsed"]
+    core = desugar_function(func, parsed)
+    not_lists: frozenset[str] = frozenset()
+    hints: dict[str, PyrsType] = {}
+    infer_empty = True
+    while True:
+        lowerer = _FunctionLowerer(
+            func=core, sig=sig, hints=hints, infer_empty=infer_empty, **options
+        )
+        try:
+            return _LoweredFunction(lowerer.lower(), lowerer)
+        except NotAList as found:
+            not_lists |= {found.place}
+            core = desugar_function(func, parsed, not_lists=not_lists)
+        except Retype as found:
+            if hints.get(found.name) == found.ty:
+                raise _make_compile_error(
+                    parsed, func, f"Cannot infer one type for variable '{found.name}'"
+                ) from None
+            hints[found.name] = found.ty
+        except _UnresolvedEmpty:
+            # Lower once more without inference to report the literal that needs an annotation.
+            if not infer_empty:
+                raise _make_compile_error(
+                    parsed, func, "Cannot infer the element type of an empty container"
+                ) from None
+            infer_empty = False
+
+
+@dataclass(frozen=True)
+class _LoweredFunction:
+    ir: FunctionIR
+    lowerer: _FunctionLowerer
+
+
 def _extract_signature(
     func: ast.FunctionDef,
     parsed: ParsedSource,
     known_classes: dict[str, ClassType] | None = None,
+    module_consts: dict[str, ConstDeclIR] | None = None,
 ) -> FuncSig:
     def err(node: ast.AST, msg: str, hint: str | None = None) -> PyrsCompileError:
         return _make_compile_error(parsed, node, msg, hint=hint)
@@ -181,16 +247,29 @@ def _extract_signature(
         raise err(func, f"Function name '{func.name}' is reserved in Rust")
 
     args = func.args
-    if args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs or args.defaults:
+    if args.vararg or args.kwarg:
         raise err(
             func,
-            f"Function '{func.name}' uses unsupported parameter features "
-            "(*args, **kwargs, defaults, or positional-only)",
-            hint="Use plain positional typed parameters",
+            f"Function '{func.name}' uses unsupported parameter features (*args or **kwargs)",
+            hint="Use explicit typed parameters",
         )
 
+    positional = [*args.posonlyargs, *args.args]
+    raw_defaults: dict[str, ast.expr] = {
+        a.arg: d
+        for a, d in zip(
+            positional[len(positional) - len(args.defaults) :], args.defaults, strict=True
+        )
+    }
+    raw_defaults.update(
+        {a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults, strict=True) if d is not None}
+    )
+    kinds = {a.arg: "posonly" for a in args.posonlyargs}
+    kinds.update({a.arg: "kwonly" for a in args.kwonlyargs})
+
     params: list[tuple[str, PyrsType]] = []
-    for arg in args.args:
+    defaults: dict[str, Expr] = {}
+    for arg in [*positional, *args.kwonlyargs]:
         if arg.arg in FORBIDDEN_IDENTS:
             raise err(arg, f"Parameter name '{arg.arg}' is reserved in Rust")
         if arg.annotation is None:
@@ -207,6 +286,14 @@ def _extract_signature(
             known_classes=known_classes,
         )
         params.append((arg.arg, ty))
+        if arg.arg in raw_defaults:
+            raw = raw_defaults[arg.arg]
+            if isinstance(raw, ast.Name) and module_consts and raw.id in module_consts:
+                raw = ast.copy_location(ast.Constant(module_consts[raw.id].value.value), raw)
+            default, factory = _parse_field_default(raw, ty, parsed)
+            if default is None or factory is not None:
+                raise err(raw, "Default values must be immutable literals")
+            defaults[arg.arg] = default
 
     if func.returns is None:
         raise err(
@@ -221,7 +308,44 @@ def _extract_signature(
         allow_none=True,
         known_classes=known_classes,
     )
-    return FuncSig(name=func.name, params=tuple(params), return_ty=ret_ty)
+    return FuncSig(
+        name=func.name,
+        params=tuple(params),
+        return_ty=ret_ty,
+        defaults=defaults,
+        kinds=kinds,
+    )
+
+
+def _implicit_final(module: ast.Module) -> Callable[[ast.stmt], ast.stmt]:
+    """Treat `LIMIT = 10` as `LIMIT: Final = 10` when nothing in the module can rebind it."""
+    stores: dict[str, int] = {}
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            continue
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                stores[n.id] = stores.get(n.id, 0) + 1
+    rebound = {g for n in ast.walk(module) if isinstance(n, ast.Global) for g in n.names}
+
+    def convert(node: ast.stmt) -> ast.stmt:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and not node.targets[0].id.startswith("__")
+            and stores.get(node.targets[0].id) == 1
+            and node.targets[0].id not in rebound
+            and isinstance(node.value, (ast.Constant, ast.UnaryOp))
+        ):
+            final = ast.Name(id="Final", ctx=ast.Load())
+            out = ast.AnnAssign(
+                target=node.targets[0], annotation=final, value=node.value, simple=1
+            )
+            return ast.fix_missing_locations(ast.copy_location(out, node))
+        return node
+
+    return convert
 
 
 def lower_module(
@@ -229,8 +353,12 @@ def lower_module(
     *,
     module_name: str,
     checked_overflow: bool = True,
+    exports: frozenset[str] | None = None,
 ) -> ModuleIR:
-    """Validate, type-check, and lower all functions in a parsed Python module."""
+    """Validate, type-check, and lower all functions in a parsed Python module.
+
+    `exports` names the functions callable from Python; by default, those without a leading `_`.
+    """
     func_nodes: list[ast.FunctionDef] = []
     dataclass_nodes: list[tuple[ast.ClassDef, bool, bool]] = []
     module_consts: dict[str, ConstDeclIR] = {}
@@ -239,7 +367,7 @@ def lower_module(
     math_direct: dict[str, str] = {}
     numpy_aliases: set[str] = {"np", "numpy"}
 
-    for node in parsed.module.body:
+    for node in map(_implicit_final(parsed.module), parsed.module.body):
         if isinstance(node, ast.FunctionDef):
             func_nodes.append(node)
         elif isinstance(node, ast.Import) and all(
@@ -406,6 +534,7 @@ def lower_module(
         fields_list: list[FieldIR] = []
         methods_map: dict[str, MethodSig] = {}
         method_defs: list[tuple[ast.FunctionDef, MethodSig]] = []
+        mutating = _self_mutating_methods(cls_node)
         for item in cls_node.body:
             if _is_docstring_stmt(item) or isinstance(item, ast.Pass):
                 continue
@@ -460,6 +589,17 @@ def lower_module(
                         raise _make_compile_error(
                             parsed, dec, "Unsupported method decorator on @dataclass"
                         )
+                extras = item.args
+                if (
+                    extras.defaults
+                    or extras.kwonlyargs
+                    or extras.posonlyargs
+                    or extras.vararg
+                    or extras.kwarg
+                ):
+                    raise _make_compile_error(
+                        parsed, item, f"Method '{item.name}' may only use plain typed parameters"
+                    )
                 raw_args = item.args.args
                 if kind in ("instance", "property"):
                     if not raw_args or raw_args[0].arg != "self":
@@ -492,7 +632,7 @@ def lower_module(
                     allow_none=True,
                     known_classes=known_classes,
                 )
-                s_mut = _method_mutates_self(item) if kind == "instance" else False
+                s_mut = item.name in mutating if kind == "instance" else False
                 msig = MethodSig(
                     name=item.name,
                     params=tuple(m_params),
@@ -526,7 +666,9 @@ def lower_module(
     for func in func_nodes:
         if func.name in sigs:
             raise _make_compile_error(parsed, func, f"Duplicate function definition '{func.name}'")
-        sigs[func.name] = _extract_signature(func, parsed, known_classes=known_classes)
+        sigs[func.name] = _extract_signature(
+            func, parsed, known_classes=known_classes, module_consts=module_consts
+        )
 
     math_imports = MathImports(
         module_aliases=frozenset(math_aliases),
@@ -547,9 +689,9 @@ def lower_module(
                 )
             else:
                 full_sig = FuncSig(name=msig.name, params=msig.params, return_ty=msig.return_ty)
-            lowerer = _FunctionLowerer(
-                func=m_node,
-                sig=full_sig,
+            lowered = _lower_function(
+                m_node,
+                full_sig,
                 module_sigs=sigs,
                 parsed=parsed,
                 checked_overflow=checked_overflow,
@@ -559,8 +701,8 @@ def lower_module(
                 module_classes=module_classes,
                 allow_self_param=(msig.kind in ("instance", "property")),
             )
-            fn_ir = lowerer.lower()
-            actual_self_mut = "self" in lowerer.mutated_vars
+            fn_ir = lowered.ir
+            actual_self_mut = "self" in lowered.lowerer.mutated_vars
             if actual_self_mut and frozen:
                 raise _make_compile_error(
                     parsed,
@@ -594,9 +736,9 @@ def lower_module(
     lowered_func_list: list[FunctionIR] = []
     module_uses_numpy = False
     for func in func_nodes:
-        fl = _FunctionLowerer(
-            func=func,
-            sig=sigs[func.name],
+        lowered_fn = _lower_function(
+            func,
+            sigs[func.name],
             module_sigs=sigs,
             parsed=parsed,
             checked_overflow=checked_overflow,
@@ -606,8 +748,11 @@ def lower_module(
             module_classes=module_classes,
             numpy_aliases=frozenset(numpy_aliases),
         )
-        lowered_func_list.append(fl.lower())
-        if fl.uses_numpy:
+        fn_ir = lowered_fn.ir
+        if exports is not None:
+            fn_ir = replace(fn_ir, is_private=fn_ir.name not in exports)
+        lowered_func_list.append(fn_ir)
+        if lowered_fn.lowerer.uses_numpy:
             module_uses_numpy = True
     module_ir = ModuleIR(
         name=module_name,

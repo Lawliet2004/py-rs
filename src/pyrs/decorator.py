@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from types import ModuleType
 from typing import Any, overload
 
 from pyrs.builder.cache import compute_cache_key
@@ -18,10 +20,13 @@ from pyrs.builder.cargo import (
 from pyrs.builder.loader import load_extension
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError, PyrsCompileError
-from pyrs.frontend.parser import parse_file, parse_function, parse_source
+from pyrs.frontend.parser import ParsedSource, parse_file, parse_function, parse_source
 from pyrs.frontend.typecheck import lower_module
+from pyrs.hybrid import with_fallback
+from pyrs.ir import ModuleIR
 
 _ARTIFACT_REGISTRY: dict[int, CompiledArtifact] = {}
+_REGISTERED: list[Any] = []
 
 
 def get_artifact(fn: Any) -> CompiledArtifact:
@@ -82,6 +87,7 @@ def build_file(
         profile="release" if release else "debug",
         use_runtime_crate=_find_runtime_crate() is not None,
         source_locations=_env_source_locations(),
+        source_name=str(path),
     )
     # Include module_name in the key so building the same file under different names stays distinct.
     scoped_key = f"{mod_name}_{cache_key[:24]}"
@@ -91,6 +97,7 @@ def build_file(
         cache_dir=cache_dir,
         output_dir=output_dir if output_dir is not None else path.parent,
         release=release,
+        source_locations=_env_source_locations(),
     )
 
 
@@ -107,41 +114,17 @@ def _compile_decorated(
     fallback: bool = False,
     source_locations: bool = False,
 ) -> Callable[..., Any]:
-    effective_loc = source_locations or _env_source_locations()
     try:
         parsed = parse_function(fn)
-        rustc_ver = get_rustc_version()
-        cache_key = compute_cache_key(
-            parsed.module,
+        mod, module_ir, artifact = _build_and_load(
+            parsed,
+            exports=frozenset({fn.__name__}),
             checked_overflow=checked_overflow,
-            rustc_version=rustc_ver,
-            profile="release" if release else "debug",
-            use_runtime_crate=_find_runtime_crate() is not None,
-            source_locations=effective_loc,
-        )
-        module_name = f"pyrs_fn_{cache_key[:16]}"
-        module_ir = lower_module(parsed, module_name=module_name, checked_overflow=checked_overflow)
-        artifact = compile_module_ir(
-            module_ir,
-            cache_key=cache_key,
             cache_dir=cache_dir,
             release=release,
-            source_locations=effective_loc,
+            source_locations=source_locations or _env_source_locations(),
         )
-        mod = load_extension(module_name, artifact.so_path)
-        compiled_fn = getattr(mod, fn.__name__)
-        _ARTIFACT_REGISTRY[id(compiled_fn)] = CompiledArtifact(
-            module_name=artifact.module_name,
-            cache_key=artifact.cache_key,
-            rust_source=artifact.rust_source,
-            crate_dir=artifact.crate_dir,
-            so_path=artifact.so_path,
-            cache_hit=artifact.cache_hit,
-            build_time_ms=artifact.build_time_ms,
-            py_func=fn,
-        )
-        return compiled_fn
-    except (PyrsBuildError, FileNotFoundError, OSError) as exc:
+    except (PyrsCompileError, PyrsBuildError, OSError) as exc:
         if fallback:
             warnings.warn(
                 f"pyrs: falling back to pure Python for '{fn.__name__}': {exc}",
@@ -150,6 +133,62 @@ def _compile_decorated(
             )
             return fn
         raise
+    compiled_fn = getattr(mod, fn.__name__)
+    if fallback and checked_overflow:
+        compiled_fn = with_fallback(compiled_fn, fn, module_ir.functions[0])
+    _ARTIFACT_REGISTRY[id(compiled_fn)] = replace(artifact, py_func=fn)
+    # Ids are only unique among live objects, so keep the registered function alive.
+    _REGISTERED.append(compiled_fn)
+    return compiled_fn  # type: ignore[no-any-return]
+
+
+def _build_and_load(
+    parsed: ParsedSource,
+    *,
+    exports: frozenset[str],
+    checked_overflow: bool,
+    cache_dir: str | Path | None,
+    release: bool,
+    source_locations: bool,
+) -> tuple[ModuleType, ModuleIR, CompiledArtifact]:
+    """Compile a parsed module into an extension named after its content and import it."""
+    cache_key = compute_cache_key(
+        parsed.module,
+        checked_overflow=checked_overflow,
+        rustc_version=get_rustc_version(),
+        profile="release" if release else "debug",
+        use_runtime_crate=_find_runtime_crate() is not None,
+        source_locations=source_locations,
+        source_name=parsed.filename,
+        exports=exports,
+    )
+    module_name = f"pyrs_fn_{cache_key[:16]}"
+    module_ir = lower_module(
+        parsed, module_name=module_name, checked_overflow=checked_overflow, exports=exports
+    )
+    artifact = compile_module_ir(
+        module_ir,
+        cache_key=cache_key,
+        cache_dir=cache_dir,
+        release=release,
+        source_locations=source_locations,
+    )
+    return load_extension(module_name, artifact.so_path), module_ir, artifact
+
+
+def build_parsed(
+    parsed: ParsedSource, *, exports: frozenset[str], cache_dir: str | Path | None = None
+) -> tuple[ModuleType, ModuleIR]:
+    """Compile and load `parsed`, exposing the functions named in `exports`."""
+    mod, module_ir, _ = _build_and_load(
+        parsed,
+        exports=exports,
+        checked_overflow=True,
+        cache_dir=cache_dir,
+        release=True,
+        source_locations=_env_source_locations(),
+    )
+    return mod, module_ir
 
 
 @overload
@@ -181,7 +220,12 @@ def rust(
     fallback: bool = False,
     source_locations: bool = False,
 ) -> Any:
-    """Compile a strict typed Python function to safe Rust via PyO3 with disk caching."""
+    """Compile a strict typed Python function to safe Rust via PyO3 with disk caching.
+
+    With `fallback=True` the original function stays available: it is used when compilation is not
+    possible, and for calls whose arguments or results Rust cannot represent (such as integers
+    beyond 64 bits).
+    """
     effective_checked = False if wrapping_overflow else checked_overflow
     if fn is not None:
         return _compile_decorated(

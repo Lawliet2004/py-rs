@@ -34,8 +34,10 @@ flowchart TD
 
 ### Frontend (`src/pyrs/frontend/`)
 - **`parser.py`**: Extracts Python source from files, strings, or live functions via `inspect.getsourcelines()`, strips decorators from `@rust`-decorated functions, normalizes indentation, and parses into `ast.Module` with accurate line offsets.
+- **`desugar.py`**: Rewrites richer syntax (`match`, `:=`, starred unpacking, nested comprehensions, `%` and `.format`, loop variables read after the loop) into a small core before type checking.
+- **`aliasing.py`**: Flow-sensitive check that rejects programs whose result depends on two names sharing one mutable object.
 - **`typecheck.py`**: Performs strict static analysis and lowers validated AST into Typed HIR:
-  - **Type System**: Algebraic `PyrsType` supporting primitives (`int` -> `i64`, `float` -> `f64`, `bool` -> `bool`, `str` -> `String`, `None` -> `()`) and generic containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuple, `dict[K, V]` -> `HashMap<K, V>` with hashable-key validation). All function parameters and return types must be explicitly annotated.
+  - **Type System**: Algebraic `PyrsType` supporting primitives (`int` -> `i64`, `float` -> `f64`, `bool` -> `bool`, `str` -> `String`, `None` -> `()`) and generic containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuple, `dict[K, V]` -> `IndexMap<K, V>` with hashable-key validation). All function parameters and return types must be explicitly annotated.
   - **Safety Restrictions**: Rejects dynamic/unsafe calls (`eval`, `exec`, `compile`, `open`, `__import__`, `globals`, `locals`, `getattr`, `setattr`, `delattr`, `input`) and reserved Rust identifiers (`self`, `Self`, `super`, `crate`).
   - **Definite Assignment & Mutability**: Tracks variable initialization across branches, hoists branch-initialized declarations (`DeclLocalStmt`), and infers `is_mut` for locals and parameters (including mutating list/dict operations like `append`, `pop`, and index assignment) so generated Rust compiles cleanly with `-D warnings`.
   - **Semantics**: Validates arithmetic, bitwise, boolean, membership (`in`/`not in`), chained comparisons, ternary (`IfExp`), `if`/`elif`/`else`, `while`, `for ... in range(...)`, `for x in xs`, `for k, v in d.items()`, tuple unpacking, core `math` functions/constants, `str` methods, and inter-function calls within a module.
@@ -47,12 +49,14 @@ Defines immutable (`frozen=True`) dataclasses for the HIR:
 - **Expressions**: `ConstExpr`, `VarExpr`, `UnaryOpExpr`, `BinOpExpr`, `BoolOpExpr`, `CompareExpr`, `IfExpExpr`, `CallExpr`.
 
 ### Code Generation (`src/pyrs/codegen/rust.py`)
+`codegen/runtime_source.py` slices helpers out of `pyrs_rt/src/lib.rs` for self-contained output (`emit`, `eject`, `wheel`), so there is a single definition of every helper.
+
 Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.29 code:
 - Emits safe Rust without `unsafe` blocks.
 - Escapes Rust keywords safely and maps Python semantics (e.g., floor division, Python-style modulo, chained comparisons, negative `range` steps, optional checked integer overflow via `checked_overflow=True` raising `OverflowError`).
 - Wraps exported functions with `#[pyfunction]` and registers them in a `#[pymodule]` entry point.
 
-### Build, Caching & Loading (`src/pyrs/builder/` & `runtime/`)
+### Build, Caching & Loading (`src/pyrs/builder/` & `src/pyrs/_runtime/`)
 - **`cache.py`**: Computes a deterministic SHA-256 cache key from:
   - Compiler version (`COMPILER_VERSION`)
   - Active `rustc --version`
@@ -62,9 +66,9 @@ Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.29 code:
   - `checked_overflow` flag
   - Normalized Python AST (`ast.dump(module_ast, include_attributes=False)`)
   - Cache location resolves via `PYRS_CACHE_DIR`, `<repo>/.pyrs_cache`, or `~/.cache/pyrs`.
-- **`cargo.py` & `runtime/pyrs_template/`**:
+- **`cargo.py` & `_runtime/pyrs_template/`**:
   - Generates a minimal `cdylib` crate (`Cargo.toml` + `src/lib.rs`) inside `.pyrs_cache/modules/<cache_key>/`.
-  - Copies and rewrites `runtime/pyrs_template/Cargo.lock` so Cargo can build offline (`--offline`) when the crate cache is warm, falling back to online resolution only if needed.
+  - Copies and rewrites `_runtime/pyrs_template/Cargo.lock` so Cargo can build offline (`--offline`) when the crate cache is warm, falling back to online resolution only if needed.
   - Shares a single `CARGO_TARGET_DIR` (`.pyrs_cache/target`) across all generated crates so PyO3 and its dependencies are compiled once and reused across subsequent builds.
   - Writes compiled shared libraries atomically (`os.replace`) to prevent partial reads.
 - **`loader.py`**: Dynamically loads compiled `.so`/`.pyd` artifacts using `importlib.machinery.ExtensionFileLoader` and caches loaded module objects in memory.
@@ -76,8 +80,9 @@ Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.29 code:
 ```text
 py-rs/
 ├── pyproject.toml              # Package metadata, CLI entry point, pytest & ruff config
-├── runtime/pyrs_template/      # Template Cargo.toml and Cargo.lock for offline PyO3 builds
 ├── src/pyrs/
+│   ├── _runtime/               # `pyrs_rt` support crate and build template, shipped with the package
+│   ├── hybrid.py               # `accelerate()`, `report` and the CPython fallback
 │   ├── __init__.py             # Public API exports
 │   ├── cli.py                  # `pyrs` CLI (`build`, `emit`, `clean-cache`)
 │   ├── decorator.py            # `@rust` decorator & module compilation helpers

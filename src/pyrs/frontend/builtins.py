@@ -6,8 +6,10 @@ import ast
 
 from pyrs.frontend.types import (
     FORBIDDEN_CALLS,
+    INT_ONLY_MATH,
     MATH_FUNCTIONS,
     TYPE_MAP,
+    FuncSig,
     _parse_numpy_dtype,
 )
 from pyrs.ir import (
@@ -15,6 +17,7 @@ from pyrs.ir import (
     ArrayType,
     CallExpr,
     ClassType,
+    ConstExpr,
     ConstructExpr,
     DictLitExpr,
     DictType,
@@ -28,10 +31,12 @@ from pyrs.ir import (
     PyrsType,
     SetLitExpr,
     SetType,
+    SliceExpr,
     SortedCallExpr,
     StaticMethodCallExpr,
     TupleType,
     Type,
+    is_orderable,
 )
 
 
@@ -56,7 +61,18 @@ class _BuiltinsMixin:
                 and node.func.value.id in self.numpy_aliases
                 and node.func.attr in ("zeros", "ones", "empty", "array")
             )
-            if not (is_sorted or is_list_sort or is_ctor or is_np_alloc):
+            is_minmax = isinstance(node.func, ast.Name) and node.func.id in ("min", "max")
+            is_split = isinstance(node.func, ast.Attribute) and node.func.attr == "split"
+            is_sibling = isinstance(node.func, ast.Name) and node.func.id in self.module_sigs
+            if not (
+                is_sorted
+                or is_list_sort
+                or is_ctor
+                or is_np_alloc
+                or is_minmax
+                or is_split
+                or is_sibling
+            ):
                 raise self._err(node, "Keyword arguments are not supported on this call")
 
         # Attribute calls: math.fn(), np.zeros(), ClassName.static_method(), or recv.method()
@@ -191,13 +207,15 @@ class _BuiltinsMixin:
             if len(node.args) == 0:
                 if isinstance(expected_ty, SetType):
                     return SetLitExpr(elements=(), ty=expected_ty)
+                if self.infer_empty:
+                    return SetLitExpr(elements=(), ty=SetType(Type.UNKNOWN))
                 raise self._err(
                     node,
                     "Empty set() requires an explicit type annotation",
                     hint="Annotate the variable, e.g. 'seen: set[int] = set()'",
                 )
             if len(node.args) == 1:
-                arg = self._lower_expr(node.args[0], cur_init)
+                arg = self._lower_iterable(node.args[0], cur_init)
                 if isinstance(arg.ty, ListType) and arg.ty.elem.is_hashable:
                     return CallExpr("set", (arg,), SetType(arg.ty.elem), is_builtin=True)
             raise self._err(node, "set() expects 0 arguments or 1 hashable list argument")
@@ -206,41 +224,41 @@ class _BuiltinsMixin:
         if name == "sorted":
             if len(node.args) != 1:
                 raise self._err(node, "sorted() expects 1 positional list argument")
-            it = self._lower_expr(node.args[0], cur_init)
-            if not isinstance(it.ty, ListType):
-                raise self._err(node.args[0], f"sorted() expects a list, got '{it.ty}'")
+            it = self._lower_iterable(node.args[0], cur_init)
+            assert isinstance(it.ty, ListType)
             rev_ir: Expr | None = None
-            key_param: str | None = None
-            key_body: Expr | None = None
+            key: tuple[str, Expr] | None = None
             for kw in node.keywords:
                 if kw.arg == "reverse":
                     rev_ir = self._lower_bool_condition(kw.value, cur_init)
                 elif kw.arg == "key":
-                    if not isinstance(kw.value, ast.Lambda) or len(kw.value.args.args) != 1:
-                        raise self._err(kw.value, "sorted(key=...) requires a 1-argument lambda")
-                    key_param = kw.value.args.args[0].arg
-                    self._validate_ident(key_param, kw.value)
-                    prev_ty = self.var_types.get(key_param)
-                    self.var_types[key_param] = it.ty.elem
-                    try:
-                        key_body = self._lower_expr(kw.value.body, cur_init | {key_param})
-                    finally:
-                        if prev_ty is None:
-                            self.var_types.pop(key_param, None)
-                        else:
-                            self.var_types[key_param] = prev_ty
-                    if key_body.ty not in (Type.INT, Type.FLOAT, Type.STR, Type.BOOL):
-                        raise self._err(
-                            kw.value.body,
-                            f"sorted() key type '{key_body.ty}' is not orderable",
-                        )
+                    key = self._lower_key("sorted", kw.value, it.ty.elem, cur_init)
                 else:
                     raise self._err(kw, f"Unsupported keyword argument '{kw.arg}' in sorted()")
-            if key_body is None and it.ty.elem not in (Type.INT, Type.FLOAT, Type.STR, Type.BOOL):
+            if key is None and not is_orderable(it.ty.elem):
                 raise self._err(node, f"Cannot sort list of '{it.ty.elem}' without a key=")
             return SortedCallExpr(
-                iterable=it, reverse=rev_ir, key_param=key_param, key_body=key_body, ty=it.ty
+                iterable=it,
+                reverse=rev_ir,
+                key_param=key[0] if key else None,
+                key_body=key[1] if key else None,
+                ty=it.ty,
             )
+
+        if name in ("min", "max") and (node.keywords or len(node.args) == 1):
+            return self._lower_min_max(name, node, cur_init)
+
+        if name == "__flatten":
+            nested = self._lower_expr(
+                node.args[0],
+                cur_init,
+                expected_ty=ListType(expected_ty) if isinstance(expected_ty, ListType) else None,
+            )
+            assert isinstance(nested.ty, ListType)
+            return CallExpr("__flatten", (nested,), nested.ty.elem, is_builtin=True)
+
+        if name in ("range", "enumerate", "zip", "reversed") and name not in self.module_sigs:
+            return self._lower_lazy_iterable(name, node, cur_init)
 
         # Generator-expression reductions: any(...), all(...), sum(...)
         if (
@@ -262,6 +280,7 @@ class _BuiltinsMixin:
             self._validate_ident(target, gen.target)
             it_expr, elem_ty = self._lower_comp_iterable(gen.iter, cur_init)
             prev_ty = self.var_types.get(target)
+            prev_narrowed = self.narrowed.pop(target, None)
             self.var_types[target] = elem_ty
             g_init = cur_init | {target}
             try:
@@ -270,7 +289,7 @@ class _BuiltinsMixin:
                     elt_ir = self._lower_bool_condition(ge.elt, g_init)
                     out_ty: PyrsType = Type.BOOL
                 else:
-                    elt_ir = self._lower_expr(ge.elt, g_init)
+                    elt_ir = self._as_int(self._lower_expr(ge.elt, g_init))
                     if not elt_ir.ty.is_numeric:
                         raise self._err(
                             ge.elt, f"sum() requires numeric elements, got '{elt_ir.ty}'"
@@ -281,6 +300,8 @@ class _BuiltinsMixin:
                     self.var_types.pop(target, None)
                 else:
                     self.var_types[target] = prev_ty
+                if prev_narrowed is not None:
+                    self.narrowed[target] = prev_narrowed
             return GenReduceExpr(
                 func=name,
                 target=target,
@@ -293,24 +314,33 @@ class _BuiltinsMixin:
 
         # Sibling or recursive function call inside the compiled module.
         if name in self.module_sigs and name not in {
-            "len", "int", "float", "str", "bool", "abs", "round", "divmod", "pow",
-            "sum", "any", "all", "min", "max", "sorted", "set", "isinstance",
-            "ord", "chr", "hex", "oct", "bin", "repr", "list", "dict",
+            "len",
+            "int",
+            "float",
+            "str",
+            "bool",
+            "abs",
+            "round",
+            "divmod",
+            "pow",
+            "sum",
+            "any",
+            "all",
+            "min",
+            "max",
+            "sorted",
+            "set",
+            "isinstance",
+            "ord",
+            "chr",
+            "hex",
+            "oct",
+            "bin",
+            "repr",
+            "list",
+            "dict",
         }:
-            callee = self.module_sigs[name]
-            if len(node.args) != len(callee.params):
-                raise self._err(
-                    node,
-                    f"Function '{name}' expects {len(callee.params)} argument(s), "
-                    f"got {len(node.args)}",
-                )
-            coerced_args: list[Expr] = []
-            for raw_arg, (_param_name, param_ty) in zip(
-                node.args, callee.params, strict=True
-            ):
-                arg_expr = self._lower_expr(raw_arg, cur_init, expected_ty=param_ty)
-                coerced_args.append(self._coerce_assign(arg_expr, param_ty, raw_arg))
-            return CallExpr(name, tuple(coerced_args), callee.return_ty, is_builtin=False)
+            return self._lower_sibling_call(self.module_sigs[name], node, cur_init)
 
         args = tuple(self._lower_expr(a, cur_init) for a in node.args)
 
@@ -346,8 +376,9 @@ class _BuiltinsMixin:
         if name == "str":
             if len(args) == 0:
                 return CallExpr("str", (), Type.STR, is_builtin=True)
-            if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
-                raise self._err(node, "str() expects 1 argument of type int, float, bool, or str")
+            if len(args) != 1:
+                raise self._err(node, "str() expects 1 argument")
+            self._require_printable(args[0].ty, node.args[0])
             return CallExpr("str", args, Type.STR, is_builtin=True)
         if name == "bool":
             if len(args) == 0:
@@ -359,17 +390,34 @@ class _BuiltinsMixin:
             if len(args) == 0:
                 if isinstance(expected_ty, ListType):
                     return CallExpr("list", (), expected_ty, is_builtin=True)
+                if self.infer_empty:
+                    return ListLitExpr(elements=(), ty=ListType(Type.UNKNOWN))
                 raise self._err(node, "Empty list() requires an explicit type annotation")
-            if len(args) == 1 and isinstance(args[0].ty, (ListType, SetType)):
-                return CallExpr("list", args, ListType(args[0].ty.elem), is_builtin=True)
-            raise self._err(node, "list() expects 0 arguments or a list/set")
+            if len(args) == 1:
+                it = self._lower_iterable(node.args[0], cur_init)
+                if isinstance(args[0].ty, ListType):
+                    return CallExpr("list", (it,), it.ty, is_builtin=True)
+                return it
+            raise self._err(node, "list() expects 0 or 1 arguments")
         if name == "dict":
             if len(args) == 0:
                 if isinstance(expected_ty, DictType):
                     return CallExpr("dict", (), expected_ty, is_builtin=True)
+                if self.infer_empty:
+                    unknown = DictType(Type.UNKNOWN, Type.UNKNOWN)
+                    return DictLitExpr(keys=(), values=(), ty=unknown)
                 raise self._err(node, "Empty dict() requires an explicit type annotation")
             if len(args) == 1 and isinstance(args[0].ty, DictType):
                 return CallExpr("dict", args, args[0].ty, is_builtin=True)
+            if (
+                len(args) == 1
+                and isinstance(args[0].ty, ListType)
+                and isinstance(args[0].ty.elem, TupleType)
+                and len(args[0].ty.elem.elems) == 2
+                and args[0].ty.elem.elems[0].is_hashable
+            ):
+                k_ty, v_ty = args[0].ty.elem.elems
+                return CallExpr("dict", args, DictType(k_ty, v_ty), is_builtin=True)
             raise self._err(node, "dict() expects 0 arguments or a dict")
         if name == "ord":
             if len(args) != 1 or args[0].ty != Type.STR:
@@ -384,8 +432,9 @@ class _BuiltinsMixin:
                 raise self._err(node, f"{name}() expects 1 int argument")
             return CallExpr(name, args, Type.STR, is_builtin=True)
         if name == "repr":
-            if len(args) != 1 or args[0].ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
-                raise self._err(node, "repr() expects 1 primitive argument (int, float, bool, str)")
+            if len(args) != 1:
+                raise self._err(node, "repr() expects 1 argument")
+            self._require_printable(args[0].ty, node.args[0])
             return CallExpr("repr", args, Type.STR, is_builtin=True)
         if name == "abs":
             if len(args) != 1 or not args[0].ty.is_numeric:
@@ -395,12 +444,16 @@ class _BuiltinsMixin:
             if len(args) == 1 and args[0].ty.is_numeric:
                 return CallExpr("round", args, Type.INT, is_builtin=True)
             if len(args) == 2 and args[0].ty.is_numeric and args[1].ty == Type.INT:
-                return CallExpr("round", args, Type.FLOAT, is_builtin=True)
+                return CallExpr("round", args, args[0].ty, is_builtin=True)
             raise self._err(node, "round() expects (num) or (num, int)")
         if name == "divmod":
             if len(args) == 2 and args[0].ty == Type.INT and args[1].ty == Type.INT:
                 return CallExpr("divmod", args, TupleType((Type.INT, Type.INT)), is_builtin=True)
-            raise self._err(node, "divmod() expects 2 int arguments")
+            if len(args) == 2 and args[0].ty.is_numeric and args[1].ty.is_numeric:
+                return CallExpr(
+                    "divmod", args, TupleType((Type.FLOAT, Type.FLOAT)), is_builtin=True
+                )
+            raise self._err(node, "divmod() expects 2 numeric arguments")
         if name == "pow":
             if len(args) == 2 and args[0].ty.is_numeric and args[1].ty.is_numeric:
                 out_ty = (
@@ -559,17 +612,143 @@ class _BuiltinsMixin:
                 f"Unsupported math function 'math.{fn_name}'",
                 hint=f"Supported math functions: {', '.join(sorted(MATH_FUNCTIONS))}",
             )
-        arity, ret_ty = MATH_FUNCTIONS[fn_name]
-        if len(raw_args) != arity:
+        arities, ret_ty = MATH_FUNCTIONS[fn_name]
+        if len(raw_args) not in arities:
+            wanted = " or ".join(str(n) for n in arities)
             raise self._err(
                 node,
-                f"math.{fn_name}() expects {arity} argument(s), got {len(raw_args)}",
+                f"math.{fn_name}() expects {wanted} argument(s), got {len(raw_args)}",
             )
-        args = tuple(self._lower_expr(a, cur_init) for a in raw_args)
+        args = tuple(self._as_int(self._lower_expr(a, cur_init)) for a in raw_args)
         for idx, arg in enumerate(args):
+            if fn_name in INT_ONLY_MATH and arg.ty != Type.INT:
+                raise self._err(
+                    raw_args[idx], f"math.{fn_name}() argument must be 'int', got '{arg.ty}'"
+                )
             if not arg.ty.is_numeric:
                 raise self._err(
                     raw_args[idx],
                     f"math.{fn_name}() argument {idx + 1} must be numeric, got '{arg.ty}'",
                 )
         return MathCallExpr(name=fn_name, args=args, ty=ret_ty)
+
+    def _lower_key(
+        self, func: str, node: ast.expr, elem_ty: PyrsType, cur_init: set[str]
+    ) -> tuple[str, Expr]:
+        """Lower `key=lambda x: ...`; returns the parameter name and the body."""
+        if not isinstance(node, ast.Lambda) or len(node.args.args) != 1 or node.args.defaults:
+            raise self._err(node, f"{func}(key=...) requires a 1-argument lambda or function name")
+        param = node.args.args[0].arg
+        self._validate_ident(param, node)
+        prev_ty = self.var_types.get(param)
+        prev_narrowed = self.narrowed.pop(param, None)
+        self.var_types[param] = elem_ty
+        try:
+            body = self._lower_expr(node.body, cur_init | {param})
+        finally:
+            if prev_ty is None:
+                self.var_types.pop(param, None)
+            else:
+                self.var_types[param] = prev_ty
+            if prev_narrowed is not None:
+                self.narrowed[param] = prev_narrowed
+        if not is_orderable(body.ty):
+            raise self._err(node.body, f"{func}() key type '{body.ty}' is not orderable")
+        return param, body
+
+    def _lower_min_max(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        """`min(xs)`, `min(xs, default=d)` and `min(xs, key=f)`."""
+        options = {kw.arg: kw.value for kw in node.keywords}
+        if len(node.args) != 1 or not set(options) <= {"key", "default"} or len(options) > 1:
+            raise self._err(
+                node,
+                f"{name}() supports one iterable with either key= or default=, "
+                "or two or more plain values",
+            )
+        it = self._lower_iterable(node.args[0], cur_init)
+        assert isinstance(it.ty, ListType)
+        elem = it.ty.elem
+        if "key" in options:
+            param, body = self._lower_key(name, options["key"], elem, cur_init)
+            return SortedCallExpr(it, None, param, body, elem, pick=name)
+        if not is_orderable(elem):
+            raise self._err(node, f"{name}() cannot compare values of type '{elem}'")
+        args: tuple[Expr, ...] = (it,)
+        if "default" in options:
+            raw = options["default"]
+            default = self._lower_expr(raw, cur_init, expected_ty=elem)
+            args = (it, self._coerce_assign(default, elem, raw))
+        return CallExpr(f"{name}_iter", args, elem, is_builtin=True)
+
+    def _lower_lazy_iterable(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        """range/enumerate/zip/reversed outside a `for` header, materialised as a list."""
+        if node.keywords:
+            raise self._err(node, f"Unsupported keyword argument in {name}()")
+        if name == "range":
+            return self._lower_comp_iterable(node, cur_init)[0]
+        if name == "reversed" and len(node.args) == 1:
+            it = self._lower_iterable(node.args[0], cur_init)
+            back = ConstExpr(-1, Type.INT)
+            return SliceExpr(value=it, start=None, stop=None, ty=it.ty, step=back)
+        if name == "enumerate" and len(node.args) in (1, 2):
+            it = self._lower_iterable(node.args[0], cur_init)
+            assert isinstance(it.ty, ListType)
+            args: tuple[Expr, ...] = (it,)
+            if len(node.args) == 2:
+                start = self._lower_expr(node.args[1], cur_init)
+                if start.ty != Type.INT:
+                    raise self._err(node.args[1], "enumerate() start must be 'int'")
+                args = (it, start)
+            pair = TupleType((Type.INT, it.ty.elem))
+            return CallExpr("enumerate", args, ListType(pair), is_builtin=True)
+        if name == "zip" and len(node.args) >= 2:
+            its = tuple(self._lower_iterable(a, cur_init) for a in node.args)
+            row = TupleType(tuple(i.ty.elem for i in its))  # type: ignore[union-attr]
+            return CallExpr("zip", its, ListType(row), is_builtin=True)
+        raise self._err(node, f"Unsupported arguments for {name}()")
+
+    def _lower_sibling_call(self, callee: FuncSig, node: ast.Call, cur_init: set[str]) -> CallExpr:
+        """Bind positional, keyword and default arguments the way CPython does."""
+        name = callee.name
+        params = [p for p, _ in callee.params]
+        types = dict(callee.params)
+        positional = [p for p in params if callee.kinds.get(p) != "kwonly"]
+        if any(isinstance(a, ast.Starred) for a in node.args):
+            raise self._err(node, "Argument unpacking (*args) is not supported")
+        if len(node.args) > len(positional):
+            raise self._err(
+                node,
+                f"Function '{name}' expects {len(params)} argument(s), got {len(node.args)}",
+            )
+        given = dict(zip(positional, node.args, strict=False))
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise self._err(kw, "Argument unpacking (**kwargs) is not supported")
+            if kw.arg not in types or callee.kinds.get(kw.arg) == "posonly":
+                raise self._err(kw, f"{name}() got an unexpected keyword argument '{kw.arg}'")
+            if kw.arg in given:
+                raise self._err(kw, f"{name}() got multiple values for argument '{kw.arg}'")
+            given[kw.arg] = kw.value
+        order = list(given)
+        calls = [p for p, a in given.items() if any(isinstance(n, ast.Call) for n in ast.walk(a))]
+        if len(calls) > 1 and sorted(order, key=params.index) != order:
+            raise self._err(
+                node,
+                "Keyword arguments containing calls must follow the parameter order",
+                hint="Store the results in variables first",
+            )
+        out: list[Expr] = []
+        for p in params:
+            if p in given:
+                raw = given[p]
+                val = self._lower_expr(raw, cur_init, expected_ty=types[p])
+                out.append(self._coerce_assign(val, types[p], raw))
+            elif p in callee.defaults:
+                out.append(callee.defaults[p])
+            else:
+                raise self._err(
+                    node,
+                    f"Function '{name}' expects {len(params)} argument(s), got {len(given)}: "
+                    f"missing '{p}'",
+                )
+        return CallExpr(name, tuple(out), callee.return_ty, is_builtin=False)

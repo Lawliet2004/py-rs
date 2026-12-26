@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 
-from pyrs.frontend.fstring import translate_format_spec
+from pyrs.frontend.fstring import format_spec_error
 from pyrs.frontend.types import (
     BINOP_MAP,
     CMPOP_MAP,
@@ -37,6 +38,7 @@ from pyrs.ir import (
     ListLitExpr,
     ListType,
     MathConstExpr,
+    MethodCallExpr,
     NoneExpr,
     OptionalType,
     PyrsType,
@@ -55,7 +57,17 @@ from pyrs.ir import (
     UnionWrapExpr,
     UnwrapOptExpr,
     VarExpr,
+    has_unknown,
+    is_mutable,
+    is_orderable,
+    place_root,
+    walk,
 )
+
+
+def _list_or_none(ty: PyrsType | None) -> PyrsType | None:
+    """Operand type hint, useful only for empty container literals such as `xs + []`."""
+    return ty if isinstance(ty, (ListType, DictType, SetType)) and not has_unknown(ty) else None
 
 
 class _ExprsMixin:
@@ -78,6 +90,8 @@ class _ExprsMixin:
         raise self._err(slice_node, "2D array requires a 2-tuple index: a[i, j]")
 
     def _lower_bool_condition(self, node: ast.expr, cur_init: set[str]) -> Expr:
+        if isinstance(node, ast.BoolOp):
+            return self._lower_bool_op(node, cur_init)
         expr = self._lower_expr(node, cur_init)
         if expr.ty == Type.BOOL:
             return expr
@@ -85,9 +99,110 @@ class _ExprsMixin:
             return CompareExpr(expr, (CmpOpKind.NOT_EQ,), (ConstExpr(0, Type.INT),), Type.BOOL)
         if expr.ty == Type.FLOAT:
             return CompareExpr(expr, (CmpOpKind.NOT_EQ,), (ConstExpr(0.0, Type.FLOAT),), Type.BOOL)
+        if isinstance(expr.ty, OptionalType) and isinstance(
+            expr.ty.inner, (ClassType, UnionType, ArrayType)
+        ):
+            if isinstance(expr.ty.inner, ClassType) and not self._defines_len(expr.ty.inner):
+                return CallExpr("bool", (expr,), Type.BOOL, is_builtin=True)
+            raise self._err(
+                node, f"Truth value of '{expr.ty}' is not supported", hint="Compare with 'is None'"
+            )
         if expr.ty == Type.STR or isinstance(expr.ty, (ListType, DictType, SetType, OptionalType)):
             return CallExpr("bool", (expr,), Type.BOOL, is_builtin=True)
+        if isinstance(expr.ty, TupleType):
+            return CallExpr("bool", (expr,), Type.BOOL, is_builtin=True)
         raise self._err(node, f"Cannot use '{expr.ty}' as a boolean condition")
+
+    def _defines_len(self, ty: ClassType) -> bool:
+        meta = self.module_classes.get(ty.name)
+        return meta is not None and "__len__" in meta.methods
+
+    def _lower_bool_op(self, node: ast.BoolOp, cur_init: set[str]) -> Expr:
+        """Boolean `and`/`or`; later operands see the None-checks made by earlier ones."""
+        saved = dict(self.narrowed)
+        is_and = isinstance(node.op, ast.And)
+        values: list[Expr] = []
+        for v in node.values:
+            values.append(self._lower_bool_condition(v, cur_init))
+            when_true, when_false = self._none_facts(v)
+            self._narrow_non_none(when_true if is_and else when_false)
+        self.narrowed = saved
+        op = BoolOpKind.AND if is_and else BoolOpKind.OR
+        return BoolOpExpr(op=op, values=tuple(values), ty=Type.BOOL)
+
+    def _lower_value_bool_op(
+        self, node: ast.BoolOp, cur_init: set[str], expected_ty: PyrsType | None
+    ) -> Expr:
+        """`a or b` / `a and b` used for their value, as in `name or "default"`."""
+        is_and = isinstance(node.op, ast.And)
+        saved = dict(self.narrowed)
+        values: list[Expr] = []
+        for v in node.values:
+            inner_expected = expected_ty if expected_ty != Type.VOID else None
+            if (
+                inner_expected is not None
+                and values
+                and isinstance(values[0].ty, OptionalType)
+                and not isinstance(inner_expected, OptionalType)
+            ):
+                inner_expected = values[0].ty.inner
+            values.append(self._lower_expr(v, cur_init, expected_ty=inner_expected))
+            when_true, when_false = self._none_facts(v)
+            self._narrow_non_none(when_true if is_and else when_false)
+        self.narrowed = saved
+        if all(v.ty == Type.BOOL for v in values):
+            op = BoolOpKind.AND if is_and else BoolOpKind.OR
+            return BoolOpExpr(op=op, values=tuple(values), ty=Type.BOOL)
+        out = values[-1]
+        for left in reversed(values[:-1]):
+            ty = out.ty
+            unwraps = not is_and and isinstance(left.ty, OptionalType) and left.ty.inner == ty
+            if (left.ty != ty and not unwraps) or is_mutable(ty) or ty == Type.VOID:
+                raise self._err(
+                    node,
+                    f"'{'and' if is_and else 'or'}' must combine values of one type, "
+                    f"got '{left.ty}' and '{ty}'",
+                    hint="Use a conditional expression: a if a else b",
+                )
+            out = CallExpr("__and" if is_and else "__or", (left, out), ty, is_builtin=True)
+        return out
+
+    def _lower_sequence(self, node: ast.expr, cur_init: set[str]) -> Expr:
+        """Lower `node`, viewing a tuple of same-typed values as a list."""
+        if isinstance(node, ast.Tuple) and node.elts:
+            node = ast.copy_location(ast.List(elts=node.elts, ctx=ast.Load()), node)
+        it = self._lower_expr(node, cur_init)
+        if (
+            isinstance(it.ty, TupleType)
+            and len(set(it.ty.elems)) == 1
+            and place_root(it) is not None
+            and not any(isinstance(n, (CallExpr, MethodCallExpr)) for n in walk(it))
+        ):
+            elem = it.ty.elems[0]
+            items = tuple(
+                IndexExpr(it, ConstExpr(i, Type.INT), elem) for i in range(len(it.ty.elems))
+            )
+            return ListLitExpr(elements=items, ty=ListType(elem))
+        return it
+
+    def _lower_iterable(self, node: ast.expr, cur_init: set[str]) -> Expr:
+        """Lower any supported iterable to a list-typed expression."""
+        it = self._lower_sequence(node, cur_init)
+        if isinstance(it.ty, ListType):
+            return it
+        if it.ty == Type.STR:
+            return CallExpr("list", (it,), ListType(Type.STR), is_builtin=True)
+        if isinstance(it.ty, SetType):
+            return CallExpr("list", (it,), ListType(it.ty.elem), is_builtin=True)
+        if isinstance(it.ty, DictType):
+            return CallExpr("list", (it,), ListType(it.ty.key), is_builtin=True)
+        raise self._err(node, f"Cannot iterate over '{it.ty}'")
+
+    def _as_int(self, expr: Expr) -> Expr:
+        """bool operands take part in arithmetic as 0 and 1."""
+        if expr.ty == Type.BOOL:
+            return CallExpr("int", (expr,), Type.INT, is_builtin=True)
+        return expr
 
     def _lower_expr(
         self,
@@ -215,6 +330,8 @@ class _ExprsMixin:
             if not node.elts:
                 if isinstance(expected_ty, ListType):
                     return ListLitExpr(elements=(), ty=expected_ty)
+                if self.infer_empty:
+                    return ListLitExpr(elements=(), ty=ListType(Type.UNKNOWN))
                 raise self._err(
                     node,
                     "Empty list literal '[]' requires an explicit type annotation",
@@ -260,6 +377,8 @@ class _ExprsMixin:
             if not node.keys:
                 if isinstance(expected_ty, DictType):
                     return DictLitExpr(keys=(), values=(), ty=expected_ty)
+                if self.infer_empty:
+                    return DictLitExpr(keys=(), values=(), ty=DictType(Type.UNKNOWN, Type.UNKNOWN))
                 raise self._err(
                     node,
                     "Empty dict literal '{}' requires an explicit type annotation",
@@ -315,33 +434,9 @@ class _ExprsMixin:
                     parts.append(v.value)
                 elif isinstance(v, ast.FormattedValue):
                     expr_ir = self._lower_expr(v.value, cur_init)
-                    if expr_ir.ty not in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
-                        raise self._err(
-                            v.value,
-                            f"f-string formatting of '{expr_ir.ty}' is not supported",
-                            hint="Format int, float, bool, or str values",
-                        )
-                    is_repr = v.conversion == ord("r")
                     if v.conversion not in (-1, ord("r"), ord("s")):
                         raise self._err(v, "Unsupported f-string conversion (only !r and !s)")
-                    spec_str = ""
-                    if v.format_spec is not None:
-                        if (
-                            isinstance(v.format_spec, ast.JoinedStr)
-                            and len(v.format_spec.values) == 1
-                            and isinstance(v.format_spec.values[0], ast.Constant)
-                            and isinstance(v.format_spec.values[0].value, str)
-                        ):
-                            spec_str = v.format_spec.values[0].value
-                        else:
-                            raise self._err(v.format_spec, "Dynamic f-string specs not supported")
-                    rust_fmt = translate_format_spec(spec_str, expr_ir.ty)
-                    if rust_fmt is None:
-                        raise self._err(
-                            v,
-                            f"Unsupported f-string format spec '{spec_str}' for '{expr_ir.ty}'",
-                        )
-                    parts.append(FStringPart(expr=expr_ir, rust_fmt=rust_fmt, is_repr=is_repr))
+                    parts.append(self._lower_format(expr_ir, v, cur_init))
                 else:
                     raise self._err(v, "Unsupported f-string component")
             return FStringExpr(parts=tuple(parts), ty=Type.STR)
@@ -388,15 +483,25 @@ class _ExprsMixin:
             if op_type not in BINOP_MAP:
                 raise self._err(node, f"Unsupported binary operator '{op_type.__name__}'")
             op = BINOP_MAP[op_type]
-            left = self._lower_expr(node.left, cur_init)
-            right = self._lower_expr(node.right, cur_init)
+            left = self._lower_expr(node.left, cur_init, expected_ty=_list_or_none(expected_ty))
+            right = self._lower_expr(node.right, cur_init, expected_ty=_list_or_none(left.ty))
+            bitwise = op in (BinOpKind.BIT_AND, BinOpKind.BIT_OR, BinOpKind.BIT_XOR)
+            if bitwise and left.ty == right.ty == Type.BOOL:
+                return BinOpExpr(op=op, left=left, right=right, ty=Type.BOOL)
+            left, right = self._as_int(left), self._as_int(right)
+            if op == BinOpKind.MULT and any(
+                isinstance(e.ty, ListType) and is_mutable(e.ty.elem) for e in (left, right)
+            ):
+                raise self._err(
+                    node,
+                    "Repeating a list of mutable values makes every copy the same object",
+                    hint="Use a comprehension, e.g. [[0] * m for _ in range(n)]",
+                )
             result_ty = self._check_binop_types(op, left.ty, right.ty, node)
             return BinOpExpr(op=op, left=left, right=right, ty=result_ty)
 
         if isinstance(node, ast.BoolOp):
-            op = BoolOpKind.AND if isinstance(node.op, ast.And) else BoolOpKind.OR
-            values = tuple(self._lower_bool_condition(v, cur_init) for v in node.values)
-            return BoolOpExpr(op=op, values=values, ty=Type.BOOL)
+            return self._lower_value_bool_op(node, cur_init, expected_ty)
 
         if isinstance(node, ast.Compare):
             # Special-case `x is None` / `x is not None` so narrowed Optional vars work cleanly.
@@ -432,7 +537,24 @@ class _ExprsMixin:
                         node, f"Unsupported comparison operator '{type(raw_op).__name__}'"
                     )
                 cmp_op = CMPOP_MAP[type(raw_op)]
+                if cmp_op in (CmpOpKind.IN, CmpOpKind.NOT_IN) and isinstance(raw_comp, ast.Tuple):
+                    # Membership in a literal tuple is membership in the same list.
+                    as_list = ast.List(elts=raw_comp.elts, ctx=ast.Load())
+                    raw_comp = ast.copy_location(as_list, raw_comp)
                 comp = self._lower_expr(raw_comp, cur_init)
+                if cmp_op in (CmpOpKind.IN, CmpOpKind.NOT_IN) and has_unknown(comp.ty):
+                    # `x in seen` tells what an unannotated empty `seen` will hold.
+                    if isinstance(comp.ty, DictType):
+                        self._refine(raw_comp, DictType(prev_ty, Type.UNKNOWN))
+                    elif isinstance(comp.ty, SetType):
+                        self._refine(raw_comp, SetType(prev_ty))
+                    elif isinstance(comp.ty, ListType):
+                        self._refine(raw_comp, ListType(prev_ty))
+                if Type.BOOL in (prev_ty, comp.ty) and prev_ty != comp.ty:
+                    if prev_ty == Type.BOOL and comp.ty.is_numeric and not ops:
+                        left, prev_ty = self._as_int(left), Type.INT
+                    elif prev_ty.is_numeric:
+                        comp = self._as_int(comp)
                 self._check_cmp_types(cmp_op, prev_ty, comp.ty, node)
                 ops.append(cmp_op)
                 comps.append(comp)
@@ -441,8 +563,17 @@ class _ExprsMixin:
 
         if isinstance(node, ast.IfExp):
             test = self._lower_bool_condition(node.test, cur_init)
+            when_true, when_false = self._none_facts(node.test)
+            saved = dict(self.narrowed)
+            self._narrow_non_none(when_true)
             body = self._lower_expr(node.body, cur_init, expected_ty=expected_ty)
+            self.narrowed = dict(saved)
+            self._narrow_non_none(when_false)
             orelse = self._lower_expr(node.orelse, cur_init, expected_ty=expected_ty)
+            self.narrowed = saved
+            if expected_ty is not None and body.ty != orelse.ty and expected_ty != Type.VOID:
+                body = self._coerce_assign(body, expected_ty, node.body)
+                orelse = self._coerce_assign(orelse, expected_ty, node.orelse)
             if body.ty == orelse.ty:
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=body.ty)
             if body.ty.is_numeric and orelse.ty.is_numeric:
@@ -463,8 +594,63 @@ class _ExprsMixin:
             ),
         )
 
+    def _lower_format(
+        self, value: Expr, node: ast.FormattedValue, cur_init: set[str]
+    ) -> FStringPart:
+        """Lower `{value!conv:spec}`; the spec may itself contain replacement fields."""
+        self._require_printable(value.ty, node.value)
+        is_repr = node.conversion == ord("r")
+        shown_ty = Type.STR if node.conversion != -1 else value.ty
+        if node.conversion == ord("s") and value.ty != Type.STR:
+            value = CallExpr("str", (value,), Type.STR, is_builtin=True)
+        spec_node = node.format_spec
+        if spec_node is None:
+            return FStringPart(expr=value, is_repr=is_repr)
+        assert isinstance(spec_node, ast.JoinedStr)
+        if all(isinstance(v, ast.Constant) for v in spec_node.values):
+            text = "".join(str(v.value) for v in spec_node.values if isinstance(v, ast.Constant))
+            if not text:
+                return FStringPart(expr=value, is_repr=is_repr)
+            problem = format_spec_error(text, shown_ty)
+            if problem is not None:
+                raise self._err(
+                    node, f"Unsupported f-string format spec '{text}' for '{shown_ty}': {problem}"
+                )
+            return FStringPart(expr=value, spec=ConstExpr(text, Type.STR), is_repr=is_repr)
+        if shown_ty not in (Type.INT, Type.FLOAT, Type.STR):
+            raise self._err(node, f"Dynamic format spec on '{shown_ty}' is not supported")
+        return FStringPart(expr=value, spec=self._lower_expr(spec_node, cur_init), is_repr=is_repr)
+
+    def _require_printable(self, ty: PyrsType, node: ast.AST) -> None:
+        """Reject values whose str()/repr() py-rs cannot reproduce exactly."""
+        if ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
+            return
+        if isinstance(ty, ListType):
+            return self._require_printable(ty.elem, node)
+        if isinstance(ty, OptionalType):
+            return self._require_printable(ty.inner, node)
+        if isinstance(ty, DictType):
+            self._require_printable(ty.key, node)
+            return self._require_printable(ty.value, node)
+        if isinstance(ty, TupleType) and len(ty.elems) <= 8:
+            for e in ty.elems:
+                self._require_printable(e, node)
+            return
+        raise self._err(
+            node,
+            f"Converting '{ty}' to text is not supported",
+            hint="Format int, float, bool, str, or lists, tuples and dicts of them",
+        )
+
     def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> IndexExpr | SliceExpr:
         container = self._lower_expr(node.value, cur_init)
+        arity = getattr(node.value, "pyrs_arity", None)
+        if arity is not None and (
+            not isinstance(container.ty, TupleType) or len(container.ty.elems) != arity
+        ):
+            raise self._err(
+                node.value, f"Cannot unpack '{container.ty}' into {arity} variables here"
+            )
 
         # Slicing: xs[start:stop:step] or s[start:stop:step]
         if isinstance(node.slice, ast.Slice):
@@ -506,6 +692,8 @@ class _ExprsMixin:
 
         if isinstance(container.ty, DictType):
             idx = self._lower_expr(node.slice, cur_init, expected_ty=container.ty.key)
+            if container.ty.key == Type.UNKNOWN:
+                self._refine(node.value, DictType(idx.ty, Type.UNKNOWN))
             idx = self._coerce_assign(idx, container.ty.key, node.slice)
             return IndexExpr(value=container, index=idx, ty=container.ty.value)
 
@@ -568,11 +756,14 @@ class _ExprsMixin:
                 if a.ty != Type.INT:
                     raise self._err(iter_node.args[idx], "range() arguments must be 'int'")
             return CallExpr("__range", r_args, ListType(Type.INT), is_builtin=True), Type.INT
-        it = self._lower_expr(iter_node, cur_init)
+        it = self._lower_sequence(iter_node, cur_init)
         if isinstance(it.ty, (ListType, SetType)):
             return it, it.ty.elem
         if isinstance(it.ty, DictType):
             return it, it.ty.key
+        if it.ty == Type.STR:
+            chars = CallExpr("list", (it,), ListType(Type.STR), is_builtin=True)
+            return chars, Type.STR
         raise self._err(iter_node, f"Cannot iterate over '{it.ty}' in comprehension")
 
     def _lower_seq_comp(
@@ -594,6 +785,7 @@ class _ExprsMixin:
         it_expr, elem_ty = self._lower_comp_iterable(gen.iter, cur_init)
 
         prev_ty = self.var_types.get(target)
+        prev_narrowed = self.narrowed.pop(target, None)
         self.var_types[target] = elem_ty
         comp_init = cur_init | {target}
         try:
@@ -609,6 +801,8 @@ class _ExprsMixin:
                 self.var_types.pop(target, None)
             else:
                 self.var_types[target] = prev_ty
+            if prev_narrowed is not None:
+                self.narrowed[target] = prev_narrowed
 
         if isinstance(node, ast.SetComp):
             if not elt_ir.ty.is_hashable:
@@ -719,6 +913,15 @@ class _ExprsMixin:
     def _coerce_assign(self, val: Expr, target_ty: PyrsType, node: ast.AST) -> Expr:
         if val.ty == target_ty:
             return val
+        if isinstance(val, VarExpr) and has_unknown(val.ty):
+            self._refine(ast.Name(id=val.name, ctx=ast.Load()), target_ty)
+        if isinstance(val.ty, (ListType, DictType, SetType)) and has_unknown(val.ty):
+            if isinstance(val, ListLitExpr) and isinstance(target_ty, ListType):
+                return replace(val, ty=target_ty)
+            if isinstance(val, DictLitExpr) and isinstance(target_ty, DictType):
+                return replace(val, ty=target_ty)
+            if isinstance(val, SetLitExpr) and isinstance(target_ty, SetType):
+                return replace(val, ty=target_ty)
         if target_ty == Type.FLOAT and val.ty == Type.INT:
             return CallExpr("float", (val,), Type.FLOAT, is_builtin=True)
         if isinstance(target_ty, UnionType):
@@ -846,7 +1049,7 @@ class _ExprsMixin:
         if left == right and isinstance(
             left, (ListType, TupleType, DictType, SetType, OptionalType, UnionType)
         ):
-            if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ):
+            if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ) or is_orderable(left):
                 return
             raise self._err(node, f"Ordered comparison '{op.value}' on '{left}' is not supported")
         raise self._err(

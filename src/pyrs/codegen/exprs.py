@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
+from typing import TypeGuard
+
 from pyrs.codegen.helpers import (
     _rust_float_literal,
     _rust_ident,
+    _rust_str,
     _rust_string_literal,
     _strip_outer_parens,
 )
@@ -28,7 +32,6 @@ from pyrs.ir import (
     Expr,
     FieldAccessExpr,
     FStringExpr,
-    FStringPart,
     GenReduceExpr,
     IfExpExpr,
     IndexExpr,
@@ -61,6 +64,27 @@ from pyrs.ir import (
     UnwrapOptExpr,
     VarExpr,
 )
+
+_MIRRORED_CMP = {
+    CmpOpKind.LT: CmpOpKind.GT,
+    CmpOpKind.LT_E: CmpOpKind.GT_E,
+    CmpOpKind.GT: CmpOpKind.LT,
+    CmpOpKind.GT_E: CmpOpKind.LT_E,
+}
+
+# Integer literals this short convert to f64 exactly.
+_SMALL_INT_LITERAL = re.compile(r"-?\d{1,15}_i64")
+
+
+def _is_char_list(expr: Expr) -> TypeGuard[CallExpr]:
+    """`list(some_str)`, which loops can walk without building the list."""
+    return (
+        isinstance(expr, CallExpr)
+        and expr.is_builtin
+        and expr.func_name == "list"
+        and len(expr.args) == 1
+        and expr.args[0].ty == Type.STR
+    )
 
 
 class _ExprsMixin:
@@ -111,10 +135,11 @@ class _ExprsMixin:
             self._register_type(expr.value.ty)
             ref_v = self._emit_ref_expr(expr.value, checked=checked)
             ret = "*__v" if expr.ty.is_copy else "__v.clone()"
+            bail = self._bail('CoreError::Type("unexpected union member".to_string())')
             return (
-                f"match &*({ref_v}) {{ "
+                f"(match &*({ref_v}) {{ "
                 f"{expr.value.ty.enum_name}::{expr.variant_name}(__v) => {ret}, "
-                "_ => unreachable!() }"
+                f"_ => {bail} }})"
             )
 
         if isinstance(expr, IsInstanceExpr):
@@ -133,9 +158,12 @@ class _ExprsMixin:
 
         if isinstance(expr, UnwrapOptExpr):
             ref_v = self._emit_ref_expr(expr.value, checked=checked)
-            if expr.ty.is_copy:
-                return f"(*({ref_v}).as_ref().unwrap())"
-            return f"({ref_v}).as_ref().unwrap().clone()"
+            # Narrowing can be invalidated by a later assignment; CPython raises TypeError then.
+            inner = self._prop(
+                f"({ref_v}).as_ref()"
+                '.ok_or_else(|| CoreError::Type("unexpected None value".to_string()))'
+            )
+            return f"(*({inner}))" if expr.ty.is_copy else f"({inner}).clone()"
 
         if isinstance(expr, SetLitExpr):
             if not expr.elements:
@@ -147,37 +175,7 @@ class _ExprsMixin:
             return f"{{ let mut {tmp} = std::collections::HashSet::new(); {inserts}; {tmp} }}"
 
         if isinstance(expr, FStringExpr):
-            fmt_pieces: list[str] = []
-            arg_pieces: list[str] = []
-            for part in expr.parts:
-                if isinstance(part, str):
-                    esc = (
-                        part.replace("\\", "\\\\")
-                        .replace('"', '\\"')
-                        .replace("\n", "\\n")
-                        .replace("\r", "\\r")
-                        .replace("\t", "\\t")
-                        .replace("{", "{{")
-                        .replace("}", "}}")
-                    )
-                    fmt_pieces.append(esc)
-                elif isinstance(part, FStringPart):
-                    fmt_pieces.append(f"{{{part.rust_fmt}}}")
-                    val_code = self._emit_expr(part.expr, checked=checked)
-                    if part.is_repr and part.expr.ty == Type.STR:
-                        helper = self._use_helper("py_str_repr")
-                        arg_pieces.append(f"{helper}(&({val_code}))")
-                    elif part.expr.ty == Type.BOOL and not part.rust_fmt:
-                        arg_pieces.append(f'(if {val_code} {{ "True" }} else {{ "False" }})')
-                    elif part.expr.ty == Type.FLOAT and not part.rust_fmt:
-                        helper = self._use_helper("py_float_str")
-                        arg_pieces.append(f"{helper}({val_code})")
-                    else:
-                        arg_pieces.append(val_code)
-            fmt_str = "".join(fmt_pieces)
-            if not arg_pieces:
-                return f'"{fmt_str}".to_string()'
-            return f'format!("{fmt_str}", {", ".join(arg_pieces)})'
+            return self._emit_fstring(expr, checked=checked)
 
         if isinstance(expr, ListCompExpr):
             return self._emit_seq_comp(expr, checked=checked)
@@ -305,7 +303,7 @@ class _ExprsMixin:
 
         if isinstance(expr, DictLitExpr):
             if not expr.keys:
-                return "std::collections::HashMap::new()"
+                return "indexmap::IndexMap::new()"
             tmp = self._next_tmp("dict")
             insert_parts = [
                 f"{tmp}.insert({self._emit_expr(k, checked=checked)}, "
@@ -313,7 +311,7 @@ class _ExprsMixin:
                 for k, v in zip(expr.keys, expr.values, strict=True)
             ]
             inserts = "; ".join(insert_parts)
-            return f"{{ let mut {tmp} = std::collections::HashMap::new(); {inserts}; {tmp} }}"
+            return f"{{ let mut {tmp} = indexmap::IndexMap::new(); {inserts}; {tmp} }}"
 
         if isinstance(expr, IndexExpr):
             if isinstance(expr.value.ty, ListType):
@@ -322,12 +320,9 @@ class _ExprsMixin:
                 idx = self._emit_expr(expr.index, checked=checked)
                 return self._prop(f"{helper}({ref_val}, {idx})")
             if isinstance(expr.value.ty, DictType):
-                self._uses_key_error = True
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
-                k = self._emit_ref_expr(expr.index, checked=checked)
-                return self._prop(
-                    f"({ref_val}).get({k}).cloned()"
-                    '.ok_or_else(|| CoreError::Key("key not found".to_string()))'
+                return self._emit_dict_lookup(
+                    f"({ref_val}).get(__PYRS_KEY__).cloned()", expr.index, checked=checked
                 )
             if isinstance(expr.value.ty, TupleType):
                 assert isinstance(expr.index, ConstExpr) and isinstance(expr.index.value, int)
@@ -395,7 +390,9 @@ class _ExprsMixin:
             return {
                 "pi": "std::f64::consts::PI",
                 "e": "std::f64::consts::E",
+                "tau": "std::f64::consts::TAU",
                 "inf": "f64::INFINITY",
+                "nan": "f64::NAN",
             }[expr.name]
 
         if isinstance(expr, MathCallExpr):
@@ -444,6 +441,65 @@ class _ExprsMixin:
 
         raise AssertionError(f"Unhandled expression node: {expr!r}")
 
+    def _emit_dict_lookup(self, lookup: str, key: Expr, *, checked: bool) -> str:
+        """Run `lookup` (an `Option` expression using `__PYRS_KEY__`) or raise KeyError(key)."""
+        if isinstance(key, VarExpr):
+            ref = self._emit_ref_expr(key, checked=checked)
+            err = self._key_error(key, checked=checked)
+            return self._prop(f"{lookup.replace('__PYRS_KEY__', ref)}.ok_or_else(|| {err})")
+        # Evaluate a computed key exactly once.
+        tmp = self._next_tmp("key")
+        val = self._emit_expr(key, checked=checked)
+        with self._shadowing(tmp):
+            err = self._key_error(VarExpr(tmp, key.ty), checked=checked)
+        found = f"{lookup.replace('__PYRS_KEY__', f'&{tmp}')}.ok_or_else(|| {err})"
+        return f"{{ let {tmp} = {val}; {self._prop(found)} }}"
+
+    def _emit_str_of(self, expr: Expr, *, checked: bool, is_repr: bool = False) -> str:
+        """`str(expr)` or `repr(expr)` as an owned Rust String."""
+        if expr.ty == Type.STR and not is_repr:
+            return self._emit_expr(expr, checked=checked)
+        if expr.ty == Type.STR:
+            ref = self._emit_ref_expr(expr, checked=checked)
+            return f"{self._use_helper('py_str_repr')}({ref})"
+        code = self._emit_expr(expr, checked=checked) if expr.ty.is_copy else ""
+        if expr.ty == Type.INT:
+            return f"({code}).to_string()"
+        if expr.ty == Type.FLOAT:
+            return f"{self._use_helper('py_float_str')}({code})"
+        if expr.ty == Type.BOOL:
+            return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
+        self._use_helper("PyRepr")
+        return f"PyRepr::py_repr({self._emit_ref_expr(expr, checked=checked)})"
+
+    def _emit_fstring(self, expr: FStringExpr, *, checked: bool) -> str:
+        if all(isinstance(part, str) for part in expr.parts):
+            return _rust_string_literal("".join(p for p in expr.parts if isinstance(p, str)))
+        template: list[str] = []
+        args: list[str] = []
+        for part in expr.parts:
+            if isinstance(part, str):
+                template.append(part.replace("{", "{{").replace("}", "}}"))
+                continue
+            template.append("{}")
+            if part.spec is None:
+                args.append(self._emit_str_of(part.expr, checked=checked, is_repr=part.is_repr))
+                continue
+            spec = self._emit_ref_expr(part.spec, checked=checked)
+            if part.is_repr or part.expr.ty == Type.STR:
+                text = self._emit_str_of(part.expr, checked=checked, is_repr=part.is_repr)
+                call = f"{self._use_helper('py_format_str')}(&({text}), {spec})"
+            elif part.expr.ty == Type.FLOAT:
+                val = self._emit_expr(part.expr, checked=checked)
+                call = f"{self._use_helper('py_format_f64')}({val}, {spec})"
+            else:
+                val = self._emit_expr(part.expr, checked=checked)
+                if part.expr.ty == Type.BOOL:
+                    val = f"i64::from({val})"
+                call = f"{self._use_helper('py_format_i64')}({val}, {spec})"
+            args.append(self._prop(call))
+        return f"format!({_rust_str(''.join(template))}, {', '.join(args)})"
+
     def _emit_binop(self, expr: BinOpExpr, *, checked: bool) -> str:
         op = expr.op
         if isinstance(expr.ty, DictType) and op == BinOpKind.BIT_OR:
@@ -491,9 +547,9 @@ class _ExprsMixin:
                     ".collect::<std::collections::HashSet<_>>()"
                 )
         if expr.ty == Type.STR and op == BinOpKind.ADD:
-            l_code = self._emit_expr(expr.left, checked=checked)
-            r_code = self._emit_expr(expr.right, checked=checked)
-            return f'format!("{{}}{{}}", {l_code}, {r_code})'
+            l_ref = self._emit_ref_expr(expr.left, checked=checked)
+            r_ref = self._emit_ref_expr(expr.right, checked=checked)
+            return f'format!("{{}}{{}}", {l_ref}, {r_ref})'
         if expr.ty == Type.STR and op == BinOpKind.MULT:
             helper = self._use_helper("py_str_repeat")
             if expr.left.ty == Type.STR:
@@ -503,6 +559,11 @@ class _ExprsMixin:
                 n_c = self._emit_expr(expr.left, checked=checked)
                 s_ref = self._emit_ref_expr(expr.right, checked=checked)
             return f"{helper}({s_ref}, {n_c})"
+
+        if op == BinOpKind.DIV and expr.left.ty == Type.INT and expr.right.ty == Type.INT:
+            l_code = _strip_outer_parens(self._emit_expr(expr.left, checked=checked))
+            r_code = _strip_outer_parens(self._emit_expr(expr.right, checked=checked))
+            return self._prop(f"{self._use_helper('py_div_i64')}({l_code}, {r_code})")
 
         if expr.ty == Type.FLOAT:
             l_code = self._as_float(expr.left, checked=checked)
@@ -517,7 +578,7 @@ class _ExprsMixin:
             if op == BinOpKind.MOD:
                 return self._prop(f"{self._use_helper('py_mod_f64')}({l_code}, {r_code})")
             if op == BinOpKind.POW:
-                return f"({l_code}).powf({r_code})"
+                return self._prop(f"{self._use_helper('py_pow_f64')}({l_code}, {r_code})")
             return f"({l_code} {op.value} {r_code})"
 
         l_code = self._emit_expr(expr.left, checked=checked)
@@ -574,11 +635,33 @@ class _ExprsMixin:
             if isinstance(right_ty, DictType):
                 return f"({neg}({right_code}).contains_key({left_code}))"
 
+        if left_ty == Type.FLOAT and right_ty == Type.INT:
+            left_code, right_code = right_code, left_code
+            left_ty, right_ty = right_ty, left_ty
+            op = _MIRRORED_CMP.get(op, op)
         if left_ty == Type.INT and right_ty == Type.FLOAT:
-            left_code = f"({left_code} as f64)"
-        elif left_ty == Type.FLOAT and right_ty == Type.INT:
-            right_code = f"({right_code} as f64)"
+            if _SMALL_INT_LITERAL.fullmatch(left_code):
+                return f"({left_code} as f64 {op.value} {right_code})"
+            helper = self._use_helper("py_cmp_i64_f64")
+            cmp = f"{helper}({left_code}, {right_code})"
+            if op == CmpOpKind.EQ:
+                return f"({cmp} == Some(std::cmp::Ordering::Equal))"
+            if op == CmpOpKind.NOT_EQ:
+                return f"({cmp} != Some(std::cmp::Ordering::Equal))"
+            method = {
+                CmpOpKind.LT: "is_lt",
+                CmpOpKind.LT_E: "is_le",
+                CmpOpKind.GT: "is_gt",
+                CmpOpKind.GT_E: "is_ge",
+            }[op]
+            return f"{cmp}.is_some_and(std::cmp::Ordering::{method})"
         return f"({left_code} {op.value} {right_code})"
+
+    def _emit_str_view(self, expr: Expr, *, checked: bool) -> str:
+        if isinstance(expr, ConstExpr):
+            assert isinstance(expr.value, str)
+            return _rust_str(expr.value)
+        return f"({self._emit_ref_expr(expr, checked=checked)}).as_str()"
 
     def _emit_compare(self, expr: CompareExpr, *, checked: bool) -> str:
         if len(expr.ops) == 1:
@@ -601,6 +684,11 @@ class _ExprsMixin:
                 return self._emit_compare_pair(
                     op, l_code, expr.left.ty, r_code, expr.comparators[0].ty
                 )
+            if expr.left.ty == Type.STR and expr.comparators[0].ty == Type.STR:
+                # Compare as &str so that literals do not allocate.
+                l_code = self._emit_str_view(expr.left, checked=checked)
+                r_code = self._emit_str_view(expr.comparators[0], checked=checked)
+                return f"({l_code} {op.value} {r_code})"
             if not expr.left.ty.is_copy or not expr.comparators[0].ty.is_copy:
                 l_code = self._emit_ref_expr(expr.left, checked=checked)
                 r_code = self._emit_ref_expr(expr.comparators[0], checked=checked)
@@ -656,7 +744,12 @@ class _ExprsMixin:
             s1 = self._emit_expr(r_args[1], checked=checked)
             s2 = self._emit_expr(r_args[2], checked=checked)
             return self._prop(f"PyRange::new({s0}, {s1}, {s2})")
+        if _is_char_list(iterable):
+            ref = self._emit_ref_expr(iterable.args[0], checked=checked)
+            return f"({ref}).chars().map(|__c| __c.to_string())"
         it_ref = self._emit_ref_expr(iterable, checked=checked)
+        if iterable.ty == Type.STR:
+            return f"({it_ref}).chars().map(|__c| __c.to_string())"
         if isinstance(iterable.ty, (ListType, SetType)):
             return f"({it_ref}).iter().cloned()"
         if isinstance(iterable.ty, DictType):
@@ -667,15 +760,20 @@ class _ExprsMixin:
         out_tmp = self._next_tmp("comp")
         target = _rust_ident(expr.target)
         src = self._emit_comp_iter_source(expr.iterable, checked=checked)
-        elt_code = self._emit_expr(expr.elt, checked=checked)
+        with self._shadowing(expr.target):
+            elt_code = self._emit_expr(expr.elt, checked=checked)
+            cond_code = (
+                _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+                if expr.cond is not None
+                else None
+            )
         if isinstance(expr, ListCompExpr):
             init = f"let mut {out_tmp}: {expr.ty.rust_type()} = Vec::new();"
             push = f"{out_tmp}.push({elt_code});"
         else:
             init = f"let mut {out_tmp}: {expr.ty.rust_type()} = std::collections::HashSet::new();"
             push = f"{out_tmp}.insert({elt_code});"
-        if expr.cond is not None:
-            cond_code = _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+        if cond_code is not None:
             body = f"if {cond_code} {{ {push} }}"
         else:
             body = push
@@ -683,12 +781,17 @@ class _ExprsMixin:
 
     def _emit_dict_comp(self, expr: DictCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("dcomp")
-        init = f"let mut {out_tmp}: {expr.ty.rust_type()} = std::collections::HashMap::new();"
-        k_code = self._emit_expr(expr.key_expr, checked=checked)
-        v_code = self._emit_expr(expr.val_expr, checked=checked)
+        init = f"let mut {out_tmp}: {expr.ty.rust_type()} = indexmap::IndexMap::new();"
+        with self._shadowing(expr.key_target, expr.val_target or expr.key_target):
+            k_code = self._emit_expr(expr.key_expr, checked=checked)
+            v_code = self._emit_expr(expr.val_expr, checked=checked)
+            cond_code = (
+                _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+                if expr.cond is not None
+                else None
+            )
         ins = f"{out_tmp}.insert({k_code}, {v_code});"
-        if expr.cond is not None:
-            cond_code = _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+        if cond_code is not None:
             body = f"if {cond_code} {{ {ins} }}"
         else:
             body = ins

@@ -2,8 +2,34 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, fields, is_dataclass
 from enum import StrEnum
+
+# Type names that generated Rust code relies on; user classes may not shadow them.
+RUST_TYPE_NAMES = frozenset(
+    {
+        "Vec", "String", "Option", "Some", "None", "Ok", "Err", "Box", "Result", "CoreError",
+        "Clone", "Copy", "Debug", "Default", "Drop", "Eq", "Ord", "PartialEq", "PartialOrd",
+        "Fn", "FnMut", "FnOnce", "From", "Into", "Iterator", "IntoIterator", "Extend", "Send",
+        "Sync", "Sized", "ToString", "ToOwned", "AsRef", "AsMut", "TryFrom", "TryInto",
+        "FormatSpec", "Python", "Bound", "Py", "PyRepr", "PyRange", "PyFloatSum",
+    }
+)  # fmt: skip
+
+_PYO3_SUFFIXES = frozenset(
+    {
+        "Any", "Err", "Result", "Module", "Ref", "RefMut", "Repr", "Range", "FloatSum", "List",
+        "Dict", "Set", "Tuple", "String", "Bool", "Int", "Float", "Bytes", "Object", "Type",
+        "Exception",
+    }
+)  # fmt: skip
+
+
+def py_class_ident(name: str) -> str:
+    """Rust name of the `#[pyclass]` wrapper for a user class."""
+    clash = name in _PYO3_SUFFIXES or name.endswith("Error") or name.startswith("ReadonlyArray")
+    return f"Py{name}_" if clash else f"Py{name}"
 
 
 class ParamMode(StrEnum):
@@ -18,6 +44,7 @@ class Type(StrEnum):
     BOOL = "bool"
     STR = "str"
     VOID = "None"
+    UNKNOWN = "?"  # element type of an empty literal until inference pins it down
 
     def rust_type(self) -> str:
         return {
@@ -26,6 +53,7 @@ class Type(StrEnum):
             Type.BOOL: "bool",
             Type.STR: "String",
             Type.VOID: "()",
+            Type.UNKNOWN: "_",
         }[self]
 
     @property
@@ -38,7 +66,7 @@ class Type(StrEnum):
 
     @property
     def is_hashable(self) -> bool:
-        return self in (Type.INT, Type.BOOL, Type.STR)
+        return self in (Type.INT, Type.BOOL, Type.STR, Type.UNKNOWN)
 
     @property
     def is_move_type(self) -> bool:
@@ -107,13 +135,13 @@ class TupleType:
 
 @dataclass(frozen=True)
 class DictType:
-    """Typed Python dict lowered to Rust `std::collections::HashMap<K, V>`."""
+    """Typed Python dict lowered to an insertion-ordered `indexmap::IndexMap<K, V>`."""
 
     key: PyrsType
     value: PyrsType
 
     def rust_type(self) -> str:
-        return f"std::collections::HashMap<{self.key.rust_type()}, {self.value.rust_type()}>"
+        return f"indexmap::IndexMap<{self.key.rust_type()}, {self.value.rust_type()}>"
 
     @property
     def is_numeric(self) -> bool:
@@ -201,7 +229,7 @@ class ClassType:
     frozen: bool = False
 
     def rust_type(self) -> str:
-        return self.name
+        return f"{self.name}_" if self.name in RUST_TYPE_NAMES else self.name
 
     @property
     def is_numeric(self) -> bool:
@@ -535,7 +563,7 @@ class UnwrapOptExpr:
 @dataclass(frozen=True)
 class FStringPart:
     expr: Expr
-    rust_fmt: str  # e.g. "", ":.3", ":>10", etc.
+    spec: Expr | None = None  # str expression holding the format spec, if any
     is_repr: bool = False
 
 
@@ -580,11 +608,14 @@ class DictCompExpr:
 
 @dataclass(frozen=True)
 class SortedCallExpr:
+    """`sorted(xs, key=..., reverse=...)`, or `min`/`max` with a key when `pick` is set."""
+
     iterable: Expr
     reverse: Expr | None
     key_param: str | None
     key_body: Expr | None
-    ty: ListType
+    ty: PyrsType
+    pick: str | None = None  # None | "min" | "max"
 
 
 @dataclass(frozen=True)
@@ -760,6 +791,14 @@ class IndexAssignStmt:
 
 
 @dataclass(frozen=True)
+class PlaceAssignStmt:
+    """Assignment through a nested place: `g[i][j] = v`, `self.xs[i] = v`, `d[k].f = v`."""
+
+    place: IndexExpr | FieldAccessExpr
+    value: Expr
+
+
+@dataclass(frozen=True)
 class TupleUnpackStmt:
     targets: tuple[str, ...]
     target_tys: tuple[PyrsType, ...]
@@ -859,6 +898,7 @@ class AssertStmt:
 class RaiseStmt:
     exc_name: str | None  # None means bare `raise`
     message: Expr | None = None
+    message_repr: bool = False  # `message` is already the repr of a non-str KeyError key
     lineno: int | None = field(default=None, compare=False)
 
 
@@ -915,6 +955,7 @@ Stmt = (
     | FieldAssignStmt
     | IndexFieldAssignStmt
     | IndexAssignStmt
+    | PlaceAssignStmt
     | DelSubscriptStmt
     | TupleUnpackStmt
     | AugAssignStmt
@@ -945,6 +986,8 @@ class ParamIR:
     ty: PyrsType
     is_mut: bool = False
     mode: ParamMode = ParamMode.OWNED
+    default: Expr | None = None
+    kind: str = "normal"  # "posonly" | "normal" | "kwonly"
 
 
 @dataclass(frozen=True)
@@ -1009,3 +1052,216 @@ class ModuleIR:
     classes: tuple[ClassIR, ...] = ()
     uses_numpy: bool = False
     source_filename: str | None = None
+
+
+# --- Traversal helpers ---
+
+
+def place_root(expr: Expr) -> str | None:
+    """Variable at the base of an index/field chain such as `g[i].xs[j]`, if there is one."""
+    while isinstance(expr, (IndexExpr, FieldAccessExpr)):
+        if isinstance(expr, FieldAccessExpr):
+            if expr.is_property or expr.is_boxed:
+                return None
+            expr = expr.receiver
+        else:
+            expr = expr.value
+    return expr.name if isinstance(expr, VarExpr) else None
+
+
+def walk(node: object) -> Iterator[object]:
+    """Yield `node` and every IR node nested inside it."""
+    if isinstance(node, tuple):
+        for item in node:
+            yield from walk(item)
+    elif is_dataclass(node) and not isinstance(node, type):
+        yield node
+        for f in fields(node):
+            yield from walk(getattr(node, f.name))
+
+
+def called_functions(body: tuple[Stmt, ...]) -> set[str]:
+    """Names of module functions called anywhere in `body`."""
+    return {n.func_name for n in walk(body) if isinstance(n, CallExpr) and not n.is_builtin}
+
+
+def contains_float(ty: PyrsType) -> bool:
+    """Whether values of `ty` hold floats, which need NaN-aware comparison."""
+    if isinstance(ty, TupleType):
+        return any(contains_float(e) for e in ty.elems)
+    if isinstance(ty, ListType):
+        return contains_float(ty.elem)
+    return ty == Type.FLOAT
+
+
+def is_orderable(ty: PyrsType) -> bool:
+    """Types that `sorted`, `min`, `max` and `<` can order exactly as CPython does."""
+    if isinstance(ty, TupleType):
+        return all(is_orderable(e) for e in ty.elems)
+    if isinstance(ty, ListType):
+        return is_orderable(ty.elem) and not contains_float(ty.elem)
+    return ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR)
+
+
+# Methods that mutate their receiver in place.
+MUTATING_METHODS = frozenset(
+    {
+        "append",
+        "pop",
+        "popitem",
+        "extend",
+        "insert",
+        "sort",
+        "reverse",
+        "clear",
+        "add",
+        "remove",
+        "discard",
+        "update",
+        "setdefault",
+        "setdefault_append",
+        "set_slice",
+        "__swap",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Mutation:
+    """One in-place change found by `find_mutations`."""
+
+    root: str
+    kind: str  # "rebind" | "setitem" | "resize"
+    deep: bool  # True when the change happens inside an element of `root`
+    node: object = field(compare=False)
+
+
+def find_mutations(
+    body: object,
+    *,
+    call_modes: Callable[[CallExpr], tuple[ParamMode, ...]],
+    self_mut: Callable[[str, str], bool],
+) -> Iterator[Mutation]:
+    """Yield every rebinding or in-place mutation of a variable inside `body`."""
+
+    def at(place: Expr, kind: str, node: object) -> Iterator[Mutation]:
+        root = place_root(place)
+        if root is not None:
+            yield Mutation(root, kind, not isinstance(place, VarExpr), node)
+
+    for n in walk(body):
+        if isinstance(n, AssignStmt):
+            yield Mutation(n.target, "rebind", False, n)
+        elif isinstance(n, TupleUnpackStmt):
+            for t in n.targets:
+                yield Mutation(t, "rebind", False, n)
+        elif isinstance(n, AugAssignStmt):
+            kind = "resize" if n.target_ty.is_move_type else "rebind"
+            yield Mutation(n.target, kind, False, n)
+        elif isinstance(n, (IndexAssignStmt, FieldAssignStmt)):
+            yield Mutation(n.target, "setitem", False, n)
+        elif isinstance(n, IndexFieldAssignStmt):
+            yield Mutation(n.target, "setitem", True, n)
+        elif isinstance(n, DelSubscriptStmt):
+            yield Mutation(n.target, "resize", False, n)
+        elif isinstance(n, PlaceAssignStmt):
+            owner = n.place.value if isinstance(n.place, IndexExpr) else n.place.receiver
+            yield from at(owner, "setitem", n)
+        elif isinstance(n, MethodCallExpr):
+            recv_ty = n.receiver.ty
+            mutates = (
+                self_mut(recv_ty.name, n.method)
+                if isinstance(recv_ty, ClassType)
+                else n.method in MUTATING_METHODS
+            )
+            if mutates:
+                kind = "setitem" if n.method in ("sort", "reverse", "__swap") else "resize"
+                yield from at(n.receiver, kind, n)
+        elif isinstance(n, CallExpr) and not n.is_builtin:
+            for arg, mode in zip(n.args, call_modes(n), strict=False):
+                if mode == ParamMode.BORROW_MUT:
+                    root = place_root(arg)
+                    if root is not None:
+                        yield Mutation(root, "call", True, n)
+
+
+@dataclass(frozen=True)
+class IterationChanges:
+    """How a loop body affects the list it iterates over."""
+
+    replaced: bool  # the place may hold a different list afterwards
+    in_place: bool  # the iterated list itself may change
+
+
+def iteration_changes(
+    body: object,
+    place: Expr,
+    *,
+    call_modes: Callable[[CallExpr], tuple[ParamMode, ...]],
+    self_mut: Callable[[str, str], bool],
+) -> IterationChanges:
+    root = place_root(place)
+    replaced = in_place = False
+    if root is None:
+        return IterationChanges(False, False)
+    owner = place.value if isinstance(place, IndexExpr) else getattr(place, "receiver", None)
+    for m in find_mutations(body, call_modes=call_modes, self_mut=self_mut):
+        if m.root != root:
+            continue
+        if isinstance(place, VarExpr):
+            replaced |= m.kind == "rebind"
+            in_place |= m.kind != "rebind"
+        elif m.kind == "rebind":
+            replaced = True
+        elif (
+            isinstance(place, FieldAccessExpr)
+            and isinstance(m.node, FieldAssignStmt)
+            and m.node.field_name != place.field_name
+        ):
+            continue
+        elif m.kind == "call" or not isinstance(owner, VarExpr):
+            replaced = in_place = True
+        elif isinstance(owner.ty, ClassType) and not m.deep and isinstance(m.node, MethodCallExpr):
+            replaced = in_place = True  # a method of the owner may do anything to its fields
+        else:
+            replaced |= not m.deep
+            in_place |= m.deep
+    return IterationChanges(replaced, in_place)
+
+
+def has_unknown(ty: PyrsType) -> bool:
+    if isinstance(ty, (ListType, SetType)):
+        return has_unknown(ty.elem)
+    if isinstance(ty, DictType):
+        return has_unknown(ty.key) or has_unknown(ty.value)
+    if isinstance(ty, OptionalType):
+        return has_unknown(ty.inner)
+    if isinstance(ty, TupleType):
+        return any(has_unknown(e) for e in ty.elems)
+    return ty == Type.UNKNOWN
+
+
+def is_mutable(ty: PyrsType) -> bool:
+    """Whether CPython objects of this type can be changed in place (so aliasing matters)."""
+    if isinstance(ty, TupleType):
+        return any(is_mutable(e) for e in ty.elems)
+    if isinstance(ty, OptionalType):
+        return is_mutable(ty.inner)
+    if isinstance(ty, UnionType):
+        return any(is_mutable(v) for v in ty.variants)
+    if isinstance(ty, ClassType):
+        return not ty.frozen
+    return isinstance(ty, (ListType, DictType, SetType, ArrayType))
+
+
+def element_types(ty: PyrsType) -> tuple[PyrsType, ...]:
+    """Types of the objects directly held by a container."""
+    if isinstance(ty, (ListType, SetType)):
+        return (ty.elem,)
+    if isinstance(ty, DictType):
+        return (ty.key, ty.value)
+    if isinstance(ty, TupleType):
+        return ty.elems
+    if isinstance(ty, OptionalType):
+        return (ty.inner,)
+    return ()

@@ -4,22 +4,94 @@ from __future__ import annotations
 
 from pyrs.codegen.helpers import (
     _rust_ident,
-    _strip_outer_parens,
 )
 from pyrs.ir import (
     ClassType,
     DictType,
-    IndexExpr,
+    Expr,
     ListType,
     MethodCallExpr,
+    NoneExpr,
     SetType,
     Type,
     VarExpr,
+    place_root,
 )
 
 
 class _MethodsMixin:
     """Method call code emission mixin."""
+
+    @staticmethod
+    def _block(prefix: str, code: str) -> str:
+        return f"{{ {prefix}{code} }}" if prefix or code.startswith("let ") else code
+
+    def _hoist_other(self, expr: MethodCallExpr, *, checked: bool) -> tuple[str, str]:
+        """Reference to the argument of extend/update, copied when it is the receiver itself."""
+        other = expr.args[0]
+        if place_root(other) is not None and place_root(other) == place_root(expr.receiver):
+            tmp = self._next_tmp("other")
+            ref = self._emit_ref_expr(other, checked=checked)
+            return f"let {tmp} = (*({ref})).clone(); ", f"&{tmp}"
+        return self._hoist_ref(other, checked=checked)
+
+    def _emit_list_mutation(self, expr: MethodCallExpr, *, checked: bool) -> str:
+        assert isinstance(expr.receiver.ty, ListType)
+        method = expr.method
+        place = self._emit_place_mut(expr.receiver, checked=checked)
+        if method in ("reverse", "clear"):
+            return f"({place}).{method}()"
+        if method == "__swap":
+            pre_a, i = self._hoist(expr.args[0], checked=checked)
+            pre_b, j = self._hoist(expr.args[1], checked=checked)
+            return self._block(
+                pre_a + pre_b,
+                self._prop(f"{self._use_helper('py_list_swap')}({place}, {i}, {j})"),
+            )
+        if method == "append":
+            pre, arg = self._hoist(expr.args[0], checked=checked)
+            if isinstance(expr.receiver, VarExpr):
+                return self._block(pre, f"{_rust_ident(expr.receiver.name)}.push({arg})")
+            return self._block(pre, f"({place}).push({arg})")
+        if method == "extend":
+            pre, other = self._hoist_other(expr, checked=checked)
+            return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
+        if method == "remove":
+            pre, arg = self._hoist_ref(expr.args[0], checked=checked)
+            return self._block(
+                pre, self._prop(f"{self._use_helper('py_list_remove')}({place}, {arg})")
+            )
+        if method == "pop":
+            if not expr.args:
+                return self._prop(f"{self._use_helper('py_list_pop')}({place})")
+            pre, idx = self._hoist(expr.args[0], checked=checked)
+            return self._block(
+                pre, self._prop(f"{self._use_helper('py_list_pop_at')}({place}, {idx})")
+            )
+        if method == "insert":
+            pre_i, idx = self._hoist(expr.args[0], checked=checked)
+            pre_v, val = self._hoist(expr.args[1], checked=checked)
+            return self._block(
+                pre_i + pre_v, f"{self._use_helper('py_list_insert')}({place}, {idx}, {val})"
+            )
+        if method == "set_slice":
+            pre_a, start = self._hoist_bound(expr.args[0], checked=checked)
+            pre_b, stop = self._hoist_bound(expr.args[1], checked=checked)
+            pre_v, val = self._hoist(expr.args[2], checked=checked)
+            helper = self._use_helper("py_list_set_slice")
+            return self._block(pre_v + pre_a + pre_b, f"{helper}({place}, {start}, {stop}, {val})")
+        if method == "sort":
+            rev = expr.args[0] if expr.args else None
+            return self._emit_sort_in_place(
+                f"({place})", expr.receiver.ty.elem, rev, checked=checked
+            )
+        raise AssertionError(f"Unhandled list method: {expr!r}")
+
+    def _hoist_bound(self, expr: Expr, *, checked: bool) -> tuple[str, str]:
+        if isinstance(expr, NoneExpr):
+            return "", "None"
+        pre, val = self._hoist(expr, checked=checked)
+        return pre, f"Some({val})"
 
     def _emit_method_call(self, expr: MethodCallExpr, *, checked: bool) -> str:
         method = expr.method
@@ -36,59 +108,7 @@ class _MethodsMixin:
                 ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
                 val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
                 return f"(({ref_xs}).iter().filter(|x| *x == {val_ref}).count() as i64)"
-            if isinstance(expr.receiver, IndexExpr) and isinstance(expr.receiver.value, VarExpr):
-                helper_mut = self._use_helper("py_list_get_mut")
-                mut_ref = self._emit_mut_ref_var(expr.receiver.value.name)
-                idx_c = _strip_outer_parens(self._emit_expr(expr.receiver.index, checked=checked))
-                elem_mut = self._prop(f"{helper_mut}({mut_ref}, {idx_c})")
-                if method == "append":
-                    arg = _strip_outer_parens(self._emit_expr(expr.args[0], checked=checked))
-                    return f"({elem_mut}).push({arg})"
-                if method == "pop":
-                    if not expr.args:
-                        helper = self._use_helper("py_list_pop")
-                        return self._prop(f"{helper}({elem_mut})")
-                    helper = self._use_helper("py_list_pop_at")
-                    idx = self._emit_expr(expr.args[0], checked=checked)
-                    return self._prop(f"{helper}({elem_mut}, {idx})")
-            assert isinstance(expr.receiver, VarExpr)
-            ident = _rust_ident(expr.receiver.name)
-            if method == "append":
-                arg = _strip_outer_parens(self._emit_expr(expr.args[0], checked=checked))
-                return f"{ident}.push({arg})"
-            if method == "remove":
-                helper = self._use_helper("py_list_remove")
-                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
-                val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return self._prop(f"{helper}({mut_ref}, {val_ref})")
-            if method == "pop":
-                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
-                if not expr.args:
-                    helper = self._use_helper("py_list_pop")
-                    return self._prop(f"{helper}({mut_ref})")
-                helper = self._use_helper("py_list_pop_at")
-                idx = self._emit_expr(expr.args[0], checked=checked)
-                return self._prop(f"{helper}({mut_ref}, {idx})")
-            if method == "extend":
-                other_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"{ident}.extend(({other_ref}).iter().cloned())"
-            if method == "insert":
-                helper = self._use_helper("py_list_insert")
-                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
-                idx = self._emit_expr(expr.args[0], checked=checked)
-                val = self._emit_expr(expr.args[1], checked=checked)
-                return f"{helper}({mut_ref}, {idx}, {val})"
-            if method == "sort":
-                elem_ty = expr.receiver.ty.elem
-                cmp_fn = "|a, b| a.total_cmp(b)" if elem_ty == Type.FLOAT else "|a, b| a.cmp(b)"
-                if expr.args:
-                    rev = self._emit_expr(expr.args[0], checked=checked)
-                    return f"{{ {ident}.sort_by({cmp_fn}); if {rev} {{ {ident}.reverse(); }} }}"
-                return f"{ident}.sort_by({cmp_fn})"
-            if method == "reverse":
-                return f"{ident}.reverse()"
-            if method == "clear":
-                return f"{ident}.clear()"
+            return self._emit_list_mutation(expr, checked=checked)
 
         if isinstance(expr.receiver.ty, SetType):
             if method == "copy":
@@ -113,42 +133,40 @@ class _MethodsMixin:
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
                 return f"({ref_s}).is_disjoint({ref_o})"
-            assert isinstance(expr.receiver, VarExpr)
-            ident = _rust_ident(expr.receiver.name)
+            place = self._emit_place_mut(expr.receiver, checked=checked)
             if method == "pop":
-                helper = self._use_helper("py_set_pop")
-                self._uses_key_error = True
-                mut_ref = self._emit_mut_ref_var(expr.receiver.name)
-                return self._prop(f"{helper}({mut_ref})")
-            if method == "update":
-                ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"{ident}.extend(({ref_o}).iter().cloned())"
-            if method == "add":
-                arg = _strip_outer_parens(self._emit_expr(expr.args[0], checked=checked))
-                return f"let _ = {ident}.insert({arg})"
-            if method == "discard":
-                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"let _ = {ident}.remove({arg_ref})"
-            if method == "remove":
-                self._uses_key_error = True
-                arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                raise_code = (
-                    f'break \'{self._try_label} Err(CoreError::Key("key not in set".to_string()))'
-                    if self._try_label is not None
-                    else 'return Err(CoreError::Key("key not in set".to_string()))'
-                )
-                return f"if !{ident}.remove({arg_ref}) {{ {raise_code}; }}"
+                return self._prop(f"{self._use_helper('py_set_pop')}({place})")
             if method == "clear":
-                return f"{ident}.clear()"
+                return f"({place}).clear()"
+            if method == "update":
+                pre, other = self._hoist_other(expr, checked=checked)
+                return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
+            if method == "add":
+                pre, arg = self._hoist(expr.args[0], checked=checked)
+                return self._block(pre, f"let _ = ({place}).insert({arg});")
+            if method == "discard":
+                pre, arg = self._hoist_ref(expr.args[0], checked=checked)
+                return self._block(pre, f"let _ = ({place}).remove({arg});")
+            if method == "remove":
+                tmp = self._next_tmp("key")
+                val = self._emit_expr(expr.args[0], checked=checked)
+                with self._shadowing(tmp):
+                    err = self._key_error(VarExpr(tmp, expr.args[0].ty), checked=checked)
+                return (
+                    f"{{ let {tmp} = {val}; "
+                    f"if !({place}).remove(&{tmp}) {{ {self._bail(err)}; }} }}"
+                )
 
         if expr.receiver.ty == Type.STR:
             ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
-            if method == "strip":
-                return f"({ref_s}).trim().to_string()"
-            if method == "lstrip":
-                return f"({ref_s}).trim_start().to_string()"
-            if method == "rstrip":
-                return f"({ref_s}).trim_end().to_string()"
+            if method in ("strip", "lstrip", "rstrip"):
+                helper = self._use_helper("py_str_strip")
+                chars = "None"
+                if expr.args:
+                    chars = f"Some({self._emit_str_view(expr.args[0], checked=checked)})"
+                left = "false" if method == "rstrip" else "true"
+                right = "false" if method == "lstrip" else "true"
+                return f"{helper}({ref_s}, {chars}, {left}, {right})"
             if method == "lower":
                 return f"({ref_s}).to_lowercase()"
             if method == "upper":
@@ -209,7 +227,8 @@ class _MethodsMixin:
             if method == "isalpha":
                 return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all(|c| c.is_alphabetic()))"
             if method == "isspace":
-                return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all(|c| c.is_whitespace()))"
+                helper = self._use_helper("py_is_space")
+                return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all({helper}))"
             if method == "splitlines":
                 helper = self._use_helper("py_str_splitlines")
                 return f"{helper}({ref_s})"
@@ -247,9 +266,11 @@ class _MethodsMixin:
                 sep_ref = self._emit_ref_expr(expr.args[0], checked=checked)
                 return self._prop(f"{helper}({ref_s}, {sep_ref})")
             if method == "split_whitespace":
-                return (
-                    f"({ref_s}).split_whitespace().map(|s| s.to_string()).collect::<Vec<String>>()"
-                )
+                return f"{self._use_helper('py_str_split_ws')}({ref_s})"
+            if method == "splitn":
+                sep = self._emit_str_view(expr.args[0], checked=checked)
+                limit = self._emit_expr(expr.args[1], checked=checked)
+                return self._prop(f"{self._use_helper('py_str_splitn')}({ref_s}, {sep}, {limit})")
             if method == "split":
                 helper = self._use_helper("py_str_split")
                 arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
@@ -269,35 +290,48 @@ class _MethodsMixin:
             if method == "get":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 k_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                default_code = self._emit_expr(expr.args[1], checked=checked)
-                return f"({ref_d}).get({k_ref}).cloned().unwrap_or_else(|| {default_code})"
+                pre, default = self._hoist(expr.args[1], checked=checked)
+                return self._block(pre, f"({ref_d}).get({k_ref}).cloned().unwrap_or({default})")
             if method == "keys":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"({ref_d}).keys().cloned().collect::<Vec<_>>()"
             if method == "values":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"({ref_d}).values().cloned().collect::<Vec<_>>()"
-            assert isinstance(expr.receiver, VarExpr)
-            ident = _rust_ident(expr.receiver.name)
-            if method == "setdefault":
-                k_code = self._emit_expr(expr.args[0], checked=checked)
-                d_code = self._emit_expr(expr.args[1], checked=checked)
-                return f"{ident}.entry({k_code}).or_insert_with(|| {d_code}).clone()"
-            if method == "pop":
-                k_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                if len(expr.args) == 2:
-                    d_code = self._emit_expr(expr.args[1], checked=checked)
-                    return f"{ident}.remove({k_ref}).unwrap_or_else(|| {d_code})"
-                self._uses_key_error = True
+            if method == "items":
+                ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
+                return f"({ref_d}).iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()"
+            place = self._emit_place_mut(expr.receiver, checked=checked)
+            if method == "clear":
+                return f"({place}).clear()"
+            if method == "popitem":
                 return self._prop(
-                    f"{ident}.remove({k_ref})"
-                    '.ok_or_else(|| CoreError::Key("key not found".to_string()))'
+                    f"({place}).pop().ok_or_else(|| "
+                    'CoreError::Key("popitem(): dictionary is empty".to_string()))'
                 )
             if method == "update":
-                other_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"{ident}.extend(({other_ref}).iter().map(|(k, v)| (k.clone(), v.clone())))"
-            if method == "clear":
-                return f"{ident}.clear()"
+                pre, other = self._hoist_other(expr, checked=checked)
+                items = f"({other}).iter().map(|(k, v)| (k.clone(), v.clone()))"
+                return self._block(pre, f"({place}).extend({items})")
+            if method in ("setdefault", "setdefault_append"):
+                # Evaluate key and default before borrowing the dict, as Python does.
+                pre_k, key = self._hoist(expr.args[0], checked=checked)
+                pre_d, default = self._hoist(expr.args[1], checked=checked)
+                slot = f"({place}).entry({key}).or_insert({default})"
+                if method == "setdefault":
+                    return self._block(pre_k + pre_d, f"{slot}.clone()")
+                pre_v, val = self._hoist(expr.args[2], checked=checked)
+                return self._block(pre_k + pre_d + pre_v, f"{slot}.push({val})")
+            if method == "pop":
+                if len(expr.args) == 2:
+                    pre_k, key = self._hoist_ref(expr.args[0], checked=checked)
+                    pre_d, default = self._hoist(expr.args[1], checked=checked)
+                    return self._block(
+                        pre_k + pre_d, f"({place}).shift_remove({key}).unwrap_or({default})"
+                    )
+                return self._emit_dict_lookup(
+                    f"({place}).shift_remove(__PYRS_KEY__)", expr.args[0], checked=checked
+                )
 
         if expr.receiver.ty == Type.INT:
             code = self._emit_expr(expr.receiver, checked=checked)
@@ -318,6 +352,11 @@ class _MethodsMixin:
                 return f"(*({ref_c})).clone()"
             mname = _rust_ident(method)
             args_c = ", ".join(self._emit_expr(a, checked=checked) for a in expr.args)
+            if self._is_self_mut(expr.receiver.ty.name, method):
+                hoisted = [self._hoist(a, checked=checked) for a in expr.args]
+                recv = self._emit_place_mut(expr.receiver, checked=checked)
+                call = self._prop(f"({recv}).{mname}({', '.join(v for _, v in hoisted)})")
+                return self._block("".join(pre for pre, _ in hoisted), call)
             if isinstance(expr.receiver, VarExpr):
                 recv_code = _rust_ident(expr.receiver.name)
             else:

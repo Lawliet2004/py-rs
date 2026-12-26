@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.desugar import has_own_break
 from pyrs.frontend.types import (
     BINOP_MAP,
     BUILTIN_EXCEPTIONS,
@@ -16,17 +17,13 @@ from pyrs.ir import (
     AssignStmt,
     AugAssignStmt,
     BinOpExpr,
-    BoolOpExpr,
     BreakStmt,
     CallExpr,
     ClassType,
-    CompareExpr,
     ConstExpr,
-    ConstructExpr,
     ContinueStmt,
     DeclLocalStmt,
     DelSubscriptStmt,
-    DictLitExpr,
     DictType,
     ExceptHandlerIR,
     Expr,
@@ -38,38 +35,64 @@ from pyrs.ir import (
     ForEnumerateStmt,
     ForRangeStmt,
     ForZipStmt,
-    IfExpExpr,
     IfStmt,
     IndexAssignStmt,
     IndexExpr,
     IndexFieldAssignStmt,
-    ListLitExpr,
     ListType,
-    MathCallExpr,
     MethodCallExpr,
+    NoneExpr,
     OptionalType,
     PassStmt,
+    PlaceAssignStmt,
     PyrsType,
     RaiseStmt,
     ReturnStmt,
-    SetLitExpr,
     SetType,
     SomeExpr,
-    StaticMethodCallExpr,
     Stmt,
     TryStmt,
-    TupleLitExpr,
     TupleType,
     TupleUnpackStmt,
     Type,
-    UnaryOpExpr,
     UnionType,
-    UnionUnwrapExpr,
-    UnionWrapExpr,
-    UnwrapOptExpr,
     VarExpr,
     WhileStmt,
+    find_mutations,
+    has_unknown,
+    place_root,
+    walk,
 )
+
+
+class Retype(Exception):
+    """Restart lowering of a function with a better type for one of its variables."""
+
+    def __init__(self, name: str, ty: PyrsType) -> None:
+        super().__init__(f"{name}: {ty}")
+        self.name = name
+        self.ty = ty
+
+
+def _is_int_literal(node: ast.expr) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        node = node.operand
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
+def _merge_unknown(known: PyrsType, found: PyrsType) -> PyrsType:
+    """Fill the unknown parts of `known` from `found`."""
+    if known == Type.UNKNOWN:
+        return found
+    if isinstance(known, ListType) and isinstance(found, ListType):
+        return ListType(_merge_unknown(known.elem, found.elem))
+    if isinstance(known, SetType) and isinstance(found, SetType):
+        return SetType(_merge_unknown(known.elem, found.elem))
+    if isinstance(known, DictType) and isinstance(found, DictType):
+        return DictType(
+            _merge_unknown(known.key, found.key), _merge_unknown(known.value, found.value)
+        )
+    return known
 
 
 class _StmtsMixin:
@@ -153,8 +176,13 @@ class _StmtsMixin:
             elif isinstance(node, ast.While):
                 while_stmt = self._lower_while(node, cur_init, cur_declared)
                 stmts.append(while_stmt)
+                if while_stmt.test == ConstExpr(True, Type.BOOL) and not has_own_break(node.body):
+                    def_returns = True
             elif isinstance(node, ast.For):
+                self._forget_narrowing(node.body)
+                kept = dict(self.narrowed)
                 for_stmt = self._lower_for(node, cur_init, cur_declared)
+                self.narrowed = kept
                 stmts.append(for_stmt)
             elif isinstance(node, ast.Return):
                 ret_stmt = self._lower_return(node, cur_init)
@@ -172,6 +200,7 @@ class _StmtsMixin:
                 def_returns = True
             elif isinstance(node, ast.Assert):
                 test = self._lower_bool_condition(node.test, cur_init)
+                self._narrow_non_none(self._none_facts(node.test)[0])
                 msg_ir = self._lower_expr(node.msg, cur_init) if node.msg is not None else None
                 if msg_ir is not None and msg_ir.ty != Type.STR:
                     msg_ir = CallExpr("str", (msg_ir,), Type.STR, is_builtin=True)
@@ -192,6 +221,20 @@ class _StmtsMixin:
                     def_returns = True
             elif isinstance(node, ast.Delete):
                 for tgt in node.targets:
+                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Slice):
+                        empty = ast.Assign(targets=[tgt], value=ast.List(elts=[], ctx=ast.Load()))
+                        ast.fix_missing_locations(ast.copy_location(empty, tgt))
+                        stmts.append(self._lower_slice_assign(tgt, empty, cur_init))
+                        continue
+                    if isinstance(tgt, ast.Subscript) and not isinstance(tgt.value, ast.Name):
+                        pop = ast.Call(
+                            func=ast.Attribute(value=tgt.value, attr="pop", ctx=ast.Load()),
+                            args=[tgt.slice],
+                            keywords=[],
+                        )
+                        ast.fix_missing_locations(ast.copy_location(pop, tgt))
+                        stmts.append(ExprStmt(self._lower_expr(pop, cur_init)))
+                        continue
                     if not isinstance(tgt, ast.Subscript) or not isinstance(tgt.value, ast.Name):
                         raise self._err(
                             tgt, "del only supports subscript targets (del xs[i] or del d[k])"
@@ -256,6 +299,8 @@ class _StmtsMixin:
                         f"Variable '{var_name}' referenced before assignment",
                     )
                 cty = self.var_types[var_name]
+                if isinstance(cty, DictType):
+                    return self._lower_place_assign(target_node, node, cur_init)
                 if not isinstance(cty, ListType) or not isinstance(cty.elem, ClassType):
                     raise self._err(
                         target_node,
@@ -290,10 +335,7 @@ class _StmtsMixin:
                     is_boxed=fld.is_boxed,
                 )
             if not isinstance(target_node.value, ast.Name):
-                raise self._err(
-                    target_node,
-                    "Field assignment target must be a simple variable name (e.g. p.x = v)",
-                )
+                return self._lower_place_assign(target_node, node, cur_init)
             var_name = target_node.value.id
             if var_name not in cur_init or var_name not in self.var_types:
                 raise self._err(
@@ -328,11 +370,10 @@ class _StmtsMixin:
 
         # Index assignment: xs[i] = val or d[k] = val
         if isinstance(target_node, ast.Subscript):
+            if isinstance(target_node.slice, ast.Slice):
+                return self._lower_slice_assign(target_node, node, cur_init)
             if not isinstance(target_node.value, ast.Name):
-                raise self._err(
-                    target_node,
-                    "Index assignment target must be a simple variable name (e.g. xs[i] = v)",
-                )
+                return self._lower_place_assign(target_node, node, cur_init)
             var_name = target_node.value.id
             if var_name not in cur_init or var_name not in self.var_types:
                 raise self._err(
@@ -347,6 +388,7 @@ class _StmtsMixin:
                         f"List index must be 'int', got '{idx.ty}'",
                     )
                 val = self._lower_expr(node.value, cur_init, expected_ty=container_ty.elem)
+                self._refine(target_node.value, ListType(val.ty))
                 val = self._coerce_assign(val, container_ty.elem, node)
                 self.mutated_vars.add(var_name)
                 return IndexAssignStmt(
@@ -354,8 +396,11 @@ class _StmtsMixin:
                 )
             if isinstance(container_ty, DictType):
                 idx = self._lower_expr(target_node.slice, cur_init, expected_ty=container_ty.key)
+                if container_ty.key == Type.UNKNOWN:
+                    self._refine(target_node.value, DictType(idx.ty, Type.UNKNOWN))
                 idx = self._coerce_assign(idx, container_ty.key, target_node.slice)
                 val = self._lower_expr(node.value, cur_init, expected_ty=container_ty.value)
+                self._refine(target_node.value, DictType(idx.ty, val.ty))
                 val = self._coerce_assign(val, container_ty.value, node)
                 self.mutated_vars.add(var_name)
                 return IndexAssignStmt(
@@ -383,6 +428,11 @@ class _StmtsMixin:
                     "Tuple unpacking targets must be simple variable names",
                 )
             val = self._lower_expr(node.value, cur_init)
+            if val.ty == Type.STR:
+                val = CallExpr("list", (val,), ListType(Type.STR), is_builtin=True)
+            if isinstance(val.ty, ListType):
+                many = TupleType(tuple(val.ty.elem for _ in target_node.elts))
+                val = CallExpr("__unpack", (val,), many, is_builtin=True)
             if not isinstance(val.ty, TupleType):
                 raise self._err(
                     node.value,
@@ -404,6 +454,7 @@ class _StmtsMixin:
                 self._validate_ident(name, elt)
                 if name in self.var_types:
                     if self.var_types[name] != elem_ty:
+                        self._widen_to_float(name, elem_ty)
                         raise self._err(
                             elt,
                             f"Type mismatch unpacking into '{name}': expected "
@@ -433,13 +484,19 @@ class _StmtsMixin:
             )
         target = target_node.id
         self._validate_ident(target, target_node)
-        expected = self.var_types.get(target)
+        expected = self.var_types.get(target) or self.hints.get(target)
         val = self._lower_expr(node.value, cur_init, expected_ty=expected)
+        if target not in self.var_types and target in self.hints:
+            val = self._coerce_assign(val, self.hints[target], node)
+        elif target not in self.var_types and _is_int_literal(node.value):
+            self.literal_ints.add(target)
         if val.ty == Type.VOID and not isinstance(expected, OptionalType):
             raise self._err(node, f"Cannot assign None/void expression to variable '{target}'")
 
         if target in self.var_types:
             existing_ty = self.var_types[target]
+            self._widen_to_float(target, val.ty)
+            self._refine(target_node, val.ty)
             val = self._coerce_assign(val, existing_ty, node)
             if isinstance(existing_ty, OptionalType):
                 if isinstance(val, SomeExpr):
@@ -464,6 +521,123 @@ class _StmtsMixin:
             is_declaration=True,
             is_mut=False,
         )
+
+    def _widen_to_float(self, name: str, ty: PyrsType) -> None:
+        """`total = 0` followed by `total += 1.5`: the variable was a float all along."""
+        if ty == Type.FLOAT and self.var_types.get(name) == Type.INT and name in self.literal_ints:
+            raise Retype(name, Type.FLOAT)
+
+    def _refine(self, place: ast.expr, found: PyrsType) -> None:
+        """Learn the element type of an unannotated `[]`, `{}` or `set()` from its first use."""
+        wrap: list[str] = []
+        node = place
+        while isinstance(node, ast.Subscript):
+            wrap.append("item")
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return
+        current = self.var_types.get(node.id)
+        if current is None or node.id in self.param_names or not has_unknown(current):
+            return
+        path: list[PyrsType] = []
+        ty = current
+        for _ in wrap:
+            path.append(ty)
+            if isinstance(ty, ListType):
+                ty = ty.elem
+            elif isinstance(ty, DictType):
+                ty = ty.value
+            else:
+                return
+        learned = _merge_unknown(ty, found)
+        for outer in reversed(path):
+            if isinstance(outer, ListType):
+                learned = ListType(learned)
+            else:
+                assert isinstance(outer, DictType)
+                learned = DictType(outer.key, learned)
+        if learned != current:
+            raise Retype(node.id, learned)
+
+    def _lower_place(self, node: ast.expr, cur_init: set[str]) -> Expr:
+        """Lower a container or dataclass that is about to be changed in place."""
+        place = self._lower_expr(node, cur_init)
+        root = place_root(place)
+        if root is None:
+            raise self._err(
+                node,
+                "Only a variable, or an element or field of one, can be changed in place",
+                hint="Store the value in a variable first",
+            )
+        for n in walk(place):
+            if (
+                isinstance(n, FieldAccessExpr)
+                and isinstance(n.receiver.ty, ClassType)
+                and n.is_property
+            ):
+                raise self._err(node, "Cannot change the result of a property in place")
+        self.mutated_vars.add(root)
+        return place
+
+    def _lower_place_assign(
+        self, target: ast.Subscript | ast.Attribute, node: ast.Assign, cur_init: set[str]
+    ) -> PlaceAssignStmt:
+        """`g[i][j] = v`, `self.items[i] = v`, `d[k].field = v`."""
+        owner = self._lower_place(target.value, cur_init)
+        place: IndexExpr | FieldAccessExpr
+        if isinstance(target, ast.Attribute):
+            if not isinstance(owner.ty, ClassType):
+                raise self._err(target, f"Type '{owner.ty}' does not support field assignment")
+            cls_meta = self.module_classes[owner.ty.name]
+            fld = cls_meta.field_by_name(target.attr)
+            if fld is None:
+                raise self._err(target, f"Dataclass '{cls_meta.name}' has no field '{target.attr}'")
+            if cls_meta.frozen:
+                raise self._err(
+                    target,
+                    f"Cannot assign to field '{target.attr}' of frozen dataclass '{cls_meta.name}'",
+                )
+            slot_ty = fld.ty
+            place = FieldAccessExpr(owner, fld.name, fld.ty, is_boxed=fld.is_boxed)
+        elif isinstance(owner.ty, ListType):
+            idx = self._lower_expr(target.slice, cur_init)
+            if idx.ty != Type.INT:
+                raise self._err(target.slice, f"List index must be 'int', got '{idx.ty}'")
+            slot_ty = owner.ty.elem
+            place = IndexExpr(owner, idx, slot_ty)
+        elif isinstance(owner.ty, DictType):
+            idx = self._lower_expr(target.slice, cur_init, expected_ty=owner.ty.key)
+            if owner.ty.key == Type.UNKNOWN:
+                self._refine(target.value, DictType(idx.ty, Type.UNKNOWN))
+            idx = self._coerce_assign(idx, owner.ty.key, target.slice)
+            slot_ty = owner.ty.value
+            place = IndexExpr(owner, idx, slot_ty)
+        else:
+            raise self._err(target, f"Type '{owner.ty}' does not support item assignment")
+        val = self._lower_expr(node.value, cur_init, expected_ty=slot_ty)
+        if isinstance(target, ast.Subscript):
+            self._refine(target, val.ty)
+        return PlaceAssignStmt(place=place, value=self._coerce_assign(val, slot_ty, node))
+
+    def _lower_slice_assign(
+        self, target: ast.Subscript, node: ast.Assign, cur_init: set[str]
+    ) -> ExprStmt:
+        assert isinstance(target.slice, ast.Slice)
+        owner = self._lower_place(target.value, cur_init)
+        if not isinstance(owner.ty, ListType):
+            raise self._err(target, f"Slice assignment requires a list, got '{owner.ty}'")
+        if target.slice.step is not None:
+            raise self._err(target, "Slice assignment with a step is not supported")
+        bounds: list[Expr] = []
+        for b in (target.slice.lower, target.slice.upper):
+            bound = NoneExpr(OptionalType(Type.INT)) if b is None else self._lower_expr(b, cur_init)
+            if b is not None and bound.ty != Type.INT:
+                raise self._err(b, "Slice bounds must be 'int'")
+            bounds.append(bound)
+        val = self._lower_expr(node.value, cur_init, expected_ty=owner.ty)
+        if val.ty != owner.ty:
+            raise self._err(node.value, f"Expected '{owner.ty}', got '{val.ty}'")
+        return ExprStmt(MethodCallExpr(owner, "set_slice", (*bounds, val), Type.VOID))
 
     def _lower_ann_assign(
         self,
@@ -566,6 +740,9 @@ class _StmtsMixin:
                     elem_ty = cty.elem
                 else:
                     idx_ir = self._lower_expr(node.target.slice, cur_init, expected_ty=cty.key)
+                    if has_unknown(cty):
+                        rhs_ty = self._lower_expr(node.value, cur_init).ty
+                        self._refine(node.target.value, DictType(idx_ir.ty, rhs_ty))
                     idx_ir = self._coerce_assign(idx_ir, cty.key, node.target.slice)
                     elem_ty = cty.value
                 rhs = self._lower_expr(node.value, cur_init)
@@ -573,8 +750,7 @@ class _StmtsMixin:
                 if res_ty != elem_ty:
                     raise self._err(
                         node,
-                        f"Augmented subscript assignment produces '{res_ty}', "
-                        f"expected '{elem_ty}'",
+                        f"Augmented subscript assignment produces '{res_ty}', expected '{elem_ty}'",
                     )
                 self.mutated_vars.add(var_name)
                 lhs = IndexExpr(
@@ -713,8 +889,10 @@ class _StmtsMixin:
         op = BINOP_MAP[op_type]
         target_ty = self.var_types[target]
         rhs = self._lower_expr(node.value, cur_init)
+        self._refine(node.target, rhs.ty)
         result_ty = self._check_binop_types(op, target_ty, rhs.ty, node)
         if result_ty != target_ty:
+            self._widen_to_float(target, result_ty)
             raise self._err(
                 node,
                 f"Augmented assignment '{target} {op.value}= ...' produces '{result_ty}' "
@@ -732,17 +910,14 @@ class _StmtsMixin:
         in_nested_branch: bool,
     ) -> tuple[list[Stmt], set[str], bool]:
         test = self._lower_bool_condition(node.test, cur_init)
-        narrow = self._extract_none_narrowing(node.test)
-        inst_narrow = self._extract_isinstance_narrowing(node.test) if narrow is None else None
+        when_true, when_false = self._none_facts(node.test)
+        inst_narrow = self._extract_isinstance_narrowing(node.test)
         saved_narrow = dict(self.narrowed)
 
         # Narrow inside `if` body
         self.narrowed = dict(saved_narrow)
-        if narrow is not None and narrow[1]:
-            opt_ty = self.var_types[narrow[0]]
-            assert isinstance(opt_ty, OptionalType)
-            self.narrowed[narrow[0]] = opt_ty.inner
-        elif inst_narrow is not None:
+        self._narrow_non_none(when_true)
+        if inst_narrow is not None:
             vname, target_tys, is_pos = inst_narrow
             cur_u = saved_narrow.get(vname, self.var_types[vname])
             assert isinstance(cur_u, UnionType)
@@ -759,13 +934,12 @@ class _StmtsMixin:
             in_nested_branch=True,
         )
 
+        body_narrow = self.narrowed
+
         # Narrow inside `else` body
         self.narrowed = dict(saved_narrow)
-        if narrow is not None and not narrow[1]:
-            opt_ty = self.var_types[narrow[0]]
-            assert isinstance(opt_ty, OptionalType)
-            self.narrowed[narrow[0]] = opt_ty.inner
-        elif inst_narrow is not None:
+        self._narrow_non_none(when_false)
+        if inst_narrow is not None:
             vname, target_tys, is_pos = inst_narrow
             cur_u = saved_narrow.get(vname, self.var_types[vname])
             assert isinstance(cur_u, UnionType)
@@ -782,16 +956,15 @@ class _StmtsMixin:
             in_nested_branch=True,
         )
 
-        # Propagate narrowing after `if` when the opposite branch definitely exits.
-        self.narrowed = dict(saved_narrow)
-        if narrow is not None:
-            opt_ty = self.var_types[narrow[0]]
-            assert isinstance(opt_ty, OptionalType)
-            if not narrow[1] and body_returns and not else_returns:
-                self.narrowed[narrow[0]] = opt_ty.inner
-            elif narrow[1] and else_returns and not body_returns:
-                self.narrowed[narrow[0]] = opt_ty.inner
-        elif inst_narrow is not None:
+        # After the `if`, keep facts that hold on every path that reaches this point.
+        else_narrow = self.narrowed
+        if body_returns:
+            self.narrowed = else_narrow
+        elif else_returns:
+            self.narrowed = body_narrow
+        else:
+            self.narrowed = {k: v for k, v in body_narrow.items() if else_narrow.get(k) == v}
+        if inst_narrow is not None:
             vname, target_tys, is_pos = inst_narrow
             cur_u = saved_narrow.get(vname, self.var_types[vname])
             assert isinstance(cur_u, UnionType)
@@ -831,13 +1004,13 @@ class _StmtsMixin:
         cur_init: set[str],
         cur_declared: set[str],
     ) -> WhileStmt:
-        test = self._lower_bool_condition(node.test, cur_init)
-        narrow = self._extract_none_narrowing(node.test)
+        self._forget_narrowing(node.body)
         saved_narrow = dict(self.narrowed)
-        if narrow is not None and narrow[1]:
-            opt_ty = self.var_types[narrow[0]]
-            assert isinstance(opt_ty, OptionalType)
-            self.narrowed[narrow[0]] = opt_ty.inner
+        if isinstance(node.test, ast.Constant) and node.test.value:
+            test: Expr = ConstExpr(True, Type.BOOL)
+        else:
+            test = self._lower_bool_condition(node.test, cur_init)
+        self._narrow_non_none(self._none_facts(node.test)[0])
 
         self._loop_depth += 1
         try:
@@ -955,8 +1128,8 @@ class _StmtsMixin:
                 val_ty=dict_expr.ty.value,
                 dict_expr=dict_expr,
                 body=tuple(body_stmts),
-                key_is_mut=(k_name in assigned_in_body),
-                val_is_mut=(v_name in assigned_in_body),
+                key_is_mut=self._is_mutated_in_scope(k_name, body_stmts),
+                val_is_mut=self._is_mutated_in_scope(v_name, body_stmts),
                 orelse=lower_orelse(),
             )
 
@@ -977,11 +1150,7 @@ class _StmtsMixin:
                 raise self._err(
                     node.target, "for ... in enumerate() requires two loop variables: i, x"
                 )
-            it_expr = self._lower_expr(node.iter.args[0], cur_init)
-            if not isinstance(it_expr.ty, ListType):
-                raise self._err(
-                    node.iter.args[0], f"enumerate() expects a list, got '{it_expr.ty}'"
-                )
+            it_expr = self._lower_iterable(node.iter.args[0], cur_init)
             start_ir: Expr | None = None
             if len(node.iter.args) == 2:
                 start_ir = self._lower_expr(node.iter.args[1], cur_init)
@@ -1019,8 +1188,8 @@ class _StmtsMixin:
                 iterable=it_expr,
                 start=start_ir,
                 body=tuple(body_stmts),
-                idx_is_mut=(i_name in assigned_in_body),
-                val_is_mut=(x_name in assigned_in_body),
+                idx_is_mut=self._is_mutated_in_scope(i_name, body_stmts),
+                val_is_mut=self._is_mutated_in_scope(x_name, body_stmts),
                 orelse=lower_orelse(),
             )
 
@@ -1045,9 +1214,8 @@ class _StmtsMixin:
             iterables: list[Expr] = []
             elem_tys: list[PyrsType] = []
             for raw_it in node.iter.args:
-                it_e = self._lower_expr(raw_it, cur_init)
-                if not isinstance(it_e.ty, ListType):
-                    raise self._err(raw_it, f"zip() expects list arguments, got '{it_e.ty}'")
+                it_e = self._lower_iterable(raw_it, cur_init)
+                assert isinstance(it_e.ty, ListType)
                 iterables.append(it_e)
                 elem_tys.append(it_e.ty.elem)
             t_names: list[str] = []
@@ -1079,7 +1247,7 @@ class _StmtsMixin:
                 target_tys=tuple(elem_tys),
                 iterables=tuple(iterables),
                 body=tuple(body_stmts),
-                is_muts=tuple(n in assigned_in_body for n in t_names),
+                is_muts=tuple(self._is_mutated_in_scope(n, body_stmts) for n in t_names),
                 orelse=lower_orelse(),
             )
 
@@ -1150,7 +1318,7 @@ class _StmtsMixin:
                 stop=stop_ir,
                 step=step_ir,
                 body=tuple(body_stmts),
-                is_mut=(target in assigned_in_body),
+                is_mut=self._is_mutated_in_scope(target, body_stmts),
                 orelse=lower_orelse(),
             )
 
@@ -1168,7 +1336,11 @@ class _StmtsMixin:
             raw_iter_node = node.iter.args[0]
 
         # 3. `for x in xs:` (list, set, or dict keys)
-        iterable = self._lower_expr(raw_iter_node, cur_init)
+        iterable = self._lower_sequence(raw_iter_node, cur_init)
+        if iterable.ty == Type.STR:
+            iterable = CallExpr("list", (iterable,), ListType(Type.STR), is_builtin=True)
+        elif reversed_iter and isinstance(iterable.ty, DictType):
+            iterable = CallExpr("list", (iterable,), ListType(iterable.ty.key), is_builtin=True)
         if isinstance(iterable.ty, ListType):
             elem_ty = iterable.ty.elem
         elif isinstance(iterable.ty, ArrayType):
@@ -1183,8 +1355,6 @@ class _StmtsMixin:
                 raise self._err(node.iter, "reversed() is not supported on set")
             elem_ty = iterable.ty.elem
         elif isinstance(iterable.ty, DictType):
-            if reversed_iter:
-                raise self._err(node.iter, "reversed() is not supported on dict")
             elem_ty = iterable.ty.key
         else:
             raise self._err(
@@ -1230,12 +1400,13 @@ class _StmtsMixin:
             target_ty=elem_ty,
             iterable=iterable,
             body=tuple(body_stmts),
-            is_mut=(target in assigned_in_body),
+            is_mut=self._is_mutated_in_scope(target, body_stmts),
             reversed_iter=reversed_iter,
             orelse=lower_orelse(),
         )
 
     def _lower_raise(self, node: ast.Raise, cur_init: set[str]) -> RaiseStmt:
+        key_repr = False
         if node.cause is not None:
             raise self._err(node.cause, "'raise ... from ...' is not supported")
         if node.exc is None:
@@ -1258,6 +1429,8 @@ class _StmtsMixin:
             if len(node.exc.args) == 1:
                 msg_ir = self._lower_expr(node.exc.args[0], cur_init)
                 if msg_ir.ty != Type.STR:
+                    self._require_printable(msg_ir.ty, node.exc.args[0])
+                    key_repr = exc_name == "KeyError"
                     msg_ir = CallExpr("str", (msg_ir,), Type.STR, is_builtin=True)
         else:
             raise self._err(
@@ -1274,7 +1447,10 @@ class _StmtsMixin:
                 ),
             )
         return RaiseStmt(
-            exc_name=exc_name, message=msg_ir, lineno=node.lineno + self.parsed.line_offset
+            exc_name=exc_name,
+            message=msg_ir,
+            message_repr=key_repr,
+            lineno=node.lineno + self.parsed.line_offset,
         )
 
     def _lower_try(
@@ -1286,6 +1462,9 @@ class _StmtsMixin:
         if not node.handlers and not node.finalbody:
             raise self._err(node, "'try' requires at least one 'except' or 'finally' block")
 
+        for block in (node.body, node.orelse, node.finalbody, *(h.body for h in node.handlers)):
+            self._forget_narrowing(block)
+        kept_narrow = dict(self.narrowed)
         body_stmts, body_init, body_returns = self._lower_block(
             node.body,
             init_vars=cur_init,
@@ -1310,7 +1489,7 @@ class _StmtsMixin:
         branch_inits: list[set[str]] = []
         if not else_returns:
             branch_inits.append(else_init)
-        all_handlers_return = bool(node.handlers)
+        all_handlers_return = True
 
         for handler in node.handlers:
             exc_names: list[str] = []
@@ -1348,6 +1527,7 @@ class _StmtsMixin:
                 h_decl.add(bind_name)
 
             self._except_depth += 1
+            self.narrowed = dict(kept_narrow)
             try:
                 h_stmts, h_post_init, h_returns = self._lower_block(
                     handler.body,
@@ -1371,6 +1551,7 @@ class _StmtsMixin:
                 )
             )
 
+        self.narrowed = dict(kept_narrow)
         final_stmts: list[Stmt] = []
         final_returns = False
         if node.finalbody:
@@ -1416,6 +1597,8 @@ class _StmtsMixin:
 
     def _lower_return(self, node: ast.Return, cur_init: set[str]) -> ReturnStmt:
         if node.value is None:
+            if isinstance(self.sig.return_ty, OptionalType):
+                return ReturnStmt(NoneExpr(ty=self.sig.return_ty))
             if self.sig.return_ty != Type.VOID:
                 raise self._err(
                     node,
@@ -1443,6 +1626,10 @@ class _StmtsMixin:
                 targets.add(stmt.target)
             elif isinstance(stmt, (IndexAssignStmt, DelSubscriptStmt)):
                 targets.add(stmt.target)
+            elif isinstance(stmt, PlaceAssignStmt):
+                root = place_root(stmt.place)
+                if root is not None:
+                    targets.add(root)
             elif isinstance(stmt, TupleUnpackStmt):
                 targets.update(stmt.targets)
             elif isinstance(stmt, AugAssignStmt):
@@ -1473,114 +1660,18 @@ class _StmtsMixin:
 
     def _is_mutated_in_scope(self, name: str, stmts: list[Stmt] | tuple[Stmt, ...]) -> bool:
         """Check whether `name` is mutated anywhere inside `stmts` (scoped to current binding)."""
-        from pyrs.frontend.moves import MUTATING_METHODS
+        # Mutation through helper calls is added later, once parameter modes are known.
+        return any(
+            m.root == name
+            for m in find_mutations(
+                tuple(stmts), call_modes=lambda _call: (), self_mut=self._is_self_mut
+            )
+        )
 
-        def expr_mutates(expr: Expr) -> bool:
-            if isinstance(expr, MethodCallExpr):
-                is_mut = expr.method in MUTATING_METHODS or (
-                    isinstance(expr.receiver.ty, ClassType)
-                    and expr.receiver.ty.name in self.module_classes
-                    and self.module_classes[expr.receiver.ty.name].methods.get(expr.method)
-                    is not None
-                    and self.module_classes[expr.receiver.ty.name].methods[expr.method].self_mut
-                )
-                if is_mut:
-                    if isinstance(expr.receiver, VarExpr) and expr.receiver.name == name:
-                        return True
-                    if (
-                        isinstance(expr.receiver, IndexExpr)
-                        and isinstance(expr.receiver.value, VarExpr)
-                        and expr.receiver.value.name == name
-                    ):
-                        return True
-                return expr_mutates(expr.receiver) or any(expr_mutates(a) for a in expr.args)
-            if isinstance(expr, UnaryOpExpr):
-                return expr_mutates(expr.operand)
-            if isinstance(expr, BinOpExpr):
-                return expr_mutates(expr.left) or expr_mutates(expr.right)
-            if isinstance(expr, BoolOpExpr):
-                return any(expr_mutates(v) for v in expr.values)
-            if isinstance(expr, CompareExpr):
-                return expr_mutates(expr.left) or any(expr_mutates(c) for c in expr.comparators)
-            if isinstance(expr, IfExpExpr):
-                return (
-                    expr_mutates(expr.test) or expr_mutates(expr.body) or expr_mutates(expr.orelse)
-                )
-            if isinstance(expr, (CallExpr, MathCallExpr, ConstructExpr, StaticMethodCallExpr)):
-                return any(expr_mutates(a) for a in expr.args)
-            if isinstance(expr, (ListLitExpr, TupleLitExpr, SetLitExpr)):
-                return any(expr_mutates(e) for e in expr.elements)
-            if isinstance(expr, DictLitExpr):
-                return any(
-                    expr_mutates(k) or expr_mutates(v)
-                    for k, v in zip(expr.keys, expr.values, strict=True)
-                )
-            if isinstance(expr, IndexExpr):
-                return expr_mutates(expr.value) or expr_mutates(expr.index)
-            if isinstance(expr, FieldAccessExpr):
-                return expr_mutates(expr.receiver)
-            if isinstance(expr, (SomeExpr, UnwrapOptExpr, UnionWrapExpr, UnionUnwrapExpr)):
-                return expr_mutates(expr.value)
-            return False
-
-        for s in stmts:
-            if isinstance(s, AssignStmt):
-                if expr_mutates(s.value):
-                    return True
-                if s.target == name:
-                    return True
-            elif isinstance(s, DelSubscriptStmt):
-                if s.target == name:
-                    return True
-                if expr_mutates(s.index):
-                    return True
-            elif isinstance(
-                s, (AugAssignStmt, FieldAssignStmt, IndexAssignStmt, IndexFieldAssignStmt)
-            ):
-                if s.target == name:
-                    return True
-                if expr_mutates(s.value):
-                    return True
-            elif isinstance(s, TupleUnpackStmt):
-                if expr_mutates(s.value) or name in s.targets:
-                    return True
-            elif isinstance(s, ExprStmt):
-                if expr_mutates(s.value):
-                    return True
-            elif isinstance(s, ReturnStmt):
-                if s.value is not None and expr_mutates(s.value):
-                    return True
-            elif isinstance(s, IfStmt):
-                if (
-                    expr_mutates(s.test)
-                    or self._is_mutated_in_scope(name, s.body)
-                    or self._is_mutated_in_scope(name, s.orelse)
-                ):
-                    return True
-            elif isinstance(
-                s,
-                (
-                    WhileStmt,
-                    ForRangeStmt,
-                    ForEachStmt,
-                    ForEnumerateStmt,
-                    ForZipStmt,
-                    ForDictItemsStmt,
-                ),
-            ):
-                if self._is_mutated_in_scope(name, s.body) or self._is_mutated_in_scope(
-                    name, s.orelse
-                ):
-                    return True
-            elif isinstance(s, TryStmt):
-                if (
-                    self._is_mutated_in_scope(name, s.body)
-                    or any(self._is_mutated_in_scope(name, h.body) for h in s.handlers)
-                    or self._is_mutated_in_scope(name, s.orelse)
-                    or self._is_mutated_in_scope(name, s.finalbody)
-                ):
-                    return True
-        return False
+    def _is_self_mut(self, class_name: str, method: str) -> bool:
+        meta = self.module_classes.get(class_name)
+        sig = meta.methods.get(method) if meta is not None else None
+        return sig is not None and sig.self_mut
 
     def _finalize_stmts(
         self,

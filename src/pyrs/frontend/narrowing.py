@@ -45,6 +45,37 @@ class _NarrowingMixin:
                 return (inner[0], not inner[1])
         return None
 
+    def _none_facts(self, test: ast.expr) -> tuple[set[str], set[str]]:
+        """Optional variables known to be non-None when `test` is (true, false)."""
+        if isinstance(test, ast.BoolOp):
+            facts = [self._none_facts(v) for v in test.values]
+            if isinstance(test.op, ast.And):
+                return set().union(*(t for t, _ in facts)), set()
+            return set(), set().union(*(f for _, f in facts))
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            when_true, when_false = self._none_facts(test.operand)
+            return when_false, when_true
+        if isinstance(test, ast.Name) and isinstance(self.var_types.get(test.id), OptionalType):
+            return {test.id}, set()  # a truthy Optional is not None
+        found = self._extract_none_narrowing(test)
+        if found is None:
+            return set(), set()
+        return ({found[0]}, set()) if found[1] else (set(), {found[0]})
+
+    def _narrow_non_none(self, names: set[str]) -> None:
+        for name in names:
+            ty = self.var_types[name]
+            assert isinstance(ty, OptionalType)
+            if name not in self.narrowed:
+                self.narrowed[name] = ty.inner
+
+    def _forget_narrowing(self, body: list[ast.stmt]) -> None:
+        """Drop facts about variables that a loop body rebinds before a later iteration."""
+        for s in body:
+            for n in ast.walk(s):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    self.narrowed.pop(n.id, None)
+
     def _extract_isinstance_narrowing(
         self, test: ast.expr
     ) -> tuple[str, tuple[PyrsType, ...], bool] | None:

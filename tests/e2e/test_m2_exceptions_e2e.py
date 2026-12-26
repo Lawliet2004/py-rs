@@ -96,4 +96,5 @@ def test_m2_exceptions_differential(tmp_path):
 
     assert rs_mod.try_finally_and_loop([2, 0, 5]) == py_ns["try_finally_and_loop"]([2, 0, 5])
     assert rs_mod.try_return_runs_finally(7) == py_ns["try_return_runs_finally"](7) == 7
-    assert rs_mod.try_return_runs_finally(0) == 4
+    # str(KeyError('miss')) keeps the quotes.
+    assert rs_mod.try_return_runs_finally(0) == py_ns["try_return_runs_finally"](0) == 6

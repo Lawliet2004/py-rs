@@ -10,14 +10,14 @@
 
 | Python Type | Rust Core Type | PyO3 Boundary | Notes |
 | :--- | :--- | :--- | :--- |
-| `int` | `i64` | `i64` | 64-bit signed; pass `--checked-overflow` for `OverflowError` |
+| `int` | `i64` | `i64` | 64-bit signed; larger results raise `OverflowError` (never swallowed by `except Exception`) |
 | `float` | `f64` | `f64` | IEEE 754 double |
 | `bool` | `bool` | `bool` | Checked before `int` in union extraction |
 | `str` | `String` | `String` | Unicode-accurate indexing, slicing, `len()` |
 | `None` | `()` | `()` | Return type only; use `T \| None` for nullable values |
 | `list[T]` | `Vec<T>` | `Vec<T>` | Move-tracked; copy explicitly with `.copy()` |
 | `set[T]` | `HashSet<T>` | `HashSet<T>` | Element type must be hashable (`int`, `bool`, `str`, hashable tuples) |
-| `dict[K, V]` | `HashMap<K, V>` | `HashMap<K, V>` | Key type must be hashable |
+| `dict[K, V]` | `IndexMap<K, V>` | `IndexMap<K, V>` | Keeps insertion order; key type must be hashable |
 | `tuple[T1, T2, ...]` | `(T1, T2, ...)` | `(T1, T2, ...)` | Fixed-size heterogeneous tuples; constant indexing & unpacking |
 | `T \| None`, `Optional[T]` | `Option<T>` | `Option<T>` | Flow-sensitive narrowing via `is None` / `is not None` |
 | `A \| B`, `Union[A, B]` | Generated `enum U_A_B` | `FromPyObject` / `IntoPyObject` | Flow-sensitive narrowing via `isinstance(x, T)` |
@@ -34,6 +34,9 @@ To prevent silent divergence between Python reference aliasing and Rust value ow
 - Parameter modes (`&T`, `&mut T`, or owned `T`) are inferred automatically across the module call graph.
 - Public functions cannot take `&mut` on Python `list`/`dict`/`set`/mutable dataclass parameters (since PyO3 copies Python containers across FFI). Return the new container, call `.copy()`, use a zero-copy NumPy array (`Array1`/`Array2`), or prefix an internal helper with `_`.
 
+- Binding an element (`row = grid[0]`, a loop variable, `h = grid.copy()`) copies it. The compiler tracks such pairs and rejects code that changes one side in place and then reads the other.
+- A `dict` or `set` may not change size while it is being iterated (CPython raises at run time; here it is a compile error).
+
 ---
 
 ## 3. Control Flow, Exceptions & Builtins
@@ -44,6 +47,12 @@ To prevent silent divergence between Python reference aliasing and Rust value ow
 - **Builtins**: `len`, `int` (including string/base parsing), `float` (including string parsing), `str`, `bool`, `abs`, `min`, `max`, `sum`, `any`, `all`, `round` (banker's rounding), `divmod`, `pow` (2- and 3-arg), `sorted(key=lambda ..., reverse=...)`, `set`, `isinstance`.
 - **Constants**: module-level `NAME: Final = <literal>` or `NAME: Final[T] = <literal>`.
 - **GIL release**: compiled functions release the Python GIL via `py.detach(...)`, enabling parallel multi-threaded execution from Python.
+
+- **Functions**: default values, keyword arguments, positional-only and keyword-only parameters; implicit `return None` for `T | None`.
+- **Assignment**: starred and nested unpacking, element swaps, slice assignment and deletion, nested targets (`g[i][j] = v`, `d[k].append(v)`), `:=` where it is always evaluated.
+- **`match`**: literals, `|`, captures, guards, `_`, and tuples matched against a tuple literal.
+- **Inference**: `[]`, `{}` and `set()` get their element type from first use; `total = 0` becomes a float if floats are added to it.
+- **Loop variables** keep their last value after the loop.
 
 ---
 
@@ -57,4 +66,17 @@ To prevent silent divergence between Python reference aliasing and Rust value ow
 | Mutating a public `list`/`dict` parameter | `Cannot mutate '...' parameter in public function` |
 | Dataclass inheritance, metaclasses, `__slots__` | Rejected with composition hint |
 | Un-narrowed union operations | `Operator ... is not supported for 'int \| str'` |
-| Dynamic/unsupported f-string specs | `Unsupported f-string format spec` |
+| Invalid f-string specs | `Unsupported f-string format spec` |
+| Reading data after it changed through another name | `'g' may share data with 'h', which was changed in place` |
+
+## 5. Known Differences from CPython
+
+| Case | py-rs | CPython |
+| :--- | :--- | :--- |
+| Integers beyond 64 bits | `OverflowError` (or the Python function, with `fallback=True`) | Arbitrary precision |
+| `int` passed or returned where `float` is declared | Converted to `float` | Stays `int` |
+| `sum()` of an empty `list[float]` | `0.0` | `0` |
+| `set` iteration order | Unspecified | Unspecified, but different |
+| Title-casing digraphs such as `ǆ`, final sigma, letter-like numerals (`Ⅷ`) | Rust's Unicode rules | CPython's tables |
+| `int()` of non-ASCII digits | `OverflowError` | Parsed |
+| Containers passed to compiled code | Copied at the boundary | Shared |

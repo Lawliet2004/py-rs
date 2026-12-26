@@ -13,7 +13,7 @@ from pyrs.builder.cargo import _render_cargo_toml
 from pyrs.builder.packaging import eject_crate
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsCompileError
-from pyrs.frontend.fstring import translate_format_spec
+from pyrs.frontend.fstring import format_spec_error
 from pyrs.frontend.parser import parse_source
 from pyrs.frontend.typecheck import lower_module
 from pyrs.ir import OptionalType, Type
@@ -84,21 +84,13 @@ def test_eject_crate_bundles_pyi_and_py_typed(tmp_path: Path) -> None:
 
 
 def test_import_math_and_dataclasses_allowed() -> None:
-    ir = _lower(
-        "import math, dataclasses\n"
-        "def f(x: float) -> float:\n"
-        "    return math.sqrt(x)\n"
-    )
+    ir = _lower("import math, dataclasses\ndef f(x: float) -> float:\n    return math.sqrt(x)\n")
     assert len(ir.functions) == 1
 
 
 def test_import_numpy_with_invalid_module_rejected() -> None:
     with pytest.raises(PyrsCompileError):
-        _lower(
-            "import numpy, definitely_invalid_mod\n"
-            "def f(x: int) -> int:\n"
-            "    return x\n"
-        )
+        _lower("import numpy, definitely_invalid_mod\ndef f(x: int) -> int:\n    return x\n")
 
 
 def test_nested_optional_is_flattened() -> None:
@@ -136,20 +128,12 @@ def test_list_and_dict_aug_assign_supported() -> None:
 
 
 def test_negative_constant_tuple_index_supported() -> None:
-    ir = _lower(
-        "def f(t: tuple[int, str]) -> str:\n"
-        "    return t[-1]\n"
-    )
+    ir = _lower("def f(t: tuple[int, str]) -> str:\n    return t[-1]\n")
     assert ir.functions[0].return_ty == Type.STR
 
 
 def test_final_constant_exported_in_pymodule() -> None:
-    ir = _lower(
-        "from typing import Final\n"
-        "LIMIT: Final = 42\n"
-        "def f() -> int:\n"
-        "    return LIMIT\n"
-    )
+    ir = _lower("from typing import Final\nLIMIT: Final = 42\ndef f() -> int:\n    return LIMIT\n")
     rust = emit_module(ir)
     assert 'm.add("LIMIT"' in rust
 
@@ -192,8 +176,7 @@ def test_finally_runs_on_set_remove_and_error_in_except() -> None:
 
 def test_sum_and_gen_reduce_use_checked_add() -> None:
     ir = _lower(
-        "def f(xs: list[int]) -> int:\n"
-        "    return sum(xs) + sum(x for x in xs)\n",
+        "def f(xs: list[int]) -> int:\n    return sum(xs) + sum(x for x in xs)\n",
         checked=True,
     )
     rust = emit_module(ir)
@@ -297,8 +280,8 @@ def test_dataclass_methods_release_gil() -> None:
 
 
 def test_fstring_rejects_invalid_specs() -> None:
-    assert translate_format_spec("010.", Type.FLOAT) is None
-    assert translate_format_spec("x>5", Type.STR) == ":x>5"
-    assert translate_format_spec("<", Type.STR) == ":<"
-    assert translate_format_spec("05d", Type.INT) == ":05"
-    assert translate_format_spec("{", Type.INT) is None
+    assert format_spec_error("010.", Type.FLOAT) is not None
+    assert format_spec_error("x>5", Type.STR) is None
+    assert format_spec_error("<", Type.STR) is None
+    assert format_spec_error("05d", Type.INT) is None
+    assert format_spec_error("{", Type.INT) is not None

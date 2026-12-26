@@ -52,7 +52,11 @@ def eject_crate(
 
     (out / "Cargo.toml").write_text(
         _render_cargo_toml(
-            module_ir.name, uses_numpy=module_ir.uses_numpy, abi3=abi3, optimize_release=True
+            module_ir.name,
+            uses_numpy=module_ir.uses_numpy,
+            abi3=abi3,
+            optimize_release=True,
+            uses_indexmap="indexmap::" in rust_src,
         ),
         encoding="utf-8",
     )

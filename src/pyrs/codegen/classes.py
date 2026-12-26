@@ -6,8 +6,8 @@ from pyrs.codegen.helpers import (
     _rust_ident,
 )
 from pyrs.ir import (
+    ArrayType,
     ClassIR,
-    ClassType,
     MethodIR,
     NoneExpr,
     OptionalType,
@@ -15,7 +15,16 @@ from pyrs.ir import (
     PyrsType,
     ReturnStmt,
     Type,
+    UnionType,
+    element_types,
+    py_class_ident,
 )
+
+
+def _opaque_repr(ty: PyrsType) -> bool:
+    if isinstance(ty, (UnionType, ArrayType)):
+        return True
+    return any(_opaque_repr(t) for t in element_types(ty))
 
 
 class _ClassesMixin:
@@ -46,10 +55,12 @@ class _ClassesMixin:
             for m in cls.methods:
                 lines.append(self._emit_core_method(cls, m))
             lines.append("    }")
+        lines += self._emit_core_repr(cls)
         return "\n".join(lines)
 
     def _emit_core_method(self, cls: ClassIR, m: MethodIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in m.params}
+        self._start_body(m.body)
         param_parts: list[str] = []
         if m.kind in ("instance", "property"):
             self._cur_param_modes["self"] = ParamMode.BORROW_MUT if m.self_mut else ParamMode.BORROW
@@ -79,25 +90,41 @@ class _ClassesMixin:
             return f"{header}\n            Ok(())\n        }}"
         return f"{header}\n" + "\n".join(body_lines) + "\n        }"
 
-    def _emit_py_repr_field(self, var_expr: str, ty: PyrsType) -> str:
-        if ty == Type.STR:
-            return f"format!(\"'{{}}'\", {var_expr})"
-        if ty == Type.BOOL:
-            return f'(if {var_expr} {{ "True".to_string() }} else {{ "False".to_string() }})'
-        if ty == Type.FLOAT:
-            return (
-                f'{{ let __s = format!("{{}}", {var_expr}); '
-                "if __s.contains('.') || __s.contains('e') { __s } else { format!(\"{__s}.0\") } }"
+    def _emit_core_repr(self, cls: ClassIR) -> list[str]:
+        """`impl PyRepr`, so that a dataclass prints like CPython's even inside containers."""
+        self._use_helper("PyRepr")
+        parts: list[str] = []
+        for fld in cls.fields:
+            value = f"self.{_rust_ident(fld.name)}"
+            if fld.is_boxed:
+                value += ".as_deref().cloned()"
+            shown = (
+                f'format!("{{:?}}", {value})' if _opaque_repr(fld.ty) else f"({value}).py_repr()"
             )
-        if isinstance(ty, ClassType):
-            return f"Py{ty.name} {{ inner: ({var_expr}).clone() }}.__repr__()"
-        if isinstance(ty, OptionalType):
-            inner_r = self._emit_py_repr_field("__v", ty.inner)
-            return f'match &{var_expr} {{ Some(__v) => {inner_r}, None => "None".to_string() }}'
-        return f'format!("{{:?}}", {var_expr})'
+            parts.append(f'format!("{fld.name}={{}}", {shown})')
+        if any(m.name == "__repr__" for m in cls.methods):
+            body = "self.__repr__().unwrap_or_default()"
+        elif parts:
+            body = f'format!("{cls.name}({{}})", [{", ".join(parts)}].join(", "))'
+        else:
+            body = f'"{cls.name}()".to_string()'
+        return [
+            "",
+            f"    impl PyRepr for {_rust_ident(cls.name)} {{",
+            "        fn py_repr(&self) -> String {",
+            f"            {body}",
+            "        }",
+            "    }",
+            "",
+            f"    impl {_rust_ident(cls.name)} {{",
+            "        pub fn __pyrs_repr(&self) -> String {",
+            "            self.py_repr()",
+            "        }",
+            "    }",
+        ]
 
     def _emit_py_class(self, cls: ClassIR) -> str:
-        py_name = f"Py{cls.name}"
+        py_name = py_class_ident(cls.name)
         cname = _rust_ident(cls.name)
         pyclass_attrs = [f'name = "{cls.name}"', "eq"]
         if cls.order:
@@ -141,7 +168,7 @@ class _ClassesMixin:
                     if fld.default_factory == "list":
                         def_code = "Vec::new()"
                     elif fld.default_factory == "dict":
-                        def_code = "std::collections::HashMap::new()"
+                        def_code = "indexmap::IndexMap::new()"
                     elif fld.default_factory == "set":
                         def_code = "std::collections::HashSet::new()"
                     else:
@@ -196,21 +223,8 @@ class _ClassesMixin:
         # Auto __repr__ unless user defined __repr__
         user_methods = {m.name for m in cls.methods}
         if "__repr__" not in user_methods:
-            repr_parts: list[str] = []
-            for fld in cls.fields:
-                fname = _rust_ident(fld.name)
-                if fld.is_boxed:
-                    acc = f"self.inner.{fname}.as_deref().cloned()"
-                else:
-                    acc = f"self.inner.{fname}"
-                r_expr = self._emit_py_repr_field(acc, fld.ty)
-                repr_parts.append(f'format!("{fld.name}={{}}", {r_expr})')
-            joined = ", ".join(repr_parts)
             lines.append("        fn __repr__(&self) -> String {")
-            if repr_parts:
-                lines.append(f'            format!("{cls.name}({{}})", [{joined}].join(", "))')
-            else:
-                lines.append(f'            "{cls.name}()".to_string()')
+            lines.append("            self.inner.__pyrs_repr()")
             lines.append("        }")
 
         # User-defined methods
@@ -227,9 +241,9 @@ class _ClassesMixin:
             if m.kind == "property":
                 lines.append("        #[getter]")
                 lines.append(
-                    f"        fn {mname}(&self, py: Python<'_>) -> PyResult<{ret_rust}> {{"
+                    f"        fn {mname}(&self, __py: Python<'_>) -> PyResult<{ret_rust}> {{"
                 )
-                call = f"py.detach(|| self.inner.{mname}()).map_err(map_err)"
+                call = f"__py.detach(|| self.inner.{mname}()).map_err(map_err)"
                 if self._contains_class(m.return_ty):
                     wrapped = self._core_to_py(m.return_ty, "__res")
                     lines.append(f"            let __res = {call}?;")
@@ -240,12 +254,12 @@ class _ClassesMixin:
             elif m.kind == "staticmethod":
                 lines.append("        #[staticmethod]")
                 p_sig = ", ".join(
-                    ["py: Python<'_>"]
+                    ["__py: Python<'_>"]
                     + [f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params]
                 )
                 c_args = ", ".join(self._py_to_core(p.ty, _rust_ident(p.name)) for p in m.params)
                 lines.append(f"        fn {mname}({p_sig}) -> PyResult<{ret_rust}> {{")
-                call = f"py.detach(|| core_impl::{cname}::{mname}({c_args})).map_err(map_err)"
+                call = f"__py.detach(|| core_impl::{cname}::{mname}({c_args})).map_err(map_err)"
                 if self._contains_class(m.return_ty):
                     wrapped = self._core_to_py(m.return_ty, "__res")
                     lines.append(f"            let __res = {call}?;")
@@ -255,12 +269,12 @@ class _ClassesMixin:
                 lines.append("        }")
             else:
                 self_sig = "&mut self" if m.self_mut else "&self"
-                p_list = [self_sig, "py: Python<'_>"] + [
+                p_list = [self_sig, "__py: Python<'_>"] + [
                     f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params
                 ]
                 c_args = ", ".join(self._py_to_core(p.ty, _rust_ident(p.name)) for p in m.params)
                 lines.append(f"        fn {mname}({', '.join(p_list)}) -> PyResult<{ret_rust}> {{")
-                call = f"py.detach(|| self.inner.{mname}({c_args})).map_err(map_err)"
+                call = f"__py.detach(|| self.inner.{mname}({c_args})).map_err(map_err)"
                 if self._contains_class(m.return_ty):
                     wrapped = self._core_to_py(m.return_ty, "__res")
                     lines.append(f"            let __res = {call}?;")

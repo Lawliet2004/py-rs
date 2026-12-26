@@ -2,27 +2,42 @@
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+
 from pyrs.codegen.builtins import _BuiltinsMixin
 from pyrs.codegen.classes import _ClassesMixin
 from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
+    ARRAY_HELPER_DEFS,
+    EXC_PARENTS,
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
-    HELPER_DEFS,
-    INDEX_ERROR_HELPERS,
     _rust_ident,
+    _rust_str,
     _strip_outer_parens,
 )
 from pyrs.codegen.methods import _MethodsMixin
+from pyrs.codegen.runtime_source import inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
 from pyrs.ir import (
     ArrayType,
+    CallExpr,
     ClassIR,
     ClassType,
+    ConstDeclIR,
+    ConstExpr,
+    ConstRefExpr,
     DictType,
     Expr,
+    ExprStmt,
+    FieldAccessExpr,
     FunctionIR,
+    IndexExpr,
     ListType,
+    MethodCallExpr,
     ModuleIR,
     OptionalType,
     ParamMode,
@@ -35,7 +50,29 @@ from pyrs.ir import (
     Type,
     UnionType,
     VarExpr,
+    called_functions,
+    contains_float,
+    find_mutations,
+    iteration_changes,
+    place_root,
+    py_class_ident,
+    walk,
 )
+
+_VARIANT_TO_PYEXC = {
+    "ZeroDivision": "PyZeroDivisionError",
+    "Value": "PyValueError",
+    "Overflow": "PyOverflowError",
+    "Limit": "PyOverflowError",
+    "Index": "PyIndexError",
+    "Key": "PyKeyError",
+    "KeyRepr": "PyKeyError",
+    "Type": "PyTypeError",
+    "Runtime": "PyRuntimeError",
+    "Recursion": "PyRecursionError",
+    "Assertion": "PyAssertionError",
+    "NotImplemented": "PyNotImplementedError",
+}
 
 
 class _RustEmitter(
@@ -61,6 +98,7 @@ class _RustEmitter(
         self._exc_map = {e.name: e for e in module.exceptions}
         self._class_map: dict[str, ClassIR] = {c.name: c for c in module.classes}
         self._union_types: dict[str, UnionType] = {}
+        self._expr_mutated: set[str] = set()
         self._cur_param_modes: dict[str, ParamMode] = {}
         self._loop_break_flag: str | None = None
         self._loop_label: str | None = None
@@ -71,38 +109,15 @@ class _RustEmitter(
         self._helpers: list[str] = []
         self._helper_set: set[str] = set()
         self._tmp_counter = 0
-        self._uses_index_error = False
-        self._uses_key_error = False
-        self._uses_type_error = False
-        self._uses_runtime_error = False
-        self._uses_assertion_error = False
-        self._uses_not_implemented_error = False
-        self._uses_error_message = False
+        self._recursive_fns: set[str] = set()
+        # CPython 3.12 switched float sum() to compensated summation.
+        self._compensated_sum = sys.version_info >= (3, 12)
 
     def _use_helper(self, name: str) -> str:
-        if name in INDEX_ERROR_HELPERS:
-            self._uses_index_error = True
         if name not in self._helper_set:
             self._helper_set.add(name)
             self._helpers.append(name)
         return name
-
-    def _mark_exc_used(self, exc_name: str) -> None:
-        if exc_name == "IndexError":
-            self._uses_index_error = True
-        elif exc_name == "KeyError":
-            self._uses_key_error = True
-        elif exc_name == "TypeError":
-            self._uses_type_error = True
-        elif exc_name == "RuntimeError":
-            self._uses_runtime_error = True
-        elif exc_name == "AssertionError":
-            self._uses_assertion_error = True
-        elif exc_name == "NotImplementedError":
-            self._uses_not_implemented_error = True
-        elif exc_name == "LookupError":
-            self._uses_index_error = True
-            self._uses_key_error = True
 
     def _prop(self, expr_code: str) -> str:
         """Propagate a Result: `?` outside try, or `break 'try_N Err(e)` inside try."""
@@ -122,7 +137,7 @@ class _RustEmitter(
             saved_f = self._finally_stack
             self._finally_stack = []
             try:
-                for fb in reversed(saved_f):
+                for fb, _depth in reversed(saved_f):
                     for s in fb:
                         lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
             finally:
@@ -132,16 +147,11 @@ class _RustEmitter(
         return [f"{pad}return Err({err_code});"]
 
     def _exc_ancestors(self, exc_name: str) -> set[str]:
-        out = {exc_name}
-        cur = exc_name
-        while cur in self._exc_map:
-            cur = self._exc_map[cur].base
+        out = {exc_name, "Exception"}
+        cur: str | None = exc_name
+        while cur is not None:
             out.add(cur)
-        if cur in ("IndexError", "KeyError"):
-            out.add("LookupError")
-        if cur in ("ZeroDivisionError", "OverflowError"):
-            out.add("ArithmeticError")
-        out.add("Exception")
+            cur = self._exc_map[cur].base if cur in self._exc_map else EXC_PARENTS.get(cur)
         return out
 
     def _matching_patterns(self, exc_names: tuple[str, ...]) -> str:
@@ -149,16 +159,149 @@ class _RustEmitter(
             return "_"
         pats: list[str] = []
         target_set = set(exc_names)
-        for ename in target_set:
-            self._mark_exc_used(ename)
         for bname, variant in EXC_TO_VARIANT.items():
             if self._exc_ancestors(bname) & target_set:
-                self._mark_exc_used(bname)
                 pats.append(f"CoreError::{variant}(_)")
+                if variant == "Key":
+                    pats.append("CoreError::KeyRepr(_)")
+                elif variant == "Overflow":
+                    pats.append("CoreError::Limit(_)")
         for ce in self.module.exceptions:
             if self._exc_ancestors(ce.name) & target_set:
                 pats.append(f"CoreError::Custom({ce.exc_id}_u32, _)")
         return " | ".join(pats) if pats else "_"
+
+    def _bail(self, err_code: str) -> str:
+        """Diverging Rust expression that raises `err_code` from the current position."""
+        if self._try_label is None:
+            return f"return Err({err_code})"
+        return f"break '{self._try_label} Err({err_code})"
+
+    @contextmanager
+    def _shadowing(self, *names: str) -> Iterator[None]:
+        """Hide outer parameter modes while an inner binding reuses one of `names`."""
+        saved = self._cur_param_modes
+        self._cur_param_modes = {k: v for k, v in saved.items() if k not in names}
+        try:
+            yield
+        finally:
+            self._cur_param_modes = saved
+
+    def _call_modes(self, call: CallExpr) -> tuple[ParamMode, ...]:
+        fn = self._func_map.get(call.func_name)
+        return tuple(p.mode for p in fn.params) if fn is not None else ()
+
+    def _is_self_mut(self, class_name: str, method: str) -> bool:
+        cls = self._class_map.get(class_name)
+        return cls is not None and any(m.name == method and m.self_mut for m in cls.methods)
+
+    def _changed_in(self, body: object, place: Expr) -> bool:
+        """Whether `body` rebinds or mutates the variable that `place` lives in."""
+        root = place_root(place)
+        return root is not None and any(
+            m.root == root
+            for m in find_mutations(body, call_modes=self._call_modes, self_mut=self._is_self_mut)
+        )
+
+    def _loop_source(
+        self, body: object, iterable: Expr, *, pad: str, checked: bool
+    ) -> tuple[list[str], str, bool]:
+        """(setup lines, reference to the iterated list, whether it changes under the loop).
+
+        CPython evaluates the iterable once and keeps iterating over that same list object.
+        """
+        change = iteration_changes(
+            body, iterable, call_modes=self._call_modes, self_mut=self._is_self_mut
+        )
+        if change.replaced:
+            tmp = self._next_tmp("iter")
+            ref = self._emit_ref_expr(iterable, checked=checked)
+            return [f"{pad}let {tmp} = (*({ref})).clone();"], f"&{tmp}", False
+        setup: list[str] = []
+        if (
+            change.in_place
+            and isinstance(iterable, IndexExpr)
+            and not isinstance(iterable.index, ConstExpr)
+        ):
+            tmp = self._next_tmp("at")
+            idx = _strip_outer_parens(self._emit_expr(iterable.index, checked=checked))
+            setup.append(f"{pad}let {tmp}: {iterable.index.ty.rust_type()} = {idx};")
+            iterable = replace(iterable, index=VarExpr(tmp, iterable.index.ty))
+        return setup, self._emit_ref_expr(iterable, checked=checked), change.in_place
+
+    def _hoist(self, expr: Expr, *, checked: bool) -> tuple[str, str]:
+        """(`let` prefix, value) that evaluates `expr` before the receiver is borrowed."""
+        code = self._emit_expr(expr, checked=checked)
+        if not isinstance(expr, TupleLitExpr):
+            code = _strip_outer_parens(code)
+        if isinstance(expr, (VarExpr, ConstExpr, ConstRefExpr)):
+            return "", code
+        tmp = self._next_tmp("arg")
+        return f"let {tmp}: {expr.ty.rust_type()} = {code}; ", tmp
+
+    def _hoist_ref(self, expr: Expr, *, checked: bool) -> tuple[str, str]:
+        if isinstance(expr, VarExpr):
+            return "", self._emit_ref_expr(expr, checked=checked)
+        pre, val = self._hoist(expr, checked=checked)
+        return pre, f"&{val}"
+
+    def _emit_place_mut(self, expr: Expr, *, checked: bool) -> str:
+        """Rust expression of type `&mut T` for a variable, element or field."""
+        if isinstance(expr, VarExpr):
+            return self._emit_mut_ref_var(expr.name)
+        if isinstance(expr, FieldAccessExpr) and not expr.is_property and not expr.is_boxed:
+            owner = self._emit_place_mut(expr.receiver, checked=checked)
+            return f"&mut ({owner}).{_rust_ident(expr.field_name)}"
+        if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, ListType):
+            owner = self._emit_place_mut(expr.value, checked=checked)
+            pre, idx = self._hoist(expr.index, checked=checked)
+            found = self._prop(f"{self._use_helper('py_list_get_mut')}({owner}, {idx})")
+            return f"{{ {pre}{found} }}" if pre else f"({found})"
+        if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, DictType):
+            owner = self._emit_place_mut(expr.value, checked=checked)
+            pre, key = self._hoist(expr.index, checked=checked)
+            tmp = self._next_tmp("key")
+            with self._shadowing(tmp):
+                err = self._key_error(VarExpr(tmp, expr.index.ty), checked=checked)
+            found = self._prop(f"({owner}).get_mut(&{tmp}).ok_or_else(|| {err})")
+            return f"{{ {pre}let {tmp} = {key}; {found} }}"
+        return f"&mut ({self._emit_expr(expr, checked=checked)})"
+
+    def _key_error(self, key: Expr, *, checked: bool) -> str:
+        """`CoreError` carrying the missing dict/set key."""
+        ref = self._emit_ref_expr(key, checked=checked)
+        if key.ty == Type.STR:
+            return f"CoreError::Key(({ref}).to_string())"
+        self._use_helper("PyRepr")
+        return f"CoreError::KeyRepr(PyRepr::py_repr({ref}))"
+
+    def _ordering(self, ty: PyrsType, a: str, b: str) -> str:
+        """Rust `Ordering` between references `a` and `b`, matching Python's `<`."""
+        if ty == Type.FLOAT:
+            return f"{self._use_helper('py_cmp_f64')}({a}, {b})"
+        if isinstance(ty, TupleType) and contains_float(ty):
+            parts = [
+                self._ordering(e, f"&({a}).{i}", f"&({b}).{i}") for i, e in enumerate(ty.elems)
+            ]
+            return parts[0] + "".join(f".then_with(|| {p})" for p in parts[1:])
+        return f"({a}).cmp({b})"
+
+    def _truthy(self, ty: PyrsType, ref: str) -> str:
+        """Python truth value of the value behind reference `ref`."""
+        if ty == Type.BOOL:
+            return f"*({ref})"
+        if ty == Type.INT:
+            return f"*({ref}) != 0_i64"
+        if ty == Type.FLOAT:
+            return f"*({ref}) != 0.0_f64"
+        if isinstance(ty, OptionalType):
+            return f"({ref}).as_ref().is_some_and(|__o| {self._truthy(ty.inner, '__o')})"
+        if isinstance(ty, TupleType):
+            return "true"
+        if ty == Type.STR or isinstance(ty, (ListType, DictType, SetType)):
+            return f"!({ref}).is_empty()"
+        # Dataclass instances are truthy; the frontend rejects those defining __len__.
+        return "true"
 
     def _next_tmp(self, prefix: str = "tmp") -> str:
         idx = self._tmp_counter
@@ -255,7 +398,7 @@ class _RustEmitter(
 
     def _py_rust_type(self, ty: PyrsType) -> str:
         if isinstance(ty, ClassType):
-            return f"Py{ty.name}"
+            return py_class_ident(ty.name)
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}"
         if isinstance(ty, ListType):
@@ -264,8 +407,7 @@ class _RustEmitter(
             return f"std::collections::HashSet<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, DictType):
             return (
-                f"std::collections::HashMap<{self._py_rust_type(ty.key)}, "
-                f"{self._py_rust_type(ty.value)}>"
+                f"indexmap::IndexMap<{self._py_rust_type(ty.key)}, {self._py_rust_type(ty.value)}>"
             )
         if isinstance(ty, OptionalType):
             return f"Option<{self._py_rust_type(ty.inner)}>"
@@ -293,7 +435,7 @@ class _RustEmitter(
             vc = self._py_to_core(ty.value, "__v")
             return (
                 f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc}))"
-                ".collect::<std::collections::HashMap<_, _>>()"
+                ".collect::<indexmap::IndexMap<_, _>>()"
             )
         if isinstance(ty, TupleType):
             parts = ", ".join(self._py_to_core(e, f"__t.{i}") for i, e in enumerate(ty.elems))
@@ -306,7 +448,7 @@ class _RustEmitter(
         if not self._contains_class(ty):
             return expr
         if isinstance(ty, ClassType):
-            return f"Py{ty.name} {{ inner: {expr} }}"
+            return f"{py_class_ident(ty.name)} {{ inner: {expr} }}"
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}::from({expr})"
         if isinstance(ty, ListType):
@@ -320,7 +462,7 @@ class _RustEmitter(
             vc = self._core_to_py(ty.value, "__v")
             return (
                 f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc}))"
-                ".collect::<std::collections::HashMap<_, _>>()"
+                ".collect::<indexmap::IndexMap<_, _>>()"
             )
         if isinstance(ty, TupleType):
             parts = ", ".join(self._core_to_py(e, f"__t.{i}") for i, e in enumerate(ty.elems))
@@ -329,30 +471,57 @@ class _RustEmitter(
             return f"{{ let __t = {expr}; ({parts}) }}"
         return expr
 
+    def _map_err_arms(self, variants: tuple[str, ...]) -> list[str]:
+        arms: list[str] = []
+        for v in variants:
+            if v == "Custom":
+                continue
+            exc = _VARIANT_TO_PYEXC[v]
+            if v == "KeyRepr":
+                # Rebuild integer keys so that `exc.args[0]` equals the missing key.
+                arms.append(
+                    "            CoreError::KeyRepr(msg) => match msg.parse::<i64>() {\n"
+                    f"                Ok(key) => {exc}::new_err(key),\n"
+                    f"                Err(_) => {exc}::new_err(msg),\n"
+                    "            },"
+                )
+            else:
+                arms.append(f"            CoreError::{v}(msg) => {exc}::new_err(msg),")
+        for ce in self.module.exceptions:
+            arms.append(
+                f"            CoreError::Custom({ce.exc_id}_u32, msg) => "
+                f"super::{_rust_ident(ce.name)}::new_err(msg),"
+            )
+        if "Custom" in variants:
+            arms.append(
+                "            CoreError::Custom(_, msg) => "
+                "pyo3::exceptions::PyException::new_err(msg),"
+            )
+        return arms
+
+    def _emit_constant(self, c: ConstDeclIR) -> str:
+        cname = _rust_ident(c.name)
+        if c.ty == Type.STR:
+            assert isinstance(c.value.value, str)
+            return f"    pub const {cname}: &str = {_rust_str(c.value.value)};"
+        lit = self._emit_expr(c.value, checked=False)
+        return f"    pub const {cname}: {c.ty.rust_type()} = {lit};"
+
     def emit(self) -> str:
         self._collect_all_unions()
+        self._recursive_fns = self._find_recursive_functions()
         class_blocks = [self._emit_core_class(cls) for cls in self.module.classes]
         func_blocks = [self._emit_core_function(fn) for fn in self.module.functions]
+        const_lines = [self._emit_constant(c) for c in self.module.constants]
+        py_blocks = [self._emit_py_class(cls) for cls in self.module.classes]
+        py_blocks += [self._emit_py_wrapper(f) for f in self.module.functions if not f.is_private]
+        # Emitting bodies registers any union types they use.
+        core_unions = [self._emit_core_union(u) for u in self._union_types.values()]
+        py_unions = [self._emit_py_union(u) for u in self._union_types.values()]
 
-        core_error_variants = [
-            "        ZeroDivision(String),",
-            "        Value(String),",
-            "        Overflow(String),",
-        ]
-        if self._uses_index_error:
-            core_error_variants.append("        Index(String),")
-        if self._uses_key_error:
-            core_error_variants.append("        Key(String),")
-        if self._uses_type_error:
-            core_error_variants.append("        Type(String),")
-        if self._uses_runtime_error:
-            core_error_variants.append("        Runtime(String),")
-        if self._uses_assertion_error:
-            core_error_variants.append("        Assertion(String),")
-        if self._uses_not_implemented_error:
-            core_error_variants.append("        NotImplemented(String),")
-        if self.module.exceptions:
-            core_error_variants.append("        Custom(u32, String),")
+        array_helpers = [ARRAY_HELPER_DEFS[h] for h in self._helpers if h in ARRAY_HELPER_DEFS]
+        core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
+        body = "\n".join([*core_blocks, *py_blocks])
 
         lines: list[str] = [
             "// Generated by py-rs. Do not edit manually.",
@@ -362,181 +531,21 @@ class _RustEmitter(
             "",
         ]
         if self._use_runtime_crate:
-            lines.append("    #[allow(unused_imports)]")
-            lines.append("    pub use pyrs_rt::*;")
+            variants = (*_VARIANT_TO_PYEXC, "Custom")
+            lines += ["    #[allow(unused_imports)]", "    pub use pyrs_rt::*;", *const_lines]
         else:
-            lines.extend(
-                [
-                    "    #[allow(dead_code)]",
-                    "    #[derive(Debug, Clone, PartialEq, Eq)]",
-                    "    pub enum CoreError {",
-                    *core_error_variants,
-                    "    }",
-                ]
-            )
-
-        if self._uses_error_message and not self._use_runtime_crate:
-            msg_arms = [
-                "                CoreError::ZeroDivision(m) => m.clone(),",
-                "                CoreError::Value(m) => m.clone(),",
-                "                CoreError::Overflow(m) => m.clone(),",
-            ]
-            if self._uses_index_error:
-                msg_arms.append("                CoreError::Index(m) => m.clone(),")
-            if self._uses_key_error:
-                msg_arms.append("                CoreError::Key(m) => m.clone(),")
-            if self._uses_type_error:
-                msg_arms.append("                CoreError::Type(m) => m.clone(),")
-            if self._uses_runtime_error:
-                msg_arms.append("                CoreError::Runtime(m) => m.clone(),")
-            if self._uses_assertion_error:
-                msg_arms.append("                CoreError::Assertion(m) => m.clone(),")
-            if self._uses_not_implemented_error:
-                msg_arms.append("                CoreError::NotImplemented(m) => m.clone(),")
-            if self.module.exceptions:
-                msg_arms.append("                CoreError::Custom(_, m) => m.clone(),")
-            lines.extend(
-                [
-                    "",
-                    "    impl CoreError {",
-                    "        #[allow(dead_code)]",
-                    "        pub fn message(&self) -> String {",
-                    "            match self {",
-                    *msg_arms,
-                    "            }",
-                    "        }",
-                    "    }",
-                ]
-            )
-
-        for c in self.module.constants:
-            cname = _rust_ident(c.name)
-            if c.ty == Type.STR:
-                assert isinstance(c.value.value, str)
-                esc = (
-                    c.value.value.replace("\\", "\\\\")
-                    .replace('"', '\\"')
-                    .replace("\n", "\\n")
-                    .replace("\r", "\\r")
-                    .replace("\t", "\\t")
+            runtime_blocks, variants = inline_runtime(self._helpers, body)
+            if self.module.exceptions and "Custom" not in variants:
+                runtime_blocks, variants = inline_runtime(
+                    self._helpers, body + "CoreError::Custom("
                 )
-                lines.append(f'    pub const {cname}: &str = "{esc}";')
-            else:
-                lit = self._emit_expr(c.value, checked=False)
-                lines.append(f"    pub const {cname}: {c.ty.rust_type()} = {lit};")
-
-        # Emit any helpers not provided by pyrs_rt (e.g. numpy ndarray helpers).
-        if not self._use_runtime_crate:
-            for helper_name in self._helpers:
-                lines.append("")
-                lines.append(HELPER_DEFS[helper_name])
-        else:
-            for helper_name in self._helpers:
-                if helper_name in ("py_arr1_get", "py_arr1_set", "py_arr2_get", "py_arr2_set"):
-                    lines.append("")
-                    lines.append(HELPER_DEFS[helper_name])
-
-        for uty in self._union_types.values():
-            lines.append("")
-            lines.append(self._emit_core_union(uty))
-
-        for block in class_blocks:
-            lines.append("")
-            lines.append(block)
-
-        for block in func_blocks:
-            lines.append("")
-            lines.append(block)
-
-        if self._use_runtime_crate:
-            exc_imports = [
-                "PyAssertionError",
-                "PyIndexError",
-                "PyKeyError",
-                "PyNotImplementedError",
-                "PyOverflowError",
-                "PyRuntimeError",
-                "PyTypeError",
-                "PyValueError",
-                "PyZeroDivisionError",
-            ]
-            map_err_arms = [
-                "            CoreError::ZeroDivision(msg) => PyZeroDivisionError::new_err(msg),",
-                "            CoreError::Value(msg) => PyValueError::new_err(msg),",
-                "            CoreError::Overflow(msg) => PyOverflowError::new_err(msg),",
-                "            CoreError::Index(msg) => PyIndexError::new_err(msg),",
-                "            CoreError::Key(msg) => PyKeyError::new_err(msg),",
-                "            CoreError::Type(msg) => PyTypeError::new_err(msg),",
-                "            CoreError::Runtime(msg) => PyRuntimeError::new_err(msg),",
-                "            CoreError::Assertion(msg) => PyAssertionError::new_err(msg),",
-                "            CoreError::NotImplemented(msg) => "
-                "PyNotImplementedError::new_err(msg),",
-            ]
-            for ce in self.module.exceptions:
-                map_err_arms.append(
-                    f"            CoreError::Custom({ce.exc_id}_u32, msg) => "
-                    f"super::{_rust_ident(ce.name)}::new_err(msg),"
-                )
-            map_err_arms.append(
-                "            CoreError::Custom(_, msg) => "
-                "pyo3::exceptions::PyException::new_err(msg),"
-            )
-        else:
-            exc_imports = ["PyOverflowError", "PyValueError", "PyZeroDivisionError"]
-            if self._uses_index_error:
-                exc_imports.append("PyIndexError")
-            if self._uses_key_error:
-                exc_imports.append("PyKeyError")
-            if self._uses_type_error:
-                exc_imports.append("PyTypeError")
-            if self._uses_runtime_error:
-                exc_imports.append("PyRuntimeError")
-            if self._uses_assertion_error:
-                exc_imports.append("PyAssertionError")
-            if self._uses_not_implemented_error:
-                exc_imports.append("PyNotImplementedError")
-            exc_imports.sort()
-
-            map_err_arms = [
-                "            CoreError::ZeroDivision(msg) => PyZeroDivisionError::new_err(msg),",
-                "            CoreError::Value(msg) => PyValueError::new_err(msg),",
-                "            CoreError::Overflow(msg) => PyOverflowError::new_err(msg),",
-            ]
-            if self._uses_index_error:
-                map_err_arms.append(
-                    "            CoreError::Index(msg) => PyIndexError::new_err(msg),"
-                )
-            if self._uses_key_error:
-                map_err_arms.append("            CoreError::Key(msg) => PyKeyError::new_err(msg),")
-            if self._uses_type_error:
-                map_err_arms.append(
-                    "            CoreError::Type(msg) => PyTypeError::new_err(msg),"
-                )
-            if self._uses_runtime_error:
-                map_err_arms.append(
-                    "            CoreError::Runtime(msg) => PyRuntimeError::new_err(msg),"
-                )
-            if self._uses_assertion_error:
-                map_err_arms.append(
-                    "            CoreError::Assertion(msg) => PyAssertionError::new_err(msg),"
-                )
-            if self._uses_not_implemented_error:
-                map_err_arms.append(
-                    "            CoreError::NotImplemented(msg) => "
-                    "PyNotImplementedError::new_err(msg),"
-                )
-            for ce in self.module.exceptions:
-                map_err_arms.append(
-                    f"            CoreError::Custom({ce.exc_id}_u32, msg) => "
-                    f"super::{_rust_ident(ce.name)}::new_err(msg),"
-                )
-            if self.module.exceptions:
-                map_err_arms.append(
-                    "            CoreError::Custom(_, msg) => "
-                    "pyo3::exceptions::PyException::new_err(msg),"
-                )
-
+            lines += [runtime_blocks[0], *const_lines]
+            for block in runtime_blocks[1:]:
+                lines += ["", block]
+        for block in core_blocks:
+            lines += ["", block]
         lines.append("}")
+
         if self.module.exceptions:
             lines.append("")
             for ce in self.module.exceptions:
@@ -546,6 +555,7 @@ class _RustEmitter(
                     f"{_rust_ident(ce.name)}, {base_rust});"
                 )
 
+        exc_imports = sorted({_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"})
         lines.extend(
             [
                 "",
@@ -556,51 +566,71 @@ class _RustEmitter(
                 "    use pyo3::prelude::*;",
             ]
         )
-        if self.module.uses_numpy:
+        if any(isinstance(f.return_ty, ArrayType) for f in self.module.functions):
             lines.append("    use numpy::IntoPyArray;")
         for ce in self.module.exceptions:
             lines.append("    #[pymodule_export]")
             lines.append(f"    use super::{_rust_ident(ce.name)};")
         if self.module.constants:
-            lines.extend(
-                [
-                    "",
-                    "    #[pymodule_init]",
-                    "    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
-                ]
-            )
-            for c in self.module.constants:
-                cname = _rust_ident(c.name)
-                lines.append(f'        m.add("{c.name}", core_impl::{cname})?;')
-            lines.extend(["        Ok(())", "    }"])
-        lines.extend(
-            [
+            lines += [
                 "",
-                "    fn map_err(err: CoreError) -> PyErr {",
-                "        match err {",
-                *map_err_arms,
-                "        }",
-                "    }",
+                "    #[pymodule_init]",
+                "    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
             ]
-        )
-
-        for cls in self.module.classes:
-            lines.append("")
-            lines.append(self._emit_py_class(cls))
-
-        for uty in self._union_types.values():
-            lines.append("")
-            lines.append(self._emit_py_union(uty))
-
-        for fn in self.module.functions:
-            if fn.is_private:
-                continue
-            lines.append("")
-            lines.append(self._emit_py_wrapper(fn))
-
-        lines.append("}")
-        lines.append("")
+            for c in self.module.constants:
+                lines.append(f'        m.add("{c.name}", core_impl::{_rust_ident(c.name)})?;')
+            lines += ["        Ok(())", "    }"]
+        lines += [
+            "",
+            "    fn map_err(err: CoreError) -> PyErr {",
+            "        match err {",
+            *self._map_err_arms(variants),
+            "        }",
+            "    }",
+        ]
+        n_cls = len(self.module.classes)
+        for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
+            lines += ["", block]
+        lines += ["}", ""]
         return "\n".join(lines)
+
+    def _find_recursive_functions(self) -> set[str]:
+        """Functions that can reach themselves through the module call graph."""
+        graph = {fn.name: called_functions(fn.body) for fn in self.module.functions}
+        recursive: set[str] = set()
+        for name in graph:
+            seen: set[str] = set()
+            stack = list(graph[name])
+            while stack:
+                cur = stack.pop()
+                if cur == name:
+                    recursive.add(name)
+                    break
+                if cur not in seen:
+                    seen.add(cur)
+                    stack.extend(graph.get(cur, ()))
+        return recursive
+
+    def _py_signature(self, fn: FunctionIR) -> list[str]:
+        """`#[pyo3(signature)]` attribute when defaults or parameter kinds need one."""
+        if all(p.default is None and p.kind == "normal" for p in fn.params):
+            return []
+        parts: list[str] = []
+        prev = None
+        for p in fn.params:
+            if prev == "posonly" and p.kind != "posonly":
+                parts.append("/")
+            if p.kind == "kwonly" and prev != "kwonly":
+                parts.append("*")
+            ident = _rust_ident(p.name)
+            if p.default is None:
+                parts.append(ident)
+            else:
+                parts.append(f"{ident}={self._emit_expr(p.default, checked=False)}")
+            prev = p.kind
+        if prev == "posonly":
+            parts.append("/")
+        return [f"    #[pyo3(signature = ({', '.join(parts)}))]"]
 
     def _emit_py_wrapper(self, fn: FunctionIR) -> str:
         has_array = any(isinstance(p.ty, ArrayType) for p in fn.params) or isinstance(
@@ -608,7 +638,9 @@ class _RustEmitter(
         )
         lt = "<'py>" if has_array else ""
         py_lt = "'py" if has_array else "'_"
-        py_params = [f"py: Python<{py_lt}>"]
+        # Keep the interpreter token from clashing with a user parameter called `py`.
+        py = "__py" if any(p.name == "py" for p in fn.params) else "py"
+        py_params = [f"{py}: Python<{py_lt}>"]
         pre_lines: list[str] = []
         call_arg_list: list[str] = []
         for p in fn.params:
@@ -647,13 +679,13 @@ class _RustEmitter(
             else self._py_rust_type(fn.return_ty)
         )
         fname = _rust_ident(fn.name)
-        call_expr = f"py.detach(|| core_impl::{fname}({call_args})).map_err(map_err)"
+        call_expr = f"{py}.detach(|| core_impl::{fname}({call_args})).map_err(map_err)"
         if isinstance(fn.return_ty, ArrayType):
             body = "\n".join(
                 [
                     *pre_lines,
                     f"        let __res = {call_expr}?;",
-                    "        Ok(__res.into_pyarray(py))",
+                    f"        Ok(__res.into_pyarray({py}))",
                 ]
             )
         elif self._contains_class(fn.return_ty):
@@ -667,15 +699,14 @@ class _RustEmitter(
             )
         else:
             body = "\n".join([*pre_lines, f"        {call_expr}"])
+        attrs = "\n".join(["    #[pyfunction]", *self._py_signature(fn)])
         return (
-            "    #[pyfunction]\n"
-            f"    fn {fname}{lt}({params_sig}) -> PyResult<{ret_rust}> {{\n"
-            f"{body}\n"
-            "    }"
+            f"{attrs}\n    fn {fname}{lt}({params_sig}) -> PyResult<{ret_rust}> {{\n{body}\n    }}"
         )
 
     def _emit_core_function(self, fn: FunctionIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in fn.params}
+        self._start_body(fn.body)
         param_parts: list[str] = []
         for p in fn.params:
             ident = _rust_ident(p.name)
@@ -700,6 +731,8 @@ class _RustEmitter(
         ret_rust = fn.return_ty.rust_type()
         fname = _rust_ident(fn.name)
         body_lines: list[str] = []
+        if fn.name in self._recursive_fns:
+            body_lines.append(f"        {self._use_helper('py_check_recursion')}()?;")
         for idx, stmt in enumerate(fn.body):
             is_tail = idx == len(fn.body) - 1 and isinstance(stmt, ReturnStmt)
             if is_tail:
@@ -735,7 +768,51 @@ class _RustEmitter(
             if mode in (ParamMode.BORROW, ParamMode.BORROW_MUT):
                 return ident
             return f"&{ident}"
+        if not expr.ty.is_copy and self._can_borrow(expr):
+            return self._emit_borrow(expr, checked=checked)
         return f"&({self._emit_expr(expr, checked=checked)})"
+
+    def _can_borrow(self, expr: Expr) -> bool:
+        """Whether an element can be borrowed in place instead of being cloned."""
+        root = place_root(expr)
+        if root is None or root in self._expr_mutated:
+            return False
+        node = expr
+        while not isinstance(node, VarExpr):
+            if isinstance(node, IndexExpr):
+                node = node.value
+                if not isinstance(node.ty, (ListType, DictType, TupleType)):
+                    return False
+            else:
+                assert isinstance(node, FieldAccessExpr)
+                node = node.receiver
+        return True
+
+    def _emit_borrow(self, expr: Expr, *, checked: bool) -> str:
+        if isinstance(expr, FieldAccessExpr):
+            owner = self._emit_ref_expr(expr.receiver, checked=checked)
+            return f"&({owner}).{_rust_ident(expr.field_name)}"
+        assert isinstance(expr, IndexExpr)
+        owner = self._emit_ref_expr(expr.value, checked=checked)
+        if isinstance(expr.value.ty, TupleType):
+            assert isinstance(expr.index, ConstExpr)
+            return f"&({owner}).{expr.index.value}"
+        if isinstance(expr.value.ty, DictType):
+            return self._emit_dict_lookup(
+                f"({owner}).get(__PYRS_KEY__)", expr.index, checked=checked
+            )
+        idx = self._emit_expr(expr.index, checked=checked)
+        return self._prop(f"{self._use_helper('py_list_get_ref')}({owner}, {idx})")
+
+    def _start_body(self, body: tuple[Stmt, ...]) -> None:
+        """Find variables that change in the middle of an expression, which rules out borrowing."""
+        whole = {id(n.value) for n in walk(body) if isinstance(n, ExprStmt)}
+        self._expr_mutated = {
+            m.root
+            for m in find_mutations(body, call_modes=self._call_modes, self_mut=self._is_self_mut)
+            if isinstance(m.node, (MethodCallExpr, CallExpr))
+            and (isinstance(m.node, CallExpr) or id(m.node) not in whole)
+        }
 
     def _emit_mut_ref_var(self, name: str) -> str:
         ident = _rust_ident(name)

@@ -22,17 +22,32 @@
 | **9** | Third-party ecosystem accelerators & plugin registry (`pyrs_ext`) | PENDING | — | |
 | **10** | Escape/alias optimization, bounds-check hoisting, incremental builds, CPython conformance suite | PENDING | — | |
 
+## Hardening Pass (2026-12-26, uncommitted)
+
+Done from the waves above: ordered `dict`, `:=`, value-returning `and`/`or`, starred unpacking, slice assignment, the format mini-language, `self.xs.append()` (1B); defaults, positional-only and keyword-only parameters (2); `match` subset (3); `if __name__ == "__main__"` ignored (4); per-function CPython fallback (part of 5 and 8).
+
+### Remaining for production, in priority order
+
+1. **Commit, CI and release**: no CI exists. Needs Linux, macOS and Windows on every supported Python version; only Linux x86_64 with Python 3.12 has been tested.
+2. **Coverage of real code**: only 84 of 10,788 top-level functions in the standard library and installed packages compile unchanged. About 65% use a module, class, global or function that stays in Python, 12% lack annotations and 11% are decorated. Needs calls from compiled code back into Python, support for classes, and type inference.
+3. **Dataclasses in `accelerate()`**: functions using classes stay in Python, because a compiled class is a different type.
+4. **Missing language features**: `bytes`, big integers, `print`, nested functions and closures, generators, `*args`/`**kwargs`, `with`, inheritance, async.
+5. **NumPy**: arrays beyond 2 dimensions, slicing, broadcasting and reductions such as `.sum()`.
+6. **Speed**: boundary copies of large lists, bounds checks in hot loops, one heap string per character in string loops, dict hashing, multi-core loops and SIMD.
+7. **Multi-file packages**: each file is compiled on its own.
+8. **Assurance**: longer fuzzing, an external security review of the build cache (it loads native code), and use in a real project.
+
 ## Test Counts (Cumulative)
 
 | Suite | Count | Status |
 | :--- | :---: | :---: |
-| `tests/unit` | 72 | PASS |
+| `tests/unit` | 85 | PASS |
 | `tests/golden` | 3 | PASS |
-| `tests/e2e` | 44 | PASS |
+| `tests/e2e` | 434 | PASS |
 | `tests/fuzz` | 7 | PASS |
 | `tests/conformance` | 0 | — |
-| `runtime/` `cargo test` | 5 | PASS |
-| **Total** | **131** | **PASS** |
+| `_runtime/` `cargo test` | 6 | PASS |
+| **Total** | **535** | **PASS** |
 
 ## Latest Benchmarks (`benchmarks/suite/run.py`, Wave 0)
 

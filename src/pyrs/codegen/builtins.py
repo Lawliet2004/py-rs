@@ -9,18 +9,34 @@ from pyrs.codegen.helpers import (
 from pyrs.ir import (
     ArrayType,
     CallExpr,
-    DictType,
+    Expr,
     GenReduceExpr,
     ListType,
     MathCallExpr,
-    OptionalType,
     ParamMode,
-    SetType,
+    PyrsType,
     SortedCallExpr,
     TupleType,
     Type,
     VarExpr,
 )
+
+# math functions on integers, implemented as `py_<name>` in the runtime.
+_INT_MATH = frozenset({"gcd", "lcm", "isqrt", "factorial", "comb"})
+
+# math functions that can hit a domain or range error, mapped to the f64 method.
+_CHECKED_MATH = {
+    "sin": "sin",
+    "cos": "cos",
+    "tan": "tan",
+    "asin": "asin",
+    "acos": "acos",
+    "sinh": "sinh",
+    "cosh": "cosh",
+    "exp": "exp",
+    "exp2": "exp2",
+    "expm1": "exp_m1",
+}
 
 
 class _BuiltinsMixin:
@@ -28,86 +44,138 @@ class _BuiltinsMixin:
 
     def _emit_math_call(self, expr: MathCallExpr, *, checked: bool) -> str:
         name = expr.name
-        if name == "pow":
-            a0 = self._as_float(expr.args[0], checked=checked)
-            a1 = self._as_float(expr.args[1], checked=checked)
-            return f"({a0}).powf({a1})"
-        a0 = _strip_outer_parens(self._as_float(expr.args[0], checked=checked))
-        if name == "sqrt":
-            return self._prop(f"{self._use_helper('py_math_sqrt')}({a0})")
-        if name == "log":
-            return self._prop(f"{self._use_helper('py_math_log')}({a0})")
-        if name == "log10":
-            return self._prop(f"{self._use_helper('py_math_log10')}({a0})")
-        if name == "floor":
-            return self._prop(f"{self._use_helper('py_math_floor')}({a0})")
-        if name == "ceil":
-            return self._prop(f"{self._use_helper('py_math_ceil')}({a0})")
-        if name == "fabs":
-            return f"({a0}).abs()"
-        if name == "isnan":
-            return f"({a0}).is_nan()"
-        if name == "isinf":
-            return f"({a0}).is_infinite()"
-        # sin, cos, tan, exp
-        return f"({a0}).{name}()"
+        if name in _INT_MATH:
+            args = ", ".join(self._emit_expr(a, checked=checked) for a in expr.args)
+            return self._prop(f"{self._use_helper(f'py_{name}')}({args})")
+        if name in ("floor", "ceil", "trunc") and expr.args[0].ty == Type.INT:
+            return self._emit_expr(expr.args[0], checked=checked)
+        args_f = [_strip_outer_parens(self._as_float(a, checked=checked)) for a in expr.args]
+        a0 = args_f[0]
+        if name in ("log", "log2", "log10"):
+            check = self._use_helper("py_math_log_arg")
+            method = {"log": "ln"}.get(name, name)
+            num = f"{self._prop(f'{check}({a0})')}.{method}()"
+            if len(args_f) == 1:
+                return num
+            den = f"{self._prop(f'{check}({args_f[1]})')}.ln()"
+            return self._prop(f"{self._use_helper('py_div_f64')}({num}, {den})")
+        if name == "trunc":
+            return self._prop(f"{self._use_helper('py_float_to_i64')}({a0})")
+        if name in ("sqrt", "floor", "ceil", "log1p", "pow", "fmod"):
+            return self._prop(f"{self._use_helper(f'py_math_{name}')}({', '.join(args_f)})")
+        if name in _CHECKED_MATH:
+            tmp = self._next_tmp("m")
+            helper = self._use_helper("py_math_check")
+            call = self._prop(f"{helper}({tmp}, {tmp}.{_CHECKED_MATH[name]}())")
+            return f"{{ let {tmp}: f64 = {a0}; {call} }}"
+        if name in ("atan2", "hypot", "copysign"):
+            return f"({a0}).{name}({args_f[1]})"
+        if name == "degrees":
+            return f"(({a0}) * (180.0_f64 / std::f64::consts::PI))"
+        if name == "radians":
+            return f"(({a0}) * (std::f64::consts::PI / 180.0_f64))"
+        method = {
+            "fabs": "abs",
+            "isnan": "is_nan",
+            "isinf": "is_infinite",
+            "isfinite": "is_finite",
+        }.get(name, name)
+        return f"({a0}).{method}()"
 
     def _emit_sorted_call(self, expr: SortedCallExpr, *, checked: bool) -> str:
-        tmp = self._next_tmp("sorted")
+        assert isinstance(expr.iterable.ty, ListType)
+        elem = expr.iterable.ty.elem
         it_ref = self._emit_ref_expr(expr.iterable, checked=checked)
-        if expr.key_body is not None and expr.key_param is not None:
-            kp = _rust_ident(expr.key_param)
-            kty = expr.key_body.ty
-            kcode = self._emit_expr(expr.key_body, checked=checked)
-            # Pair each element with its computed key, sort by key, unwrap elements.
-            ktmp = self._next_tmp("keyed")
-            cmp = "a.0.total_cmp(&b.0)" if kty == Type.FLOAT else "a.0.cmp(&b.0)"
-            rev_stmt = ""
-            if expr.reverse is not None:
-                rc = self._emit_expr(expr.reverse, checked=checked)
-                rev_stmt = f" if {rc} {{ {ktmp}.reverse(); }}"
+        if expr.key_body is None or expr.key_param is None:
+            tmp = self._next_tmp("sorted")
             return (
-                f"{{ let mut {ktmp}: Vec<({kty.rust_type()}, {expr.ty.elem.rust_type()})> = "
-                f"Vec::new(); "
-                f"for {kp} in ({it_ref}).iter().cloned() {{ "
-                f"let __k = {kcode}; {ktmp}.push((__k, {kp})); }} "
-                f"{ktmp}.sort_by(|a, b| {cmp});{rev_stmt} "
-                f"{ktmp}.into_iter().map(|(_, v)| v).collect::<{expr.ty.rust_type()}>() }}"
+                f"{{ let mut {tmp} = (*({it_ref})).clone(); "
+                f"{self._emit_sort_in_place(tmp, elem, expr.reverse, checked=checked)}; {tmp} }}"
             )
-        elem_ty = expr.ty.elem
-        cmp = "|a, b| a.total_cmp(b)" if elem_ty == Type.FLOAT else "|a, b| a.cmp(b)"
-        rev_stmt = ""
-        if expr.reverse is not None:
-            rc = self._emit_expr(expr.reverse, checked=checked)
-            rev_stmt = f" if {rc} {{ {tmp}.reverse(); }}"
-        return f"{{ let mut {tmp} = (*({it_ref})).clone(); {tmp}.sort_by({cmp});{rev_stmt} {tmp} }}"
+        kp = _rust_ident(expr.key_param)
+        kty = expr.key_body.ty
+        with self._shadowing(expr.key_param):
+            kcode = self._emit_expr(expr.key_body, checked=checked)
+        if expr.pick is not None:
+            best = self._next_tmp("best")
+            better = "is_lt" if expr.pick == "min" else "is_gt"
+            replace = f"{self._ordering(kty, '&__k', '&__b.0')}.{better}()"
+            loop = (
+                f"let mut {best}: Option<({kty.rust_type()}, {elem.rust_type()})> = None; "
+                f"for {kp} in ({it_ref}).iter().cloned() {{ let __k = {kcode}; "
+                f"if {best}.as_ref().is_none_or(|__b| {replace}) "
+                f"{{ {best} = Some((__k, {kp})); }} }}"
+            )
+            found = self._prop(
+                f"{best}.map(|__b| __b.1).ok_or_else(|| CoreError::Value("
+                f'"{expr.pick}() iterable argument is empty".to_string()))'
+            )
+            return f"{{ {loop} {found} }}"
+        ktmp = self._next_tmp("keyed")
+        return (
+            f"{{ let mut {ktmp}: Vec<({kty.rust_type()}, {elem.rust_type()})> = Vec::new(); "
+            f"for {kp} in ({it_ref}).iter().cloned() {{ "
+            f"let __k = {kcode}; {ktmp}.push((__k, {kp})); }} "
+            f"{self._emit_sort_in_place(ktmp, kty, expr.reverse, checked=checked, field='.0')}; "
+            f"{ktmp}.into_iter().map(|(_, v)| v).collect::<{expr.ty.rust_type()}>() }}"
+        )
+
+    def _emit_sort_in_place(
+        self,
+        target: str,
+        ty: PyrsType,
+        reverse: Expr | None,
+        *,
+        checked: bool,
+        field: str = "",
+    ) -> str:
+        """Stable in-place sort. `reverse=True` keeps equal elements in order, as CPython does."""
+        fwd = self._ordering(ty, f"&a{field}" if field else "a", f"&b{field}" if field else "b")
+        if reverse is None:
+            return f"{target}.sort_by(|a, b| {fwd})"
+        rev = self._emit_expr(reverse, checked=checked)
+        return (
+            f"if {rev} {{ {target}.sort_by(|a, b| {fwd}.reverse()) }} "
+            f"else {{ {target}.sort_by(|a, b| {fwd}) }}"
+        )
 
     def _emit_gen_reduce(self, expr: GenReduceExpr, *, checked: bool) -> str:
         target = _rust_ident(expr.target)
         src = self._emit_comp_iter_source(expr.iterable, checked=checked)
-        elt_code = self._emit_expr(expr.elt, checked=checked)
+        with self._shadowing(expr.target):
+            elt_code = self._emit_expr(expr.elt, checked=checked)
+            cc = (
+                _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+                if expr.cond is not None
+                else None
+            )
         acc = self._next_tmp("red")
         if expr.func == "any":
             step = f"if {elt_code} {{ {acc} = true; break; }}"
-            if expr.cond is not None:
-                cc = _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+            if cc is not None:
                 step = f"if {cc} {{ {step} }}"
             return f"{{ let mut {acc}: bool = false; for {target} in {src} {{ {step} }} {acc} }}"
         if expr.func == "all":
             step = f"if !({elt_code}) {{ {acc} = false; break; }}"
-            if expr.cond is not None:
-                cc = _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+            if cc is not None:
                 step = f"if {cc} {{ {step} }}"
             return f"{{ let mut {acc}: bool = true; for {target} in {src} {{ {step} }} {acc} }}"
         # sum
         zero = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
+        if expr.ty == Type.FLOAT and self._compensated_sum:
+            guard = f"if {cc} " if cc is not None else ""
+            add = f"{acc}.add({elt_code});"
+            add = f"{guard}{{ {add} }}" if guard else add
+            return (
+                f"{{ let mut {acc} = {self._use_helper('PyFloatSum')}::new(0.0_f64); "
+                f"for {target} in {src} {{ {add} }} {acc}.finish() }}"
+            )
         if checked and expr.ty == Type.INT:
             helper = self._use_helper("py_checked_add")
             step = f"{acc} = {self._prop(f'{helper}({acc}, {elt_code})')};"
         else:
             step = f"{acc} += {elt_code};"
-        if expr.cond is not None:
-            cc = _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
+        if cc is not None:
             step = f"if {cc} {{ {step} }}"
         return (
             f"{{ let mut {acc}: {expr.ty.rust_type()} = {zero}; "
@@ -118,6 +186,8 @@ class _BuiltinsMixin:
         if not expr.is_builtin:
             callee = self._func_map.get(expr.func_name)
             arg_strs: list[str] = []
+            changes = any(p.mode == ParamMode.BORROW_MUT for p in (callee.params if callee else ()))
+            setup = ""
             for idx, a in enumerate(expr.args):
                 mode = callee.params[idx].mode if callee is not None else ParamMode.OWNED
                 if isinstance(a.ty, ArrayType):
@@ -127,16 +197,60 @@ class _BuiltinsMixin:
                         arg_strs.append(f"{_rust_ident(a.name)}.view_mut()")
                     else:
                         arg_strs.append(self._emit_expr(a, checked=checked))
+                elif mode == ParamMode.BORROW_MUT:
+                    arg_strs.append(self._emit_place_mut(a, checked=checked))
+                elif changes:
+                    # Finish the other arguments before anything is borrowed for writing.
+                    hoist = self._hoist_ref if mode == ParamMode.BORROW else self._hoist
+                    pre, code = hoist(a, checked=checked)
+                    setup += pre
+                    arg_strs.append(code)
                 elif mode == ParamMode.BORROW:
                     arg_strs.append(self._emit_ref_expr(a, checked=checked))
-                elif mode == ParamMode.BORROW_MUT and isinstance(a, VarExpr):
-                    arg_strs.append(self._emit_mut_ref_var(a.name))
                 else:
                     arg_strs.append(self._emit_expr(a, checked=checked))
             args_code = ", ".join(arg_strs)
-            return self._prop(f"{_rust_ident(expr.func_name)}({args_code})")
+            return self._block(setup, self._prop(f"{_rust_ident(expr.func_name)}({args_code})"))
 
         name = expr.func_name
+        if name == "__range":
+            return f"({self._emit_comp_iter_source(expr, checked=checked)}).collect::<Vec<i64>>()"
+        if name == "__flatten":
+            nested = self._emit_expr(expr.args[0], checked=checked)
+            return f"({nested}).into_iter().flatten().collect::<Vec<_>>()"
+        if name == "__unpack":
+            assert isinstance(expr.ty, TupleType)
+            n = len(expr.ty.elems)
+            tmp = self._next_tmp("seq")
+            seq = self._emit_ref_expr(expr.args[0], checked=checked)
+            check = self._prop(f"{self._use_helper('py_check_unpack')}({tmp}.len(), {n})")
+            items = ", ".join(f"{tmp}[{i}].clone()" for i in range(n)) + ("," if n == 1 else "")
+            return f"{{ let {tmp} = {seq}; {check}; ({items}) }}"
+        if name in ("__and", "__or"):
+            left, right = expr.args
+            tmp = self._next_tmp("bool")
+            left_c = self._emit_expr(left, checked=checked)
+            right_c = self._emit_expr(right, checked=checked)
+            keep = "" if name == "__or" else "!"
+            return (
+                f"{{ let {tmp} = {left_c}; "
+                f"if {keep}({self._truthy(left.ty, f'&{tmp}')}) {{ {tmp} }} else {{ {right_c} }} }}"
+            )
+        if name == "enumerate":
+            src = self._emit_comp_iter_source(expr.args[0], checked=checked)
+            off = self._emit_expr(expr.args[1], checked=checked) if len(expr.args) == 2 else "0_i64"
+            tmp = self._next_tmp("start")
+            return (
+                f"{{ let {tmp}: i64 = {off}; ({src}).enumerate()"
+                f".map(|(__i, __v)| (__i as i64 + {tmp}, __v)).collect::<Vec<_>>() }}"
+            )
+        if name == "zip":
+            srcs = [self._emit_comp_iter_source(a, checked=checked) for a in expr.args]
+            names = [f"__z{i}" for i in range(len(srcs))]
+            chain, pat = f"({srcs[0]})", names[0]
+            for src, var in zip(srcs[1:], names[1:], strict=True):
+                chain, pat = f"{chain}.zip({src})", f"({pat}, {var})"
+            return f"{chain}.map(|{pat}| ({', '.join(names)})).collect::<Vec<_>>()"
         if name == "len":
             arg = expr.args[0]
             if isinstance(arg.ty, TupleType):
@@ -151,8 +265,8 @@ class _BuiltinsMixin:
                 return f"({recv}.chars().count() as i64)"
             return f"({recv}.len() as i64)"
         if name == "set":
-            arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-            return f"({arg_ref}).iter().cloned().collect::<std::collections::HashSet<_>>()"
+            src = self._emit_comp_iter_source(expr.args[0], checked=checked)
+            return f"({src}).collect::<std::collections::HashSet<_>>()"
         if name == "int":
             if not expr.args:
                 return "0_i64"
@@ -192,43 +306,25 @@ class _BuiltinsMixin:
         if name == "str":
             if not expr.args:
                 return "String::new()"
-            arg = expr.args[0]
-            code = self._emit_expr(arg, checked=checked)
-            if arg.ty == Type.STR:
-                return code
-            if arg.ty == Type.INT:
-                return f"({code}).to_string()"
-            if arg.ty == Type.FLOAT:
-                helper = self._use_helper("py_float_str")
-                return f"{helper}({code})"
-            if arg.ty == Type.BOOL:
-                return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
+            return self._emit_str_of(expr.args[0], checked=checked)
         if name == "bool":
             if not expr.args:
                 return "false"
             arg = expr.args[0]
-            if arg.ty == Type.STR or isinstance(arg.ty, (ListType, DictType, SetType)):
-                ref_a = self._emit_ref_expr(arg, checked=checked)
-                return f"(!({ref_a}).is_empty())"
-            if isinstance(arg.ty, OptionalType):
-                ref_a = self._emit_ref_expr(arg, checked=checked)
-                return f"({ref_a}).is_some()"
-            code = self._emit_expr(arg, checked=checked)
             if arg.ty == Type.BOOL:
-                return code
-            if arg.ty == Type.INT:
-                return f"({code} != 0_i64)"
-            if arg.ty == Type.FLOAT:
-                return f"({code} != 0.0_f64)"
+                return self._emit_expr(arg, checked=checked)
+            return f"({self._truthy(arg.ty, self._emit_ref_expr(arg, checked=checked))})"
         if name == "list":
             if not expr.args:
                 return "Vec::new()"
-            arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-            return f"({arg_ref}).iter().cloned().collect::<Vec<_>>()"
+            src = self._emit_comp_iter_source(expr.args[0], checked=checked)
+            return f"({src}).collect::<Vec<_>>()"
         if name == "dict":
             if not expr.args:
-                return "std::collections::HashMap::new()"
+                return "indexmap::IndexMap::new()"
             arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            if isinstance(expr.args[0].ty, ListType):
+                return f"({arg_ref}).iter().cloned().collect::<indexmap::IndexMap<_, _>>()"
             return f"(*({arg_ref})).clone()"
         if name == "ord":
             helper = self._use_helper("py_ord")
@@ -243,18 +339,7 @@ class _BuiltinsMixin:
             code = self._emit_expr(expr.args[0], checked=checked)
             return f"{helper}({code})"
         if name == "repr":
-            arg = expr.args[0]
-            if arg.ty == Type.STR:
-                helper = self._use_helper("py_str_repr")
-                return f"{helper}({self._emit_ref_expr(arg, checked=checked)})"
-            code = self._emit_expr(arg, checked=checked)
-            if arg.ty == Type.INT:
-                return f"({code}).to_string()"
-            if arg.ty == Type.FLOAT:
-                helper = self._use_helper("py_float_str")
-                return f"{helper}({code})"
-            if arg.ty == Type.BOOL:
-                return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
+            return self._emit_str_of(expr.args[0], checked=checked, is_repr=True)
         if name == "abs":
             arg = expr.args[0]
             code = self._emit_expr(arg, checked=checked)
@@ -268,14 +353,17 @@ class _BuiltinsMixin:
                 helper = self._use_helper("py_round_i64")
                 a0 = _strip_outer_parens(self._as_float(expr.args[0], checked=checked))
                 return self._prop(f"{helper}({a0})")
-            helper = self._use_helper("py_round_ndigits")
-            a0 = self._as_float(expr.args[0], checked=checked)
-            a1 = self._emit_expr(expr.args[1], checked=checked)
-            return f"{helper}({a0}, {a1})"
-        if name == "divmod":
-            helper = self._use_helper("py_divmod_i64")
+            is_int = expr.args[0].ty == Type.INT
+            helper = self._use_helper("py_round_int_ndigits" if is_int else "py_round_ndigits")
             a0 = self._emit_expr(expr.args[0], checked=checked)
             a1 = self._emit_expr(expr.args[1], checked=checked)
+            return self._prop(f"{helper}({a0}, {a1})")
+        if name == "divmod":
+            is_int = expr.ty == TupleType((Type.INT, Type.INT))
+            helper = self._use_helper("py_divmod_i64" if is_int else "py_divmod_f64")
+            emit = self._emit_expr if is_int else self._as_float
+            a0 = emit(expr.args[0], checked=checked)
+            a1 = emit(expr.args[1], checked=checked)
             return self._prop(f"{helper}({a0}, {a1})")
         if name == "pow":
             if len(expr.args) == 3:
@@ -291,7 +379,7 @@ class _BuiltinsMixin:
                 return self._prop(f"{helper}({a0}, {a1})")
             a0 = self._as_float(expr.args[0], checked=checked)
             a1 = self._as_float(expr.args[1], checked=checked)
-            return f"({a0}).powf({a1})"
+            return self._prop(f"{self._use_helper('py_pow_f64')}({a0}, {a1})")
         if name == "sum":
             ref_it = self._emit_ref_expr(expr.args[0], checked=checked)
             acc = self._next_tmp("sum")
@@ -305,6 +393,11 @@ class _BuiltinsMixin:
                 init = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
             elem_ty = expr.args[0].ty.elem  # type: ignore[union-attr]
             cast = " as f64" if (expr.ty == Type.FLOAT and elem_ty == Type.INT) else ""
+            if elem_ty == Type.FLOAT and self._compensated_sum:
+                return (
+                    f"{{ let mut {acc} = {self._use_helper('PyFloatSum')}::new({init}); "
+                    f"for __x in ({ref_it}).iter() {{ {acc}.add(*__x); }} {acc}.finish() }}"
+                )
             if checked and expr.ty == Type.INT:
                 helper = self._use_helper("py_checked_add")
                 step = f"{acc} = {self._prop(f'{helper}({acc}, *__x{cast})')};"
@@ -322,13 +415,24 @@ class _BuiltinsMixin:
             return f"({ref_it}).iter().all(|&b| b)"
         if name in ("min_iter", "max_iter"):
             ref_it = self._emit_ref_expr(expr.args[0], checked=checked)
-            is_min = name == "min_iter"
-            op_name = "min" if is_min else "max"
-            fn_m = "min_by" if is_min else "max_by"
-            cmp = "|a, b| a.total_cmp(b)" if expr.ty == Type.FLOAT else "|a, b| a.cmp(b)"
+            fn = name.removesuffix("_iter")
+            # Ties keep the first element, as CPython does.
+            better = "is_lt" if fn == "min" else "is_gt"
+            elem_ty = expr.args[0].ty.elem  # type: ignore[union-attr]
+            if elem_ty == Type.FLOAT:
+                better_c = f"__b {'<' if fn == 'min' else '>'} __a"
+            else:
+                better_c = f"{self._ordering(elem_ty, '__b', '__a')}.{better}()"
+            best = (
+                f"({ref_it}).iter().reduce(|__a, __b| if {better_c} {{ __b }} else {{ __a }})"
+                ".cloned()"
+            )
+            if len(expr.args) == 2:
+                tmp = self._next_tmp("default")
+                dflt = self._emit_expr(expr.args[1], checked=checked)
+                return f"{{ let {tmp} = {dflt}; {best}.unwrap_or({tmp}) }}"
             return self._prop(
-                f"({ref_it}).iter().{fn_m}({cmp}).cloned()"
-                f'.ok_or_else(|| CoreError::Value("{op_name}() iterable argument is empty"'
+                f'{best}.ok_or_else(|| CoreError::Value("{fn}() iterable argument is empty"'
                 ".to_string()))"
             )
         if name in ("min", "max"):
@@ -347,7 +451,7 @@ class _BuiltinsMixin:
             acc = self._as_float(expr.args[0], checked=checked)
             for a in expr.args[1:]:
                 c = self._as_float(a, checked=checked)
-                acc = f"({acc}).{name}({c})"
+                acc = f"{self._use_helper(f'py_{name}_f64')}({acc}, {c})"
             return acc
 
         raise AssertionError(f"Unhandled builtin call: {expr!r}")

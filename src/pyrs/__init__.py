@@ -8,12 +8,16 @@ from pyrs.errors import PyrsBuildError, PyrsCompileError, PyrsError
 __version__ = "1.1.0"
 
 from pyrs.builder.packaging import build_wheel, eject_crate
+from pyrs.hybrid import AccelerationReport, accelerate, analyze_file
 from pyrs.stubs import emit_stub
 from pyrs.types import Array1, Array2
 
 __all__ = [
+    "AccelerationReport",
     "Array1",
     "Array2",
+    "accelerate",
+    "analyze_file",
     "build_wheel",
     "eject_crate",
     "emit_stub",

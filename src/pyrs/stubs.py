@@ -10,6 +10,7 @@ from pyrs.ir import (
     ListType,
     ModuleIR,
     OptionalType,
+    ParamIR,
     PyrsType,
     SetType,
     TupleType,
@@ -47,6 +48,19 @@ def _pyi_type(ty: PyrsType) -> str:
     return "Any"
 
 
+def _pyi_params(params: tuple[ParamIR, ...]) -> str:
+    parts: list[str] = []
+    for i, p in enumerate(params):
+        if p.kind == "kwonly" and "*" not in parts:
+            parts.append("*")
+        suffix = " = ..." if p.default is not None else ""
+        parts.append(f"{p.name}: {_pyi_type(p.ty)}{suffix}")
+        following = params[i + 1].kind if i + 1 < len(params) else "normal"
+        if p.kind == "posonly" and following != "posonly":
+            parts.append("/")
+    return ", ".join(parts)
+
+
 def emit_stub(module: ModuleIR) -> str:
     """Emit a `.pyi` typing stub for `module`."""
     lines: list[str] = [
@@ -77,7 +91,7 @@ def emit_stub(module: ModuleIR) -> str:
     for fn in module.functions:
         if fn.is_private:
             continue
-        params = ", ".join(f"{p.name}: {_pyi_type(p.ty)}" for p in fn.params)
+        params = _pyi_params(fn.params)
         lines.append(f"def {fn.name}({params}) -> {_pyi_type(fn.return_ty)}: ...")
 
     lines.append("")

@@ -5,7 +5,11 @@ from __future__ import annotations
 import ast
 
 from pyrs.ir import (
+    BoolOpExpr,
+    BoolOpKind,
+    CallExpr,
     ClassType,
+    ConstExpr,
     DictType,
     Expr,
     ListType,
@@ -14,7 +18,18 @@ from pyrs.ir import (
     SetType,
     TupleType,
     Type,
+    VarExpr,
+    has_unknown,
+    is_orderable,
 )
+
+
+class NotAList(Exception):
+    """An element swap was tried on something other than a list; desugar it differently."""
+
+    def __init__(self, place: str) -> None:
+        super().__init__(place)
+        self.place = place
 
 
 class _MethodsMixin:
@@ -23,77 +38,82 @@ class _MethodsMixin:
     def _lower_method_call(self, node: ast.Call, cur_init: set[str]) -> MethodCallExpr:
         assert isinstance(node.func, ast.Attribute)
         method = node.func.attr
-        receiver = self._lower_expr(node.func.value, cur_init)
+        inner = node.func.value
+        if (
+            method == "append"
+            and len(node.args) == 1
+            and isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Attribute)
+            and inner.func.attr == "setdefault"
+            and len(inner.args) == 2
+        ):
+            grouped = self._lower_setdefault_append(inner.func.value, inner.args, node, cur_init)
+            if grouped is not None:
+                return grouped
+        receiver = self._lower_expr(inner, cur_init)
+        if method == "__swap":
+            if not isinstance(receiver.ty, ListType):
+                raise NotAList(ast.dump(inner))
+            self._lower_place(inner, cur_init)
+            idx = tuple(self._lower_expr(a, cur_init) for a in node.args)
+            for i, a in zip(idx, node.args, strict=True):
+                if i.ty != Type.INT:
+                    raise self._err(a, f"List index must be 'int', got '{i.ty}'")
+            return MethodCallExpr(receiver, "__swap", idx, Type.VOID)
 
         # list[T] methods
         if isinstance(receiver.ty, ListType):
-
-            def _mut_list_target() -> str:
-                if isinstance(node.func.value, ast.Name):
-                    return node.func.value.id
-                if (
-                    isinstance(node.func.value, ast.Subscript)
-                    and isinstance(node.func.value.value, ast.Name)
-                    and isinstance(self.var_types.get(node.func.value.value.id), ListType)
-                ):
-                    return node.func.value.value.id
-                raise self._err(
-                    node, f"list.{method}() must be called on a named list variable or xs[i]"
-                )
-
             if method == "append":
                 if len(node.args) != 1:
                     raise self._err(node, "list.append() expects exactly 1 argument")
-                tname = _mut_list_target()
                 arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.elem)
+                self._refine(inner, ListType(arg.ty))
                 arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
-                self.mutated_vars.add(tname)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="append", args=(arg,), ty=Type.VOID)
             if method == "remove":
                 if len(node.args) != 1:
                     raise self._err(node, "list.remove() expects exactly 1 argument")
-                tname = _mut_list_target()
                 arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.elem)
                 arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
-                self.mutated_vars.add(tname)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="remove", args=(arg,), ty=Type.VOID)
             if method == "pop":
                 if len(node.args) > 1:
                     raise self._err(node, "list.pop() expects 0 or 1 int argument")
-                tname = _mut_list_target()
                 pop_args: tuple[Expr, ...] = ()
                 if len(node.args) == 1:
                     idx_a = self._lower_expr(node.args[0], cur_init)
                     if idx_a.ty != Type.INT:
                         raise self._err(node.args[0], "list.pop() index must be 'int'")
                     pop_args = (idx_a,)
-                self.mutated_vars.add(tname)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="pop", args=pop_args, ty=receiver.ty.elem
                 )
             if method == "extend":
                 if len(node.args) != 1:
                     raise self._err(node, "list.extend() expects 1 list argument")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "list.extend() must be called on a named list variable")
                 arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if not isinstance(arg.ty, ListType):
+                    arg = self._lower_iterable(node.args[0], cur_init)
+                self._refine(inner, arg.ty)
                 if arg.ty != receiver.ty:
                     raise self._err(
                         node.args[0], f"list.extend() expects '{receiver.ty}', got '{arg.ty}'"
                     )
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="extend", args=(arg,), ty=Type.VOID)
             if method == "insert":
                 if len(node.args) != 2:
                     raise self._err(node, "list.insert() expects 2 arguments (index, value)")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "list.insert() must be called on a named list variable")
                 idx_a = self._lower_expr(node.args[0], cur_init)
                 if idx_a.ty != Type.INT:
                     raise self._err(node.args[0], "list.insert() index must be 'int'")
                 val_a = self._lower_expr(node.args[1], cur_init, expected_ty=receiver.ty.elem)
+                self._refine(inner, ListType(val_a.ty))
                 val_a = self._coerce_assign(val_a, receiver.ty.elem, node.args[1])
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="insert", args=(idx_a, val_a), ty=Type.VOID
                 )
@@ -112,9 +132,7 @@ class _MethodsMixin:
             if method == "sort":
                 if len(node.args) != 0:
                     raise self._err(node, "list.sort() takes no positional arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "list.sort() must be called on a named list variable")
-                if receiver.ty.elem not in (Type.INT, Type.FLOAT, Type.STR, Type.BOOL):
+                if not is_orderable(receiver.ty.elem):
                     raise self._err(node, f"Cannot sort list of '{receiver.ty.elem}'")
                 rev_args: tuple[Expr, ...] = ()
                 for kw in node.keywords:
@@ -122,16 +140,12 @@ class _MethodsMixin:
                         rev_args = (self._lower_bool_condition(kw.value, cur_init),)
                     else:
                         raise self._err(kw, f"Unsupported list.sort() keyword '{kw.arg}'")
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="sort", args=rev_args, ty=Type.VOID)
             if method in ("reverse", "clear"):
                 if len(node.args) != 0:
                     raise self._err(node, f"list.{method}() takes no arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(
-                        node, f"list.{method}() must be called on a named list variable"
-                    )
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method=method, args=(), ty=Type.VOID)
             if method == "copy":
                 if len(node.args) != 0:
@@ -151,32 +165,33 @@ class _MethodsMixin:
             if method in ("add", "remove", "discard"):
                 if len(node.args) != 1:
                     raise self._err(node, f"set.{method}() expects 1 argument")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, f"set.{method}() must be called on a named set variable")
                 arg = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.elem)
+                self._refine(inner, SetType(arg.ty))
+                if not arg.ty.is_hashable:
+                    raise self._err(node.args[0], f"Set element type '{arg.ty}' is not hashable")
                 arg = self._coerce_assign(arg, receiver.ty.elem, node.args[0])
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method=method, args=(arg,), ty=Type.VOID)
             if method == "pop":
                 if len(node.args) != 0:
                     raise self._err(node, "set.pop() takes no arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "set.pop() must be called on a named set variable")
-                self.mutated_vars.add(node.func.value.id)
-                return MethodCallExpr(
-                    receiver=receiver, method="pop", args=(), ty=receiver.ty.elem
-                )
+                self._lower_place(node.func.value, cur_init)
+                return MethodCallExpr(receiver=receiver, method="pop", args=(), ty=receiver.ty.elem)
             if method == "update":
                 if len(node.args) != 1:
                     raise self._err(node, "set.update() expects 1 set argument")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "set.update() must be called on a named set variable")
                 other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                if not isinstance(other.ty, SetType):
+                    other = self._lower_iterable(node.args[0], cur_init)
+                    assert isinstance(other.ty, ListType)
+                    if other.ty.elem.is_hashable:
+                        other = CallExpr("set", (other,), SetType(other.ty.elem), is_builtin=True)
+                self._refine(inner, other.ty)
                 if other.ty != receiver.ty:
                     raise self._err(
                         node.args[0], f"set.update() expects '{receiver.ty}', got '{other.ty}'"
                     )
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="update", args=(other,), ty=Type.VOID
                 )
@@ -199,15 +214,11 @@ class _MethodsMixin:
                     raise self._err(
                         node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
                     )
-                return MethodCallExpr(
-                    receiver=receiver, method=method, args=(other,), ty=Type.BOOL
-                )
+                return MethodCallExpr(receiver=receiver, method=method, args=(other,), ty=Type.BOOL)
             if method == "clear":
                 if len(node.args) != 0:
                     raise self._err(node, "set.clear() takes no arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "set.clear() must be called on a named set variable")
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="clear", args=(), ty=Type.VOID)
             if method == "copy":
                 if len(node.args) != 0:
@@ -221,8 +232,20 @@ class _MethodsMixin:
 
         # str methods
         if receiver.ty == Type.STR:
+            if method in ("strip", "lstrip", "rstrip") and len(node.args) == 1:
+                chars = self._lower_expr(node.args[0], cur_init)
+                if chars.ty != Type.STR:
+                    raise self._err(node.args[0], f"str.{method}() expects 'str'")
+                return MethodCallExpr(receiver=receiver, method=method, args=(chars,), ty=Type.STR)
             if method in (
-                "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "swapcase",
+                "strip",
+                "lstrip",
+                "rstrip",
+                "lower",
+                "upper",
+                "title",
+                "capitalize",
+                "swapcase",
             ):
                 if len(node.args) != 0:
                     raise self._err(node, f"str.{method}() takes no arguments in py-rs")
@@ -244,6 +267,18 @@ class _MethodsMixin:
                 return MethodCallExpr(
                     receiver=receiver, method="splitlines", args=(), ty=ListType(Type.STR)
                 )
+            if (
+                method in ("startswith", "endswith")
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Tuple)
+                and node.args[0].elts
+                and isinstance(receiver, (VarExpr, ConstExpr))
+            ):
+                options = tuple(self._lower_expr(e, cur_init) for e in node.args[0].elts)
+                if any(o.ty != Type.STR for o in options):
+                    raise self._err(node.args[0], f"str.{method}() expects 'str' options")
+                checks = tuple(MethodCallExpr(receiver, method, (o,), Type.BOOL) for o in options)
+                return BoolOpExpr(op=BoolOpKind.OR, values=checks)
             if method in ("startswith", "endswith"):
                 if len(node.args) != 1:
                     raise self._err(node, f"str.{method}() expects 1 str argument")
@@ -287,6 +322,18 @@ class _MethodsMixin:
                     args=(sep,),
                     ty=TupleType((Type.STR, Type.STR, Type.STR)),
                 )
+            if method == "split":
+                limit_node = node.args[1] if len(node.args) == 2 else None
+                for kw in node.keywords:
+                    if kw.arg != "maxsplit" or limit_node is not None:
+                        raise self._err(kw, f"Unsupported str.split() keyword '{kw.arg}'")
+                    limit_node = kw.value
+                if limit_node is not None:
+                    sep = self._lower_expr(node.args[0], cur_init) if node.args else None
+                    limit = self._lower_expr(limit_node, cur_init)
+                    if sep is None or sep.ty != Type.STR or limit.ty != Type.INT:
+                        raise self._err(node, "str.split() with maxsplit expects (str, int)")
+                    return MethodCallExpr(receiver, "splitn", (sep, limit), ListType(Type.STR))
             if method in ("split", "rsplit"):
                 if len(node.args) == 0:
                     return MethodCallExpr(
@@ -305,7 +352,7 @@ class _MethodsMixin:
             if method == "join":
                 if len(node.args) != 1:
                     raise self._err(node, "str.join() expects 1 list[str] argument")
-                arg = self._lower_expr(node.args[0], cur_init, expected_ty=ListType(Type.STR))
+                arg = self._lower_iterable(node.args[0], cur_init)
                 if arg.ty != ListType(Type.STR):
                     raise self._err(node.args[0], f"str.join() expects 'list[str]', got '{arg.ty}'")
                 return MethodCallExpr(receiver=receiver, method="join", args=(arg,), ty=Type.STR)
@@ -321,6 +368,24 @@ class _MethodsMixin:
 
         # dict[K, V] methods
         if isinstance(receiver.ty, DictType):
+            if method == "items":
+                if node.args:
+                    raise self._err(node, "dict.items() takes no arguments")
+                pair = TupleType((receiver.ty.key, receiver.ty.value))
+                return MethodCallExpr(receiver, "items", (), ListType(pair))
+            if method == "popitem":
+                if node.args:
+                    raise self._err(node, "dict.popitem() takes no arguments")
+                self._lower_place(inner, cur_init)
+                pair = TupleType((receiver.ty.key, receiver.ty.value))
+                return MethodCallExpr(receiver, "popitem", (), pair)
+            if has_unknown(receiver.ty) and method in ("get", "setdefault") and len(node.args) == 2:
+                k_ty = self._lower_expr(node.args[0], cur_init).ty
+                v_ty = self._lower_expr(node.args[1], cur_init).ty
+                self._refine(inner, DictType(k_ty, v_ty))
+            if has_unknown(receiver.ty) and method in ("get", "pop") and node.args:
+                k_ty = self._lower_expr(node.args[0], cur_init).ty
+                self._refine(inner, DictType(k_ty, Type.UNKNOWN))
             if method == "get":
                 if len(node.args) == 1:
                     k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
@@ -355,21 +420,17 @@ class _MethodsMixin:
             if method == "setdefault":
                 if len(node.args) != 2:
                     raise self._err(node, "dict.setdefault() expects 2 arguments (key, default)")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "dict.setdefault() must be called on a named dict")
                 k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
                 k = self._coerce_assign(k, receiver.ty.key, node.args[0])
                 d = self._lower_expr(node.args[1], cur_init, expected_ty=receiver.ty.value)
                 d = self._coerce_assign(d, receiver.ty.value, node.args[1])
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="setdefault", args=(k, d), ty=receiver.ty.value
                 )
             if method == "pop":
                 if len(node.args) not in (1, 2):
                     raise self._err(node, "dict.pop() expects 1 or 2 arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "dict.pop() must be called on a named dict")
                 k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
                 k = self._coerce_assign(k, receiver.ty.key, node.args[0])
                 pop_d_args: tuple[Expr, ...] = (k,)
@@ -377,75 +438,27 @@ class _MethodsMixin:
                     d = self._lower_expr(node.args[1], cur_init, expected_ty=receiver.ty.value)
                     d = self._coerce_assign(d, receiver.ty.value, node.args[1])
                     pop_d_args = (k, d)
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="pop", args=pop_d_args, ty=receiver.ty.value
                 )
             if method == "update":
                 if len(node.args) != 1:
                     raise self._err(node, "dict.update() expects 1 dict argument")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "dict.update() must be called on a named dict")
                 other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
+                self._refine(inner, other.ty)
                 if other.ty != receiver.ty:
                     raise self._err(
                         node.args[0], f"dict.update() expects '{receiver.ty}', got '{other.ty}'"
                     )
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(
                     receiver=receiver, method="update", args=(other,), ty=Type.VOID
-                )
-            if method == "pop":
-                if len(node.args) != 0:
-                    raise self._err(node, "set.pop() takes no arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "set.pop() must be called on a named set variable")
-                self.mutated_vars.add(node.func.value.id)
-                return MethodCallExpr(
-                    receiver=receiver, method="pop", args=(), ty=receiver.ty.elem
-                )
-            if method == "update":
-                if len(node.args) != 1:
-                    raise self._err(node, "set.update() expects 1 set argument")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "set.update() must be called on a named set variable")
-                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
-                if other.ty != receiver.ty:
-                    raise self._err(
-                        node.args[0], f"set.update() expects '{receiver.ty}', got '{other.ty}'"
-                    )
-                self.mutated_vars.add(node.func.value.id)
-                return MethodCallExpr(
-                    receiver=receiver, method="update", args=(other,), ty=Type.VOID
-                )
-            if method in ("union", "intersection", "difference", "symmetric_difference"):
-                if len(node.args) != 1:
-                    raise self._err(node, f"set.{method}() expects 1 set argument")
-                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
-                if other.ty != receiver.ty:
-                    raise self._err(
-                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
-                    )
-                return MethodCallExpr(
-                    receiver=receiver, method=method, args=(other,), ty=receiver.ty
-                )
-            if method in ("issubset", "issuperset", "isdisjoint"):
-                if len(node.args) != 1:
-                    raise self._err(node, f"set.{method}() expects 1 set argument")
-                other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
-                if other.ty != receiver.ty:
-                    raise self._err(
-                        node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
-                    )
-                return MethodCallExpr(
-                    receiver=receiver, method=method, args=(other,), ty=Type.BOOL
                 )
             if method == "clear":
                 if len(node.args) != 0:
                     raise self._err(node, "dict.clear() takes no arguments")
-                if not isinstance(node.func.value, ast.Name):
-                    raise self._err(node, "dict.clear() must be called on a named dict")
-                self.mutated_vars.add(node.func.value.id)
+                self._lower_place(node.func.value, cur_init)
                 return MethodCallExpr(receiver=receiver, method="clear", args=(), ty=Type.VOID)
             if method == "copy":
                 if len(node.args) != 0:
@@ -495,11 +508,53 @@ class _MethodsMixin:
                 self._coerce_assign(self._lower_expr(a, cur_init, expected_ty=pty), pty, a)
                 for a, (_pn, pty) in zip(node.args, msig.params, strict=True)
             )
-            if msig.self_mut and isinstance(node.func.value, ast.Name):
-                self.mutated_vars.add(node.func.value.id)
+            if msig.self_mut:
+                self._lower_place(node.func.value, cur_init)
             return MethodCallExpr(receiver=receiver, method=method, args=m_args, ty=msig.return_ty)
 
+        if (
+            isinstance(receiver.ty, OptionalType)
+            and isinstance(inner, ast.Name)
+            and receiver.ty.inner is not None
+        ):
+            raise self._err(
+                node,
+                f"'{inner.id}' may be None here, so '.{method}()' is not safe",
+                hint=f"Check 'if {inner.id} is not None' first",
+            )
         raise self._err(
             node,
             f"Type '{receiver.ty}' has no supported method '.{method}()'",
+        )
+
+    def _lower_setdefault_append(
+        self,
+        dict_node: ast.expr,
+        defaults: list[ast.expr],
+        node: ast.Call,
+        cur_init: set[str],
+    ) -> MethodCallExpr | None:
+        """`d.setdefault(k, []).append(v)` in one lookup; None when `d` is not a dict of lists."""
+        owner = self._lower_expr(dict_node, cur_init)
+        if not isinstance(owner.ty, DictType):
+            return None
+        key = self._lower_expr(defaults[0], cur_init, expected_ty=owner.ty.key)
+        value_ty = owner.ty.value
+        if value_ty != Type.UNKNOWN and not isinstance(value_ty, ListType):
+            return None
+        elem_ty = value_ty.elem if isinstance(value_ty, ListType) else None
+        val = self._lower_expr(node.args[0], cur_init, expected_ty=elem_ty)
+        self._refine(dict_node, DictType(key.ty, ListType(val.ty)))
+        assert isinstance(value_ty, ListType)
+        default = self._lower_expr(defaults[1], cur_init, expected_ty=value_ty)
+        self._lower_place(dict_node, cur_init)
+        return MethodCallExpr(
+            receiver=owner,
+            method="setdefault_append",
+            args=(
+                self._coerce_assign(key, owner.ty.key, defaults[0]),
+                self._coerce_assign(default, value_ty, defaults[1]),
+                self._coerce_assign(val, value_ty.elem, node.args[0]),
+            ),
+            ty=Type.VOID,
         )

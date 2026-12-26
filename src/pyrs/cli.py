@@ -1,4 +1,4 @@
-"""Command-line interface for py-rs (`build`, `emit`, `check`, `wheel`, `eject`, `clean-cache`)."""
+"""Command-line interface for py-rs."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pyrs.decorator import build_file
 from pyrs.errors import PyrsError
 from pyrs.frontend.parser import parse_file
 from pyrs.frontend.typecheck import lower_module
+from pyrs.hybrid import analyze_file
 from pyrs.ir import ModuleIR
 
 
@@ -87,6 +88,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print inferred move/borrow parameter modes and class layouts",
     )
+
+    p_report = sub.add_parser(
+        "report",
+        help="List which functions of a Python file can be compiled, and why the others cannot",
+    )
+    p_report.add_argument("file", type=Path, help="Path to any Python source file")
 
     p_eject = sub.add_parser(
         "eject",
@@ -179,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_explain(module_ir))
             return 0
 
+        if args.command == "report":
+            print(analyze_file(args.file))
+            return 0
+
         if args.command == "eject":
             parsed = parse_file(args.file)
             mod_name = args.name or args.file.stem
@@ -215,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             clean_cache(args.cache_dir, keep_target=not args.all)
             print("pyrs: cache cleared")
             return 0
-    except PyrsError as exc:
+    except (PyrsError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

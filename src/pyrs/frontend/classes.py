@@ -9,6 +9,7 @@ from pyrs.frontend.types import (
     _make_compile_error,
 )
 from pyrs.ir import (
+    MUTATING_METHODS,
     ConstExpr,
     DictType,
     Expr,
@@ -22,6 +23,7 @@ from pyrs.ir import (
 )
 
 ALLOWED_DUNDERS = frozenset({"__eq__", "__lt__", "__repr__", "__len__"})
+
 
 def _parse_dataclass_decorator(
     node: ast.ClassDef, parsed: ParsedSource
@@ -63,6 +65,7 @@ def _parse_dataclass_decorator(
                         )
                 return (frozen, order)
     return None
+
 
 def _parse_field_default(
     val_node: ast.expr,
@@ -132,22 +135,38 @@ def _parse_field_default(
         "field(default_factory=...)",
     )
 
-def _method_mutates_self(func: ast.FunctionDef) -> bool:
-    """Quick AST scan to determine if an instance method mutates `self`."""
-    for node in ast.walk(func):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if (
-                    isinstance(t, ast.Attribute)
-                    and isinstance(t.value, ast.Name)
-                    and t.value.id == "self"
-                ):
-                    return True
-        if isinstance(node, ast.AugAssign):
+
+def _self_mutating_methods(cls_node: ast.ClassDef) -> set[str]:
+    """Names of methods that change `self`, directly or through other methods of the class."""
+
+    def based_on_self(node: ast.expr) -> bool:
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        return isinstance(node, ast.Name) and node.id == "self"
+
+    methods = [m for m in cls_node.body if isinstance(m, ast.FunctionDef)]
+    names = {m.name for m in methods}
+    mutating: set[str] = set()
+
+    def mutates(func: ast.FunctionDef) -> bool:
+        for n in ast.walk(func):
             if (
-                isinstance(node.target, ast.Attribute)
-                and isinstance(node.target.value, ast.Name)
-                and node.target.value.id == "self"
+                isinstance(n, (ast.Attribute, ast.Subscript))
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                and based_on_self(n)
             ):
                 return True
-    return False
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                receiver = n.func.value
+                if isinstance(receiver, ast.Name) and receiver.id == "self":
+                    if n.func.attr in mutating:
+                        return True
+                elif n.func.attr in MUTATING_METHODS - names and based_on_self(receiver):
+                    return True
+        return False
+
+    while True:
+        found = {m.name for m in methods if m.name not in mutating and mutates(m)}
+        if not found:
+            return mutating
+        mutating |= found

@@ -9,6 +9,7 @@ import platform
 import shutil
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 COMPILER_VERSION = "1.1.0"
@@ -29,12 +30,17 @@ class CachePaths:
         self.modules_dir.mkdir(parents=True, exist_ok=True)
 
 
+PACKAGE_DIR = Path(__file__).resolve().parents[1]
+
+# Cargo sources shipped inside the package, so installed copies build exactly like a checkout.
+RUNTIME_DIR = PACKAGE_DIR / "_runtime"
+
+
 def find_repo_root() -> Path | None:
     """Locate the py-rs repository root if running from a source checkout."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "runtime" / "pyrs_template" / "Cargo.toml").is_file():
-            return parent
+    root = PACKAGE_DIR.parents[1]
+    if PACKAGE_DIR.parent.name == "src" and (root / "pyproject.toml").is_file():
+        return root
     return None
 
 
@@ -60,25 +66,33 @@ def get_cache_paths(cache_dir: str | Path | None = None) -> CachePaths:
     )
 
 
+def _hash_files(files: list[Path]) -> str:
+    h = hashlib.sha256()
+    for f in sorted(files):
+        h.update(f.relative_to(PACKAGE_DIR).as_posix().encode("utf-8"))
+        h.update(b"\0")
+        h.update(f.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+@lru_cache(maxsize=1)
 def _runtime_content_hash() -> str:
     """Hash runtime crate sources so edits invalidate cached compiled modules."""
-    repo_root = find_repo_root()
-    if repo_root is None:
-        return "none"
-    h = hashlib.sha256()
-    rt_root = repo_root / "runtime"
-    for rel in (
-        "pyrs_rt/Cargo.toml",
-        "pyrs_rt/src/lib.rs",
-        "pyrs_rt_core/Cargo.toml",
-        "pyrs_rt_core/src/lib.rs",
-    ):
-        p = rt_root / rel
-        if p.is_file():
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-    return h.hexdigest()[:16]
+    crate = RUNTIME_DIR / "pyrs_rt"
+    template = RUNTIME_DIR / "pyrs_template"
+    return _hash_files(
+        [crate / "Cargo.toml", *(crate / "src").rglob("*.rs"), template / "Cargo.lock"]
+    )
+
+
+@lru_cache(maxsize=1)
+def _compiler_content_hash() -> str:
+    """Hash the compiler itself: a codegen fix must never be masked by an old cached binary."""
+    files = [PACKAGE_DIR / "ir.py", PACKAGE_DIR / "builder" / "cargo.py"]
+    for sub in ("frontend", "codegen"):
+        files.extend((PACKAGE_DIR / sub).glob("*.py"))
+    return _hash_files(files)
 
 
 def compute_cache_key(
@@ -90,14 +104,18 @@ def compute_cache_key(
     use_runtime_crate: bool = False,
     source_locations: bool = False,
     compat_mode: str = "strict",
+    source_name: str = "",
+    exports: frozenset[str] | None = None,
 ) -> str:
     """Hash normalized AST plus toolchain/ABI/runtime identity into a deterministic cache key."""
-    normalized_ast = ast.dump(module_ast, include_attributes=False)
+    # Line numbers and the file name end up in the binary only when locations are requested.
+    normalized_ast = ast.dump(module_ast, include_attributes=source_locations)
     py_abi = sys.implementation.cache_tag or f"py{sys.version_info.major}{sys.version_info.minor}"
     rt_hash = _runtime_content_hash() if use_runtime_crate else "inline"
     payload = "\0".join(
         [
             f"compiler={COMPILER_VERSION}",
+            f"compiler_hash={_compiler_content_hash()}",
             f"rustc={rustc_version}",
             f"py_abi={py_abi}",
             f"platform={sys.platform}-{platform.machine()}",
@@ -107,6 +125,8 @@ def compute_cache_key(
             f"rt_hash={rt_hash}",
             f"source_locations={int(source_locations)}",
             f"compat_mode={compat_mode}",
+            f"source_name={source_name if source_locations else ''}",
+            f"exports={sorted(exports) if exports is not None else 'public'}",
             f"ast={normalized_ast}",
         ]
     )

@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.aliasing import check_aliasing
 from pyrs.frontend.parser import ParsedSource
 from pyrs.ir import (
+    MUTATING_METHODS,
     ArrayAllocExpr,
     ArrayAttrExpr,
     ArrayType,
@@ -53,9 +55,9 @@ from pyrs.ir import (
     MethodCallExpr,
     ModuleIR,
     NoneExpr,
-    ParamIR,
     ParamMode,
     PassStmt,
+    PlaceAssignStmt,
     RaiseStmt,
     ReturnStmt,
     SetCompExpr,
@@ -74,24 +76,10 @@ from pyrs.ir import (
     UnwrapOptExpr,
     VarExpr,
     WhileStmt,
-)
-
-# Methods that mutate their receiver in place.
-MUTATING_METHODS = frozenset(
-    {
-        "append",
-        "pop",
-        "extend",
-        "insert",
-        "sort",
-        "reverse",
-        "clear",
-        "add",
-        "remove",
-        "discard",
-        "update",
-        "setdefault",
-    }
+    find_mutations,
+    is_mutable,
+    place_root,
+    walk,
 )
 
 
@@ -244,6 +232,8 @@ def _infer_param_modes(
                 changed |= visit_expr(fn_name, expr.start, consumed=False)
             if expr.stop is not None:
                 changed |= visit_expr(fn_name, expr.stop, consumed=False)
+            if expr.step is not None:
+                changed |= visit_expr(fn_name, expr.step, consumed=False)
             return changed
         if isinstance(expr, ArrayAllocExpr):
             for a in expr.args:
@@ -267,14 +257,7 @@ def _infer_param_modes(
                 and (expr.receiver.ty.name, expr.method) in mut_class_methods
             )
             if is_mut_method:
-                if isinstance(expr.receiver, VarExpr) and expr.receiver.name in modes[fn_name]:
-                    changed |= promote(fn_name, expr.receiver.name, ParamMode.BORROW_MUT)
-                elif (
-                    isinstance(expr.receiver, IndexExpr)
-                    and isinstance(expr.receiver.value, VarExpr)
-                    and expr.receiver.value.name in modes[fn_name]
-                ):
-                    changed |= promote(fn_name, expr.receiver.value.name, ParamMode.BORROW_MUT)
+                changed |= visit_expr(fn_name, expr.receiver, consumed=False)
                 for a in expr.args:
                     changed |= visit_expr(fn_name, a, consumed=True)
             else:
@@ -302,10 +285,7 @@ def _infer_param_modes(
                 if pm == ParamMode.BORROW:
                     changed |= visit_expr(fn_name, a, consumed=False)
                 elif pm == ParamMode.BORROW_MUT:
-                    if isinstance(a, VarExpr) and a.name in modes[fn_name]:
-                        changed |= promote(fn_name, a.name, ParamMode.BORROW_MUT)
-                    else:
-                        changed |= visit_expr(fn_name, a, consumed=False)
+                    changed |= visit_expr(fn_name, a, consumed=False)
                 else:
                     changed |= visit_expr(fn_name, a, consumed=True)
             return changed
@@ -319,22 +299,17 @@ def _infer_param_modes(
                 if stmt.target in modes[fn_name] and stmt.target_ty.is_move_type:
                     changed |= promote(fn_name, stmt.target, ParamMode.OWNED)
             elif isinstance(stmt, FieldAssignStmt):
-                if stmt.target in modes[fn_name]:
-                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
             elif isinstance(stmt, IndexFieldAssignStmt):
-                if stmt.target in modes[fn_name]:
-                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.index, consumed=False)
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
             elif isinstance(stmt, DelSubscriptStmt):
-                if stmt.target in modes[fn_name]:
-                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.index, consumed=False)
             elif isinstance(stmt, IndexAssignStmt):
-                if stmt.target in modes[fn_name]:
-                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.index, consumed=False)
+                changed |= visit_expr(fn_name, stmt.value, consumed=True)
+            elif isinstance(stmt, PlaceAssignStmt):
+                changed |= visit_expr(fn_name, stmt.place, consumed=False)
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
             elif isinstance(stmt, TupleUnpackStmt):
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
@@ -342,8 +317,6 @@ def _infer_param_modes(
                     if t in modes[fn_name] and ty.is_move_type:
                         changed |= promote(fn_name, t, ParamMode.OWNED)
             elif isinstance(stmt, AugAssignStmt):
-                if stmt.target in modes[fn_name]:
-                    changed |= promote(fn_name, stmt.target, ParamMode.BORROW_MUT)
                 changed |= visit_expr(fn_name, stmt.value, consumed=False)
             elif isinstance(stmt, IfStmt):
                 changed |= visit_expr(fn_name, stmt.test, consumed=False)
@@ -406,8 +379,26 @@ def _infer_param_modes(
         changed = False
         for fn in functions:
             changed |= visit_stmts(fn.name, fn.body)
+            for m in find_mutations(
+                fn.body,
+                call_modes=lambda call: _call_modes(call, func_map, modes),
+                self_mut=lambda cls, method: (cls, method) in mut_class_methods,
+            ):
+                if m.kind != "rebind":
+                    changed |= promote(fn.name, m.root, ParamMode.BORROW_MUT)
 
     return modes
+
+
+def _call_modes(
+    call: CallExpr,
+    func_map: dict[str, FunctionIR],
+    modes: dict[str, dict[str, ParamMode]],
+) -> tuple[ParamMode, ...]:
+    callee = func_map.get(call.func_name)
+    if callee is None:
+        return ()
+    return tuple(modes[callee.name][p.name] for p in callee.params)
 
 
 def _check_function_moves(
@@ -424,24 +415,15 @@ def _check_function_moves(
         if p.ty.is_move_type:
             state[p.name] = None
 
-    extra_mutated: set[str] = set()
-    # Track variables assigned directly from `xs[i]` where the element is mutable (aliasing hazard).
-    indexed_copies: set[str] = set()
-
-    def _reject_indexed_mutation(var_name: str, lineno: int | None = None) -> None:
-        if var_name in indexed_copies:
-            actual_line = (lineno + parsed.line_offset) if lineno is not None else None
-            raise PyrsCompileError(
-                f"Cannot mutate '{var_name}' because it was copied from a container element",
-                filename=parsed.filename,
-                lineno=actual_line,
-                source_line=_source_line(parsed, lineno),
-                hint=(
-                    f"Mutating '{var_name}' would not update the container in compiled Rust. "
-                    "Mutate the element directly (e.g. xs[i].field = ... or xs[i].append(...)), "
-                    "or call '.copy()' if you want an independent copy."
-                ),
-            )
+    extra_mutated = {
+        m.root
+        for m in find_mutations(
+            fn.body,
+            call_modes=lambda call: _call_modes(call, func_map, modes),
+            self_mut=lambda cls, method: (cls, method) in mut_class_methods,
+        )
+        if m.kind != "rebind"
+    }
 
     def check_expr(expr: Expr, cur: dict[str, int | None], *, consumed: bool) -> None:
         if isinstance(expr, VarExpr):
@@ -571,13 +553,6 @@ def _check_function_moves(
             )
             if is_mut_method:
                 check_expr(expr.receiver, cur, consumed=False)
-                if isinstance(expr.receiver, VarExpr):
-                    _reject_indexed_mutation(expr.receiver.name, expr.receiver.lineno)
-                    extra_mutated.add(expr.receiver.name)
-                elif isinstance(expr.receiver, IndexExpr) and isinstance(
-                    expr.receiver.value, VarExpr
-                ):
-                    extra_mutated.add(expr.receiver.value.name)
                 for a in expr.args:
                     check_expr(a, cur, consumed=True)
             else:
@@ -600,46 +575,32 @@ def _check_function_moves(
                     check_expr(a, cur, consumed=True)
                 return
             callee_modes = modes[callee.name]
-            mut_borrowed: dict[str, int | None] = {}
-            imm_borrowed: set[str] = set()
-            for a, p in zip(expr.args, callee.params, strict=True):
-                pm = callee_modes[p.name]
-                if pm == ParamMode.BORROW_MUT and isinstance(a, VarExpr):
-                    if a.name in mut_borrowed or a.name in imm_borrowed:
-                        actual_line = (
-                            (a.lineno + parsed.line_offset) if a.lineno is not None else None
-                        )
-                        raise PyrsCompileError(
-                            f"Cannot pass '{a.name}' as mutable argument more than once "
-                            f"to '{callee.name}()'",
-                            filename=parsed.filename,
-                            lineno=actual_line,
-                            source_line=_source_line(parsed, a.lineno),
-                            hint="Copy one argument with '.copy()' or restructure the call",
-                        )
-                    mut_borrowed[a.name] = a.lineno
-                elif pm == ParamMode.BORROW and isinstance(a, VarExpr):
-                    if a.name in mut_borrowed:
-                        actual_line = (
-                            (a.lineno + parsed.line_offset) if a.lineno is not None else None
-                        )
-                        raise PyrsCompileError(
-                            f"Cannot borrow '{a.name}' while it is also mutably borrowed "
-                            f"in call to '{callee.name}()'",
-                            filename=parsed.filename,
-                            lineno=actual_line,
-                            source_line=_source_line(parsed, a.lineno),
-                            hint="Copy one argument with '.copy()' or restructure the call",
-                        )
-                    imm_borrowed.add(a.name)
+            for i, (a, p) in enumerate(zip(expr.args, callee.params, strict=True)):
+                root = place_root(a)
+                if callee_modes[p.name] != ParamMode.BORROW_MUT or root is None:
+                    continue
+                for j, other in enumerate(expr.args):
+                    if i == j or not is_mutable(other.ty) or place_root(other) != root:
+                        continue
+                    var = next(n for n in walk(a) if isinstance(n, VarExpr))
+                    both = callee_modes[callee.params[j].name] == ParamMode.BORROW_MUT
+                    raise PyrsCompileError(
+                        f"Cannot pass '{root}' as mutable argument more than once "
+                        f"to '{callee.name}()'"
+                        if both
+                        else f"Cannot borrow '{root}' while it is also mutably borrowed "
+                        f"in call to '{callee.name}()'",
+                        filename=parsed.filename,
+                        lineno=var.lineno + parsed.line_offset if var.lineno is not None else None,
+                        source_line=_source_line(parsed, var.lineno),
+                        hint="Copy one argument with '.copy()' or restructure the call",
+                    )
             for a, p in zip(expr.args, callee.params, strict=True):
                 pm = callee_modes[p.name]
                 if pm == ParamMode.BORROW:
                     check_expr(a, cur, consumed=False)
                 elif pm == ParamMode.BORROW_MUT:
                     check_expr(a, cur, consumed=False)
-                    if isinstance(a, VarExpr):
-                        extra_mutated.add(a.name)
                 else:
                     check_expr(a, cur, consumed=True)
 
@@ -651,13 +612,8 @@ def _check_function_moves(
                 is_move = isinstance(stmt.value, VarExpr) and stmt.value.ty.is_move_type
                 if stmt.target_ty.is_move_type:
                     cur[stmt.target] = None
-                    if isinstance(stmt.value, IndexExpr):
-                        indexed_copies.add(stmt.target)
-                    else:
-                        indexed_copies.discard(stmt.target)
                 updated.append(replace(stmt, is_move=is_move))
             elif isinstance(stmt, FieldAssignStmt):
-                _reject_indexed_mutation(stmt.target)
                 if stmt.target in cur and cur[stmt.target] is not None:
                     moved_at = cur[stmt.target]
                     raise _move_error(
@@ -681,7 +637,6 @@ def _check_function_moves(
                 check_expr(stmt.value, cur, consumed=True)
                 updated.append(stmt)
             elif isinstance(stmt, DelSubscriptStmt):
-                _reject_indexed_mutation(stmt.target)
                 if stmt.target in cur and cur[stmt.target] is not None:
                     moved_at = cur[stmt.target]
                     raise _move_error(
@@ -693,7 +648,6 @@ def _check_function_moves(
                 check_expr(stmt.index, cur, consumed=False)
                 updated.append(stmt)
             elif isinstance(stmt, IndexAssignStmt):
-                _reject_indexed_mutation(stmt.target)
                 if stmt.target in cur and cur[stmt.target] is not None:
                     moved_at = cur[stmt.target]
                     raise _move_error(
@@ -703,6 +657,10 @@ def _check_function_moves(
                         moved_at if moved_at and moved_at > 0 else None,
                     )
                 check_expr(stmt.index, cur, consumed=False)
+                check_expr(stmt.value, cur, consumed=True)
+                updated.append(stmt)
+            elif isinstance(stmt, PlaceAssignStmt):
+                check_expr(stmt.place, cur, consumed=False)
                 check_expr(stmt.value, cur, consumed=True)
                 updated.append(stmt)
             elif isinstance(stmt, TupleUnpackStmt):
@@ -988,6 +946,13 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
                     ),
                 )
 
+    check_aliasing(
+        module,
+        parsed,
+        call_modes=lambda call: _call_modes(call, func_map, modes),
+        self_mut=lambda cls, method: (cls, method) in mut_class_methods,
+    )
+
     new_funcs: list[FunctionIR] = []
     for fn in module.functions:
         checked_fn, extra_mut = _check_function_moves(
@@ -995,14 +960,9 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
         )
         fn_modes = modes[fn.name]
         updated_params = tuple(
-            ParamIR(
-                name=p.name,
-                ty=p.ty,
-                is_mut=(
-                    (p.is_mut or p.name in extra_mut)
-                    if fn_modes[p.name] == ParamMode.OWNED
-                    else False
-                ),
+            replace(
+                p,
+                is_mut=(fn_modes[p.name] == ParamMode.OWNED and (p.is_mut or p.name in extra_mut)),
                 mode=fn_modes[p.name],
             )
             for p in checked_fn.params
@@ -1026,8 +986,7 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
                 synth_fn, modes, func_map, parsed, mut_class_methods
             )
             updated_params = tuple(
-                ParamIR(name=p.name, ty=p.ty, is_mut=(p.is_mut or p.name in extra_mut), mode=p.mode)
-                for p in checked_m.params
+                replace(p, is_mut=(p.is_mut or p.name in extra_mut)) for p in checked_m.params
             )
             updated_body = _apply_extra_mut(checked_m.body, extra_mut)
             new_methods.append(replace(m, params=updated_params, body=updated_body))

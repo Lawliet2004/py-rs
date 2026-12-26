@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pyrs.codegen.exprs import _is_char_list
 from pyrs.codegen.helpers import (
     EXC_TO_VARIANT,
     _rust_ident,
@@ -20,6 +21,7 @@ from pyrs.ir import (
     DeclLocalStmt,
     DelSubscriptStmt,
     DictType,
+    Expr,
     ExprStmt,
     FieldAccessExpr,
     FieldAssignStmt,
@@ -36,6 +38,7 @@ from pyrs.ir import (
     MethodCallExpr,
     ParamMode,
     PassStmt,
+    PlaceAssignStmt,
     RaiseStmt,
     ReturnStmt,
     SetType,
@@ -46,7 +49,15 @@ from pyrs.ir import (
     Type,
     VarExpr,
     WhileStmt,
+    walk,
 )
+
+
+def _is_cheap_key(key: Expr) -> bool:
+    """Keys that may be evaluated twice without side effects or extra failures."""
+    if isinstance(key, TupleLitExpr):
+        return all(_is_cheap_key(e) for e in key.elements)
+    return isinstance(key, (VarExpr, ConstExpr))
 
 
 class _StmtsMixin:
@@ -91,7 +102,7 @@ class _StmtsMixin:
 
         if isinstance(stmt, IndexFieldAssignStmt):
             mut_ref = self._emit_mut_ref_var(stmt.target)
-            idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
+            pre_idx, idx_code = self._hoist(stmt.index, checked=checked)
             fname = _rust_ident(stmt.field_name)
             helper = self._use_helper("py_list_get_mut")
             if (
@@ -110,6 +121,7 @@ class _StmtsMixin:
                 elem_ref = self._prop(f"{helper}({mut_ref}, {idx_code})")
                 return [
                     f"{pad}let {tmp_v} = {rhs};",
+                    *([f"{pad}{pre_idx.strip()}"] if pre_idx else []),
                     f"{pad}({elem_ref}).{fname} {stmt.value.op.value}= {tmp_v};",
                 ]
             val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
@@ -118,45 +130,61 @@ class _StmtsMixin:
             if stmt.is_boxed:
                 return [
                     f"{pad}let {tmp_val} = {val_code};",
+                    *([f"{pad}{pre_idx.strip()}"] if pre_idx else []),
                     f"{pad}({elem_ref}).{fname} = ({tmp_val}).map(Box::new);",
                 ]
             return [
                 f"{pad}let {tmp_val} = {val_code};",
+                *([f"{pad}{pre_idx.strip()}"] if pre_idx else []),
                 f"{pad}({elem_ref}).{fname} = {tmp_val};",
             ]
 
         if isinstance(stmt, DelSubscriptStmt):
-            mut_ref = self._emit_mut_ref_var(stmt.target)
-            if isinstance(stmt.container_ty, ListType):
-                helper = self._use_helper("py_list_pop_at")
-                idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
-                return [f"{pad}let _ = {self._prop(f'{helper}({mut_ref}, {idx_code})')};"]
-            self._uses_key_error = True
-            ident = _rust_ident(stmt.target)
-            k_ref = self._emit_ref_expr(stmt.index, checked=checked)
-            err_stmt = self._raise_err_expr(
-                'CoreError::Key("key not found".to_string())',
-                pad=pad + "    ",
-                indent=indent + 4,
-                checked=checked,
+            elem_ty = (
+                stmt.container_ty.elem
+                if isinstance(stmt.container_ty, ListType)
+                else stmt.container_ty.value  # type: ignore[union-attr]
             )
-            return [
-                f"{pad}if {ident}.remove({k_ref}).is_none() {{",
-                *err_stmt,
-                f"{pad}}}",
-            ]
+            pop = MethodCallExpr(
+                VarExpr(stmt.target, stmt.container_ty), "pop", (stmt.index,), elem_ty
+            )
+            return [f"{pad}let _ = {self._emit_method_call(pop, checked=checked)};"]
+
+        if isinstance(stmt, PlaceAssignStmt):
+            val_ty = stmt.value.ty.rust_type()
+            tmp_val = self._next_tmp("val")
+            val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            lines = [f"{pad}let {tmp_val}: {val_ty} = {val_code};"]
+            if isinstance(stmt.place, FieldAccessExpr):
+                owner = self._emit_place_mut(stmt.place.receiver, checked=checked)
+                stored = f"{tmp_val}.map(Box::new)" if stmt.place.is_boxed else tmp_val
+                return [
+                    *lines,
+                    f"{pad}({owner}).{_rust_ident(stmt.place.field_name)} = {stored};",
+                ]
+            owner = self._emit_place_mut(stmt.place.value, checked=checked)
+            pre, idx_code = self._hoist(stmt.place.index, checked=checked)
+            if isinstance(stmt.place.value.ty, ListType):
+                helper = self._use_helper("py_list_set")
+                store = self._prop(f"{helper}({owner}, {idx_code}, {tmp_val})")
+            else:
+                store = f"let _ = ({owner}).insert({idx_code}, {tmp_val})"
+            return [*lines, f"{pad}{{ {pre}{store}; }}"]
 
         if isinstance(stmt, IndexAssignStmt):
             ident = _rust_ident(stmt.target)
-            idx_code = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
             val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             tmp_val = self._next_tmp("val")
+            if not isinstance(stmt.container_ty, ArrayType):
+                pre_idx, idx_code = self._hoist(stmt.index, checked=checked)
+                pre_lines = [f"{pad}{pre_idx.strip()}"] if pre_idx else []
             if isinstance(stmt.container_ty, ListType):
                 helper = self._use_helper("py_list_set")
                 mut_ref = self._emit_mut_ref_var(stmt.target)
                 call = self._prop(f"{helper}({mut_ref}, {idx_code}, {tmp_val})")
                 return [
                     f"{pad}let {tmp_val} = {val_code};",
+                    *pre_lines,
                     f"{pad}{call};",
                 ]
             if isinstance(stmt.container_ty, DictType):
@@ -171,6 +199,11 @@ class _StmtsMixin:
                     and isinstance(stmt.value.left.receiver, VarExpr)
                     and stmt.value.left.receiver.name == stmt.target
                     and stmt.value.left.args[0] == stmt.index
+                    and _is_cheap_key(stmt.index)
+                    and not any(
+                        isinstance(n, VarExpr) and n.name == stmt.target
+                        for n in walk((stmt.index, stmt.value.left.args[1], stmt.value.right))
+                    )
                 ):
                     k_ref = self._emit_ref_expr(stmt.index, checked=checked)
                     k_owned = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
@@ -200,6 +233,7 @@ class _StmtsMixin:
                     ]
                 return [
                     f"{pad}let {tmp_val} = {val_code};",
+                    *pre_lines,
                     f"{pad}{ident}.insert({idx_code}, {tmp_val});",
                 ]
             if isinstance(stmt.container_ty, ArrayType):
@@ -210,14 +244,15 @@ class _StmtsMixin:
                     cast_val = f"({tmp_val} as i32)"
                 if stmt.container_ty.ndim == 1:
                     helper = self._use_helper("py_arr1_set")
+                    pre, idx_code = self._hoist(stmt.index, checked=checked)
                     call = self._prop(f"{helper}({ident}.view_mut(), {idx_code}, {cast_val})")
-                    return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{call};"]
+                    return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{{ {pre}{call}; }}"]
                 assert isinstance(stmt.index, TupleLitExpr) and len(stmt.index.elements) == 2
-                i0 = _strip_outer_parens(self._emit_expr(stmt.index.elements[0], checked=checked))
-                i1 = _strip_outer_parens(self._emit_expr(stmt.index.elements[1], checked=checked))
+                pre0, i0 = self._hoist(stmt.index.elements[0], checked=checked)
+                pre1, i1 = self._hoist(stmt.index.elements[1], checked=checked)
                 helper = self._use_helper("py_arr2_set")
                 call = self._prop(f"{helper}({ident}.view_mut(), {i0}, {i1}, {cast_val})")
-                return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{call};"]
+                return [f"{pad}let {tmp_val} = {val_code};", f"{pad}{{ {pre0}{pre1}{call}; }}"]
             raise AssertionError(f"Unsupported index assignment container: {stmt.container_ty!r}")
 
         if isinstance(stmt, TupleUnpackStmt):
@@ -244,6 +279,11 @@ class _StmtsMixin:
 
         if isinstance(stmt, AugAssignStmt):
             ident = _rust_ident(stmt.target)
+            if isinstance(stmt.target_ty, ListType) and stmt.op == BinOpKind.ADD:
+                grow = MethodCallExpr(
+                    VarExpr(stmt.target, stmt.target_ty), "extend", (stmt.value,), Type.VOID
+                )
+                return [f"{pad}{self._emit_method_call(grow, checked=checked)};"]
             rhs = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
                 return [f"{pad}{ident}.push_str(&({rhs}));"]
@@ -295,6 +335,11 @@ class _StmtsMixin:
             return lines
 
         if isinstance(stmt, WhileStmt):
+            if stmt.test == ConstExpr(True, Type.BOOL):
+                # `loop` lets rustc see that code after it is only reached through `break`.
+                return self._emit_loop_with_orelse(
+                    f"{pad}loop {{", stmt.body, (), indent=indent, checked=checked
+                )
             cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
             return self._emit_loop_with_orelse(
                 f"{pad}while {cond} {{", stmt.body, stmt.orelse, indent=indent, checked=checked
@@ -329,7 +374,57 @@ class _StmtsMixin:
         if isinstance(stmt, ForEachStmt):
             target = _rust_ident(stmt.target)
             mut_kw = "mut " if stmt.is_mut else ""
-            iter_ref = self._emit_ref_expr(stmt.iterable, checked=checked)
+            if _is_char_list(stmt.iterable):
+                src = self._emit_comp_iter_source(stmt.iterable, checked=checked)
+                if self._changed_in(stmt.body, stmt.iterable.args[0]):
+                    src = f"({src}).collect::<Vec<_>>().into_iter()"
+                rev = ".rev()" if stmt.reversed_iter else ""
+                return self._emit_loop_with_orelse(
+                    f"{pad}for {mut_kw}{target} in {src}{rev} {{",
+                    stmt.body,
+                    stmt.orelse,
+                    indent=indent,
+                    checked=checked,
+                )
+            setup: list[str] = []
+            if isinstance(stmt.iterable.ty, ListType):
+                setup, iter_ref, changed = self._loop_source(
+                    stmt.body, stmt.iterable, pad=pad, checked=checked
+                )
+            else:
+                iter_ref = self._emit_ref_expr(stmt.iterable, checked=checked)
+                changed = self._changed_in(stmt.body, stmt.iterable)
+            if changed:
+                if isinstance(stmt.iterable.ty, DictType):
+                    return self._emit_loop_with_orelse(
+                        f"{pad}for {mut_kw}{target} in "
+                        f"({iter_ref}).keys().cloned().collect::<Vec<_>>() {{",
+                        stmt.body,
+                        stmt.orelse,
+                        indent=indent,
+                        checked=checked,
+                    )
+                if isinstance(stmt.iterable.ty, ListType):
+                    # Index like CPython's list iterator so the body sees live contents.
+                    pos = self._next_tmp("pos")
+                    first = f"({iter_ref}).len()" if stmt.reversed_iter else "0_usize"
+                    step = f"{pos} += 1;"
+                    get = f"({iter_ref}).get({pos}).cloned()"
+                    if stmt.reversed_iter:
+                        step = f"{pos} -= 1;"
+                        get = f"{pos}.checked_sub(1).and_then(|__i| ({iter_ref}).get(__i).cloned())"
+                    return [
+                        *setup,
+                        f"{pad}let mut {pos} = {first};",
+                        *self._emit_loop_with_orelse(
+                            f"{pad}while let Some({mut_kw}{target}) = {get} {{",
+                            stmt.body,
+                            stmt.orelse,
+                            indent=indent,
+                            checked=checked,
+                            body_prefix=[f"{pad}    {step}"],
+                        ),
+                    ]
             borrow_var = (
                 not stmt.is_mut
                 and not stmt.target_ty.is_copy
@@ -365,7 +460,7 @@ class _StmtsMixin:
             if borrow_var:
                 self._cur_param_modes[stmt.target] = ParamMode.BORROW
             try:
-                return self._emit_loop_with_orelse(
+                return setup + self._emit_loop_with_orelse(
                     f"{pad}for {mut_kw}{target} in {iter_code} {{",
                     stmt.body,
                     stmt.orelse,
@@ -384,26 +479,62 @@ class _StmtsMixin:
             v_ident = _rust_ident(stmt.val_target)
             i_mut = "mut " if stmt.idx_is_mut else ""
             v_mut = "mut " if stmt.val_is_mut else ""
-            iter_ref = self._emit_ref_expr(stmt.iterable, checked=checked)
+            head, iter_ref, changed = self._loop_source(
+                stmt.body, stmt.iterable, pad=pad, checked=checked
+            )
             raw_i = self._next_tmp("enum_i")
-            start_off = (
-                f" + ({self._emit_expr(stmt.start, checked=checked)})"
-                if stmt.start is not None
-                else ""
-            )
-            hdr = (
-                f"{pad}for ({raw_i}, {v_mut}{v_ident}) in "
-                f"({iter_ref}).iter().cloned().enumerate() {{"
-            )
+            start_off = ""
+            if stmt.start is not None:
+                offset = self._next_tmp("start")
+                start_code = _strip_outer_parens(self._emit_expr(stmt.start, checked=checked))
+                head.append(f"{pad}let {offset}: i64 = {start_code};")
+                start_off = f" + {offset}"
             prefix = [
                 f"{' ' * (indent + 4)}let {i_mut}{i_ident}: i64 = ({raw_i} as i64){start_off};"
             ]
-            return self._emit_loop_with_orelse(
+            if changed:
+                head.append(f"{pad}let mut {raw_i} = 0_usize;")
+                hdr = (
+                    f"{pad}while let Some({v_mut}{v_ident}) = ({iter_ref}).get({raw_i}).cloned() {{"
+                )
+                prefix.append(f"{pad}    {raw_i} += 1;")
+            else:
+                if _is_char_list(stmt.iterable):
+                    source = self._emit_comp_iter_source(stmt.iterable, checked=checked)
+                    if self._changed_in(stmt.body, stmt.iterable.args[0]):
+                        source = f"({source}).collect::<Vec<_>>().into_iter()"
+                else:
+                    source = f"({iter_ref}).iter().cloned()"
+                hdr = f"{pad}for ({raw_i}, {v_mut}{v_ident}) in {source}.enumerate() {{"
+            return head + self._emit_loop_with_orelse(
                 hdr, stmt.body, stmt.orelse, indent=indent, checked=checked, body_prefix=prefix
             )
 
         if isinstance(stmt, ForZipStmt):
-            iter_refs = [self._emit_ref_expr(it, checked=checked) for it in stmt.iterables]
+            sources = [
+                self._loop_source(stmt.body, it, pad=pad, checked=checked) for it in stmt.iterables
+            ]
+            zip_setup = [line for lines, _, _ in sources for line in lines]
+            iter_refs = [ref for _, ref, _ in sources]
+            if any(changed for _, _, changed in sources):
+                pos = self._next_tmp("pos")
+                pats = [
+                    f"Some({'mut ' if m else ''}{_rust_ident(t)})"
+                    for t, m in zip(stmt.targets, stmt.is_muts, strict=True)
+                ]
+                gets = [f"({ir}).get({pos}).cloned()" for ir in iter_refs]
+                return [
+                    *zip_setup,
+                    f"{pad}let mut {pos} = 0_usize;",
+                    *self._emit_loop_with_orelse(
+                        f"{pad}while let ({', '.join(pats)}) = ({', '.join(gets)}) {{",
+                        stmt.body,
+                        stmt.orelse,
+                        indent=indent,
+                        checked=checked,
+                        body_prefix=[f"{pad}    {pos} += 1;"],
+                    ),
+                ]
             chain = f"({iter_refs[0]}).iter().cloned()"
             for ir in iter_refs[1:]:
                 chain = f"{chain}.zip(({ir}).iter().cloned())"
@@ -411,7 +542,7 @@ class _StmtsMixin:
             pat = f"{'mut ' if stmt.is_muts[0] else ''}{_rust_ident(stmt.targets[0])}"
             for t, m in zip(stmt.targets[1:], stmt.is_muts[1:], strict=True):
                 pat = f"({pat}, {'mut ' if m else ''}{_rust_ident(t)})"
-            return self._emit_loop_with_orelse(
+            return zip_setup + self._emit_loop_with_orelse(
                 f"{pad}for {pat} in {chain} {{",
                 stmt.body,
                 stmt.orelse,
@@ -431,7 +562,14 @@ class _StmtsMixin:
             v_borrow = (
                 not stmt.val_is_mut and not stmt.val_ty.is_copy and not stmt.val_ty.is_move_type
             )
-            if k_borrow and stmt.val_ty.is_copy and not stmt.val_is_mut:
+            changed = self._changed_in(stmt.body, stmt.dict_expr)
+            if changed:
+                k_borrow = v_borrow = False
+                iter_code = (
+                    f"({dict_ref}).iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()"
+                )
+                pat = f"({k_mut}{k_ident}, {v_mut}{v_ident})"
+            elif k_borrow and stmt.val_ty.is_copy and not stmt.val_is_mut:
                 iter_code = f"({dict_ref}).iter()"
                 pat = f"({k_ident}, &{v_ident})"
             elif k_borrow and v_borrow:
@@ -469,7 +607,6 @@ class _StmtsMixin:
                         self._cur_param_modes[stmt.val_target] = prev_v
 
         if isinstance(stmt, AssertStmt):
-            self._uses_assertion_error = True
             cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
             msg_code = (
                 self._emit_expr(stmt.msg, checked=checked)
@@ -514,8 +651,9 @@ class _StmtsMixin:
             if stmt.exc_name in self._exc_map:
                 ce = self._exc_map[stmt.exc_name]
                 err_code = f"CoreError::Custom({ce.exc_id}_u32, {msg_code})"
+            elif stmt.exc_name == "KeyError" and stmt.message_repr:
+                err_code = f"CoreError::KeyRepr({msg_code})"
             else:
-                self._mark_exc_used(stmt.exc_name)
                 variant = EXC_TO_VARIANT[stmt.exc_name]
                 err_code = f"CoreError::{variant}({msg_code})"
             return self._raise_err_expr(err_code, pad=pad, indent=indent, checked=checked)
@@ -561,9 +699,7 @@ class _StmtsMixin:
 
         if isinstance(stmt, BreakStmt):
             lines = []
-            active_f = [
-                (fb, d) for fb, d in self._finally_stack if d == self._loop_depth
-            ]
+            active_f = [(fb, d) for fb, d in self._finally_stack if d == self._loop_depth]
             if active_f:
                 saved_f = self._finally_stack
                 self._finally_stack = [e for e in saved_f if e[1] != self._loop_depth]
@@ -583,9 +719,7 @@ class _StmtsMixin:
 
         if isinstance(stmt, ContinueStmt):
             lines = []
-            active_f = [
-                (fb, d) for fb, d in self._finally_stack if d == self._loop_depth
-            ]
+            active_f = [(fb, d) for fb, d in self._finally_stack if d == self._loop_depth]
             if active_f:
                 saved_f = self._finally_stack
                 self._finally_stack = [e for e in saved_f if e[1] != self._loop_depth]
@@ -671,11 +805,24 @@ class _StmtsMixin:
         lines.append(f"{ipad}match {res_var} {{")
         lines.append(f"{ipad}    Ok(()) => {{}}")
 
-        has_catch_all = False
+        has_catch_all = limit_handled = False
         for h in stmt.handlers:
             pat = self._matching_patterns(h.exc_names)
             if pat == "_":
                 has_catch_all = True
+                if not limit_handled:
+                    # A 64-bit limit is not an error CPython would raise, so `except Exception`
+                    # must not turn it into a wrong answer.
+                    limit = self._next_tmp("limit")
+                    lines.append(f"{ipad}    Err({limit} @ CoreError::Limit(_)) => {{")
+                    lines.extend(
+                        self._raise_err_expr(
+                            limit, pad=ipad + "        ", indent=inner_indent + 8, checked=checked
+                        )
+                    )
+                    lines.append(f"{ipad}    }}")
+            elif "CoreError::Limit" in pat:
+                limit_handled = True
             err_bind = self._next_tmp("exc")
             if pat == "_":
                 arm_pat = f"Err({err_bind})"
@@ -685,7 +832,6 @@ class _StmtsMixin:
                 arm_pat = f"Err({err_bind} @ {pat})"
             lines.append(f"{ipad}    {arm_pat} => {{")
             if h.bind_name is not None:
-                self._uses_error_message = True
                 lines.append(
                     f"{ipad}        let {_rust_ident(h.bind_name)}: String = {err_bind}.message();"
                 )

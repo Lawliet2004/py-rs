@@ -35,7 +35,7 @@ def test_algebraic_type_properties():
     assert not tup_str.is_hashable
 
     d = DictType(Type.STR, ListType(Type.FLOAT))
-    assert d.rust_type() == "std::collections::HashMap<String, Vec<f64>>"
+    assert d.rust_type() == "indexmap::IndexMap<String, Vec<f64>>"
     assert str(d) == "dict[str, list[float]]"
     assert not d.is_copy
     assert not d.is_hashable
@@ -80,11 +80,11 @@ def test_cli_check_command_ok_and_error(tmp_path: Path, capsys):
     ("src", "expected_fragment"),
     [
         (
-            "def f() -> list[int]:\n    xs = []\n    return xs\n",
+            "def f() -> int:\n    xs = []\n    return len(xs)\n",
             "Empty list literal",
         ),
         (
-            "def f() -> dict[str, int]:\n    d = {}\n    return d\n",
+            "def f() -> int:\n    d = {}\n    return len(d)\n",
             "Empty dict literal",
         ),
         (
@@ -108,7 +108,7 @@ def test_cli_check_command_ok_and_error(tmp_path: Path, capsys):
             "expected 'int', got 'int \\| None'",
         ),
         (
-            "from math import comb\ndef f(n: int) -> int:\n    return n\n",
+            "from math import perm\ndef f(n: int) -> int:\n    return n\n",
             "Unsupported math import",
         ),
         (

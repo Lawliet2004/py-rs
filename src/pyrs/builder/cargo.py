@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from pyrs.builder.cache import CachePaths, find_repo_root, get_cache_paths
+from pyrs.builder.cache import RUNTIME_DIR, CachePaths, get_cache_paths
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError
 from pyrs.ir import ModuleIR
@@ -74,13 +75,8 @@ def _cargo_cdylib_filename(crate_name: str) -> str:
 
 
 def _find_runtime_crate() -> Path | None:
-    repo_root = find_repo_root()
-    if repo_root is None:
-        return None
-    rt_dir = repo_root / "runtime" / "pyrs_rt"
-    if (rt_dir / "Cargo.toml").is_file():
-        return rt_dir
-    return None
+    rt_dir = RUNTIME_DIR / "pyrs_rt"
+    return rt_dir if (rt_dir / "Cargo.toml").is_file() else None
 
 
 def _render_cargo_toml(
@@ -90,8 +86,11 @@ def _render_cargo_toml(
     abi3: bool = False,
     optimize_release: bool = False,
     runtime_crate_path: Path | None = None,
+    uses_indexmap: bool = True,
 ) -> str:
     features = ['"extension-module"']
+    if uses_indexmap:
+        features.append('"indexmap"')
     if abi3:
         features.append('"abi3-py311"')
     feat_str = ", ".join(features)
@@ -99,6 +98,8 @@ def _render_cargo_toml(
     if runtime_crate_path is not None:
         escaped_rt = str(runtime_crate_path).replace("\\", "/")
         deps.append(f'pyrs_rt = {{ path = "{escaped_rt}" }}')
+    if uses_indexmap:
+        deps.append('indexmap = "2"')
     if uses_numpy:
         deps.append('numpy = "0.30.0"')
         deps.append('ndarray = "0.17"')
@@ -123,10 +124,7 @@ def _render_cargo_toml(
 
 
 def _write_template_lockfile(crate_dir: Path, crate_name: str) -> bool:
-    repo_root = find_repo_root()
-    if repo_root is None:
-        return False
-    template_lock = repo_root / "runtime" / "pyrs_template" / "Cargo.lock"
+    template_lock = RUNTIME_DIR / "pyrs_template" / "Cargo.lock"
     if not template_lock.is_file():
         return False
     lock_text = template_lock.read_text(encoding="utf-8")
@@ -173,6 +171,36 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
             elif msvcrt is not None:  # pragma: no cover - Windows
                 fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _unique_crate_name(cache_key: str) -> str:
+    """Crate name for one cache entry.
+
+    All builds share a Cargo target directory, and Cargo names its output after the crate. Two
+    modules with the same name would overwrite each other's library there, so the name must be
+    derived from the cache key. The importable module name comes from `#[pymodule]` instead.
+    """
+    return f"pyrs_{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()[:20]}"
+
+
+def _prune_target(target_dir: Path, profile_dir: str, crate_name: str) -> None:
+    """Drop intermediates of a finished crate; only shared dependencies are worth keeping."""
+    base = target_dir / profile_dir
+    for pattern in (
+        f"*{crate_name}*",
+        f"deps/*{crate_name}*",
+        f".fingerprint/{crate_name}-*",
+        f"incremental/{crate_name}-*",
+    ):
+        for path in base.glob(pattern):
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+
+
+# Cargo messages that mean "a dependency is missing locally", as opposed to a compile error.
+_OFFLINE_FAILURES = ("--offline", "offline", "no matching package", "failed to download")
 
 
 def _no_build_mode() -> bool:
@@ -237,33 +265,39 @@ def compile_module_ir(
                 build_time_ms=elapsed_ms,
             )
 
+        crate_name = _unique_crate_name(cache_key)
         src_dir = crate_dir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
         (crate_dir / "Cargo.toml").write_text(
             _render_cargo_toml(
-                module_ir.name,
+                crate_name,
                 uses_numpy=module_ir.uses_numpy,
                 runtime_crate_path=rt_path,
             ),
             encoding="utf-8",
         )
         (src_dir / "lib.rs").write_text(rust_source, encoding="utf-8")
-        has_lock = _write_template_lockfile(crate_dir, module_ir.name)
+        has_lock = _write_template_lockfile(crate_dir, crate_name)
 
         proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=has_lock)
-        if proc.returncode != 0 and has_lock:
+        if (
+            proc.returncode != 0
+            and has_lock
+            and "could not compile" not in proc.stderr
+            and any(msg in proc.stderr for msg in _OFFLINE_FAILURES)
+        ):
             # Retry online in case the crate registry cache is not pre-populated.
             proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=False)
 
         if proc.returncode != 0:
             raise PyrsBuildError(
-                f"Cargo build failed for module '{module_ir.name}'",
+                f"Cargo build failed for module '{module_ir.name}' (crate: {crate_dir})",
                 stdout=proc.stdout,
                 stderr=proc.stderr,
             )
 
         profile_dir = "release" if release else "debug"
-        built_cdylib = paths.target_dir / profile_dir / _cargo_cdylib_filename(module_ir.name)
+        built_cdylib = paths.target_dir / profile_dir / _cargo_cdylib_filename(crate_name)
         if not built_cdylib.is_file():
             raise PyrsBuildError(
                 f"Expected compiled artifact '{built_cdylib}' was not produced by Cargo",
@@ -274,6 +308,7 @@ def compile_module_ir(
         tmp_so = crate_dir / f".{module_ir.name}.{os.getpid()}.tmp{extension_suffix()}"
         shutil.copy2(built_cdylib, tmp_so)
         os.replace(tmp_so, cached_so)
+        _prune_target(paths.target_dir, profile_dir, crate_name)
 
     final_so = _maybe_copy_output(cached_so, output_dir)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

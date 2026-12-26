@@ -122,9 +122,7 @@ def test_wave1_differential_parity(tmp_path: Path) -> None:
         rs.slice_step_zero([1, 2, 3], 0)
     assert rs.slice_step_str("héllo") == py["slice_step_str"]("héllo")
     assert rs.str_methods("abCa") == py["str_methods"]("abCa")
-    assert rs.str_prefix_suffix_split("pre_mid_suf") == py["str_prefix_suffix_split"](
-        "pre_mid_suf"
-    )
+    assert rs.str_prefix_suffix_split("pre_mid_suf") == py["str_prefix_suffix_split"]("pre_mid_suf")
     assert rs.str_splitlines_unicode("a\rb\r\nc\x0bd\u2028e") == py["str_splitlines_unicode"](
         "a\rb\r\nc\x0bd\u2028e"
     )

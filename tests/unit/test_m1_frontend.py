@@ -39,7 +39,7 @@ def test_optional_unhashable_set_rejected():
 def test_unsupported_fstring_spec_rejected():
     src = """
     def bad(x: int) -> str:
-        return f"{x:%}"
+        return f"{x:q}"
     """
     with pytest.raises(PyrsCompileError, match="Unsupported f-string format spec"):
         _lower(src)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.parser import ParsedSource
@@ -13,6 +13,7 @@ from pyrs.ir import (
     ClassType,
     CmpOpKind,
     DictType,
+    Expr,
     FieldIR,
     ListType,
     OptionalType,
@@ -64,6 +65,7 @@ BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "NotImplementedError",
         "LookupError",
         "ArithmeticError",
+        "RecursionError",
     }
 )
 
@@ -78,26 +80,47 @@ RAISABLE_BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "RuntimeError",
         "AssertionError",
         "NotImplementedError",
+        "RecursionError",
     }
 )
 
-MATH_CONSTANTS = frozenset({"pi", "e", "inf"})
+MATH_CONSTANTS = frozenset({"pi", "e", "tau", "inf", "nan"})
 
-MATH_FUNCTIONS: dict[str, tuple[int, PyrsType]] = {
-    "sqrt": (1, Type.FLOAT),
-    "sin": (1, Type.FLOAT),
-    "cos": (1, Type.FLOAT),
-    "tan": (1, Type.FLOAT),
-    "exp": (1, Type.FLOAT),
-    "log": (1, Type.FLOAT),
-    "log10": (1, Type.FLOAT),
-    "floor": (1, Type.INT),
-    "ceil": (1, Type.INT),
-    "fabs": (1, Type.FLOAT),
-    "pow": (2, Type.FLOAT),
-    "isnan": (1, Type.BOOL),
-    "isinf": (1, Type.BOOL),
+# name -> (accepted argument counts, result type)
+MATH_FUNCTIONS: dict[str, tuple[tuple[int, ...], PyrsType]] = {
+    **{
+        name: ((1,), Type.FLOAT)
+        for name in (
+            "sqrt",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "sinh",
+            "cosh",
+            "tanh",
+            "exp",
+            "exp2",
+            "expm1",
+            "log1p",
+            "log2",
+            "log10",
+            "fabs",
+            "degrees",
+            "radians",
+        )
+    },
+    "log": ((1, 2), Type.FLOAT),
+    **{name: ((2,), Type.FLOAT) for name in ("pow", "atan2", "hypot", "copysign", "fmod")},
+    **{name: ((1,), Type.INT) for name in ("floor", "ceil", "trunc")},
+    **{name: ((1,), Type.BOOL) for name in ("isnan", "isinf", "isfinite")},
+    **{name: ((2,), Type.INT) for name in ("gcd", "lcm", "comb")},
+    **{name: ((1,), Type.INT) for name in ("isqrt", "factorial")},
 }
+
+INT_ONLY_MATH = frozenset({"gcd", "lcm", "comb", "isqrt", "factorial"})
 
 BINOP_MAP: dict[type[ast.operator], BinOpKind] = {
     ast.Add: BinOpKind.ADD,
@@ -134,11 +157,15 @@ CMPOP_MAP: dict[type[ast.cmpop], CmpOpKind] = {
     ast.IsNot: CmpOpKind.IS_NOT,
 }
 
+
 @dataclass(frozen=True)
 class FuncSig:
     name: str
     params: tuple[tuple[str, PyrsType], ...]
     return_ty: PyrsType
+    defaults: dict[str, Expr] = field(default_factory=dict)
+    kinds: dict[str, str] = field(default_factory=dict)  # only "posonly" and "kwonly" entries
+
 
 @dataclass(frozen=True)
 class MethodSig:
@@ -147,6 +174,7 @@ class MethodSig:
     return_ty: PyrsType
     kind: str  # "instance" | "staticmethod" | "property"
     self_mut: bool = False
+
 
 @dataclass(frozen=True)
 class ClassMeta:
@@ -163,6 +191,7 @@ class ClassMeta:
                 return f
         return None
 
+
 @dataclass(frozen=True)
 class MathImports:
     module_aliases: frozenset[str] = frozenset({"math"})
@@ -173,6 +202,7 @@ class MathImports:
             return None
         return self.direct_symbols.get(name)
 
+
 def _source_line_for(parsed: ParsedSource, lineno: int | None) -> str | None:
     if lineno is None or lineno < 1:
         return None
@@ -180,6 +210,7 @@ def _source_line_for(parsed: ParsedSource, lineno: int | None) -> str | None:
     if lineno <= len(lines):
         return lines[lineno - 1]
     return None
+
 
 def _make_compile_error(
     parsed: ParsedSource,
@@ -204,6 +235,7 @@ def _make_compile_error(
         source_line=_source_line_for(parsed, lineno),
         hint=hint,
     )
+
 
 def _build_union_type(members: list[PyrsType]) -> PyrsType:
     """Normalize a list of union member types into OptionalType / UnionType."""
@@ -237,10 +269,12 @@ def _build_union_type(members: list[PyrsType]) -> PyrsType:
         base = UnionType(tuple(dedup))
     return OptionalType(base) if has_none else base
 
+
 def _flatten_bitor(node: ast.expr) -> list[ast.expr]:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         return _flatten_bitor(node.left) + _flatten_bitor(node.right)
     return [node]
+
 
 DTYPE_MAP: dict[str, str] = {
     "float": "f64",
@@ -253,6 +287,7 @@ DTYPE_MAP: dict[str, str] = {
     "bool_": "bool",
 }
 
+
 def _parse_numpy_dtype(node: ast.expr, parsed: ParsedSource) -> str:
     if isinstance(node, ast.Name) and node.id in DTYPE_MAP:
         return DTYPE_MAP[node.id]
@@ -264,6 +299,7 @@ def _parse_numpy_dtype(node: ast.expr, parsed: ParsedSource) -> str:
         f"Unsupported NumPy dtype '{ast.unparse(node)}'",
         hint="Supported dtypes: float64 (float), float32, int64 (int), int32, bool",
     )
+
 
 def _parse_type_annotation(
     node: ast.expr | None,
@@ -464,6 +500,7 @@ def _parse_type_annotation(
         + (", None" if allow_none else ""),
     )
 
+
 def _is_docstring_stmt(stmt: ast.stmt) -> bool:
     return (
         isinstance(stmt, ast.Expr)
@@ -471,10 +508,31 @@ def _is_docstring_stmt(stmt: ast.stmt) -> bool:
         and isinstance(stmt.value.value, str)
     )
 
+
+def _is_main_guard(stmt: ast.stmt) -> bool:
+    """`if __name__ == "__main__":` never runs in an imported extension module."""
+    return (
+        isinstance(stmt, ast.If)
+        and not stmt.orelse
+        and isinstance(stmt.test, ast.Compare)
+        and isinstance(stmt.test.left, ast.Name)
+        and stmt.test.left.id == "__name__"
+        and len(stmt.test.ops) == 1
+        and isinstance(stmt.test.ops[0], ast.Eq)
+        and isinstance(stmt.test.comparators[0], ast.Constant)
+        and stmt.test.comparators[0].value == "__main__"
+    )
+
+
 def _is_ignored_top_level(stmt: ast.stmt) -> bool:
     """Allow harmless import/docstring statements when compiling a full .py file."""
-    if _is_docstring_stmt(stmt):
+    if _is_docstring_stmt(stmt) or _is_main_guard(stmt):
         return True
+    if isinstance(stmt, ast.Assign) and all(
+        isinstance(t, ast.Name) and t.id.startswith("__") and t.id.endswith("__")
+        for t in stmt.targets
+    ):
+        return True  # metadata such as __all__ and __version__
     if isinstance(stmt, ast.ImportFrom):
         return stmt.module in (
             "__future__",

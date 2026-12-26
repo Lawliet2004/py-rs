@@ -6,3 +6,6 @@ edition = "2024"
 [lib]
 name = "pyrs_rt"
 path = "src/lib.rs"
+
+[dependencies]
+indexmap = "2"
