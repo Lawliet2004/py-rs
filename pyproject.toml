@@ -31,6 +31,7 @@ pyrs = [
     "frontend/stdlib/*.py",
     "_runtime/Cargo.toml",
     "_runtime/Cargo.lock",
+    "_runtime/arrays.rs",
     "_runtime/*/Cargo.toml",
     "_runtime/*/Cargo.lock",
     "_runtime/*/src/*.rs",
@@ -45,13 +46,19 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.format]
-exclude = ["tests/e2e/programs/*", "tests/e2e/modules/*", "tests/e2e/projects/*"]
+exclude = ["tests/e2e/arrays/*", "tests/e2e/programs/*", "tests/e2e/modules/*", "tests/e2e/projects/*"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
+# These modules use names that the compiler provides.
+"src/pyrs/frontend/stdlib/*" = ["F821"]
+# Imports that compiled code cannot use, and that must not matter while they are unused.
+"tests/e2e/programs/library_functions.py" = ["E401", "E402", "F401", "F811", "I001"]
+"tests/e2e/programs/library_objects.py" = ["E401", "E402", "F401", "F811", "I001"]
 # These programs exist to be compiled exactly as written.
 "tests/e2e/programs/*" = ["B", "E501", "SIM", "UP"]
+"tests/e2e/arrays/*" = ["B", "E501", "E743", "F841", "SIM", "UP"]
 "tests/e2e/modules/*" = ["B", "E501", "I", "SIM", "UP"]
 "tests/e2e/projects/*" = ["B", "E501", "I", "SIM", "UP"]

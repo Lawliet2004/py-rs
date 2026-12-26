@@ -673,6 +673,7 @@ class SortedCallExpr:
     key_body: Expr | None
     ty: PyrsType
     pick: str | None = None  # None | "min" | "max"
+    default: Expr | None = None  # of min() and max()
 
 
 @dataclass(frozen=True)
@@ -1122,6 +1123,9 @@ class MethodIR:
     iterator: str = ""  # "values": Python gets an iterator over what is added to the first argument
 
 
+RUNS_PYTHON = frozenset({"__print", "__python"})  # builtins that call back into Python
+
+
 @dataclass(frozen=True)
 class ClassIR:
     name: str
@@ -1209,6 +1213,7 @@ MUTATING_METHODS = frozenset(
     {
         "appendleft",
         "popleft",
+        "reorder",
         "extendleft",
         "rotate",
         "append",
@@ -1230,6 +1235,7 @@ MUTATING_METHODS = frozenset(
         "intersection_update",
         "symmetric_difference_update",
         "__swap",
+        "__np_store",
     }
 )
 
@@ -1283,7 +1289,11 @@ def find_mutations(
                 else n.method in MUTATING_METHODS
             )
             if mutates:
-                kind = "setitem" if n.method in ("sort", "reverse", "__swap") else "resize"
+                kind = (
+                    "setitem"
+                    if n.method in ("sort", "reverse", "__swap", "__np_store")
+                    else "resize"
+                )
                 yield from at(n.receiver, kind, n)
         elif isinstance(n, CallExpr) and not n.is_builtin:
             for arg, mode in zip(n.args, call_modes(n), strict=False):

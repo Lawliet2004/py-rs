@@ -1,0 +1,48 @@
+# --- groups kept for later
+from itertools import groupby
+def f(xs: list[int]) -> list[int]:
+    return [len(list(g)) + k for k, g in list(groupby(xs))]
+
+# --- group read twice
+from itertools import groupby
+def f(xs: list[int]) -> list[int]:
+    out: list[int] = []
+    for k, g in groupby(xs):
+        out.extend(g)
+        out.append(len(list(g)))
+    return out
+
+# --- bounded deque shown
+from collections import deque
+def f(xs: list[int]) -> str:
+    q = deque(xs, maxlen=2)
+    return str(q)
+
+# --- bounded deque passed on
+from collections import deque
+def g(q: deque[int]) -> None:
+    q.append(1)
+def f(xs: list[int]) -> int:
+    q = deque(xs, maxlen=2)
+    g(q)
+    return len(q)
+
+# --- count with a gap that is not a number
+from itertools import count
+def f(a: str) -> int:
+    for i in count(1, a):
+        return i
+    return 0
+
+# --- order of objects without a method for it
+@dataclass
+class P:
+    a: int
+def f(a: int) -> int:
+    return max(P(a), P(1)).a
+
+# --- second name of a sorted argument
+def f(xs: list[int]) -> list[int]:
+    ys = xs
+    xs.sort(key=lambda x: -x)
+    return ys

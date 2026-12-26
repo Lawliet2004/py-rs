@@ -150,6 +150,38 @@ def _rust_float_literal(value: float) -> str:
 
 
 # `tuple[T, ...]` is a list in compiled code and becomes a tuple again for Python.
+ARRAY_VALUE_SUPPORT = """\
+    /// An array inside of another value; Python always gets, and gives, a copy.
+    #[derive(Clone)]
+    struct PyArrayValue<A>(A);
+
+    impl<'py, T, D> pyo3::IntoPyObject<'py> for PyArrayValue<ndarray::Array<T, D>>
+    where
+        T: numpy::Element,
+        D: ndarray::Dimension,
+    {
+        type Target = numpy::PyArray<T, D>;
+        type Output = pyo3::Bound<'py, Self::Target>;
+        type Error = std::convert::Infallible;
+
+        fn into_pyobject(self, py: pyo3::Python<'py>) -> Result<Self::Output, Self::Error> {
+            Ok(numpy::IntoPyArray::into_pyarray(self.0, py))
+        }
+    }
+
+    impl<'a, 'py, T, D> pyo3::FromPyObject<'a, 'py> for PyArrayValue<ndarray::Array<T, D>>
+    where
+        T: numpy::Element + Clone,
+        D: ndarray::Dimension + 'static,
+    {
+        type Error = pyo3::PyErr;
+
+        fn extract(value: pyo3::Borrowed<'a, 'py, pyo3::PyAny>) -> Result<Self, Self::Error> {
+            let found = value.extract::<numpy::PyReadonlyArray<'py, T, D>>()?;
+            Ok(PyArrayValue(found.as_array().to_owned()))
+        }
+    }"""
+
 VAR_TUPLE_SUPPORT = """\
     #[derive(PartialEq, Eq, Hash)]
     struct PyVarTuple<T>(Vec<T>);
@@ -355,7 +387,24 @@ IN_PLACE_SUPPORT = """\
     }"""
 
 ARRAY_HELPER_DEFS: dict[str, str] = {
-    "py_print": """\
+    "np_call": """\
+    /// Call a function of NumPy.
+    fn np_call<T>(
+        module: &str,
+        name: &str,
+        args: impl for<'py> FnOnce(
+            pyo3::Python<'py>,
+        ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyTuple>>,
+        read: impl Fn(&pyo3::Bound<'_, pyo3::PyAny>) -> pyo3::PyResult<T>,
+    ) -> Result<T, CoreError> {
+        use pyo3::types::PyAnyMethods;
+        pyo3::Python::attach(|py| {
+            let function = pyo3::types::PyModule::import(py, module)?.getattr(name)?;
+            read(&function.call1(args(py)?)?)
+        })
+        .map_err(python_error)
+    }""",
+    "python_error": """\
     thread_local! {
         static PYTHON_ERROR: std::cell::RefCell<Option<pyo3::PyErr>> =
             const { std::cell::RefCell::new(None) };
@@ -366,6 +415,50 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         PYTHON_ERROR.with_borrow_mut(Option::take)
     }
 
+    /// Keep an exception raised by Python code until it is caught or leaves the function.
+    fn python_error(err: pyo3::PyErr) -> CoreError {
+        let message = pyo3::Python::attach(|py| err.value(py).to_string());
+        PYTHON_ERROR.set(Some(err));
+        CoreError::Python(message)
+    }""",
+    "python_error_is": """\
+    /// Whether `err` is a Python exception of one of these builtin classes.
+    fn python_error_is(err: &CoreError, classes: &[&str]) -> bool {
+        use pyo3::types::PyAnyMethods;
+        let CoreError::Python(_) = err else {
+            return false;
+        };
+        PYTHON_ERROR.with_borrow(|raised| {
+            pyo3::Python::attach(|py| {
+                let Ok(builtins) = pyo3::types::PyModule::import(py, "builtins") else {
+                    return false;
+                };
+                raised.as_ref().is_some_and(|raised| {
+                    classes.iter().any(|name| {
+                        let class = builtins.getattr(*name);
+                        class.is_ok_and(|class| raised.matches(py, class).unwrap_or(false))
+                    })
+                })
+            })
+        })
+    }""",
+    "py_call_python": """\
+    /// Call a function of Python's standard library.
+    fn py_call_python<T>(
+        module: &str,
+        name: &str,
+        args: impl for<'py> pyo3::call::PyCallArgs<'py>,
+        read: impl Fn(&pyo3::Bound<'_, pyo3::PyAny>) -> pyo3::PyResult<T>,
+    ) -> Result<T, CoreError> {
+        use pyo3::types::PyAnyMethods;
+        pyo3::Python::attach(|py| {
+            let function = pyo3::types::PyModule::import(py, module)?.getattr(name)?;
+            function.call1(args)
+                .map(|found| read(&found).map_err(|err| CoreError::Limit(err.to_string())))
+        })
+        .map_err(python_error)?
+    }""",
+    "py_print": """\
     /// Write text through Python's own `print`, so that redirecting `sys.stdout` works.
     fn py_print(text: &str, flush: bool) -> Result<(), CoreError> {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
@@ -376,21 +469,23 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
             let print = pyo3::types::PyModule::import(py, "builtins")?.getattr("print")?;
             print.call((text,), Some(&options)).map(|_| ())
         })
-        .map_err(|err: pyo3::PyErr| {
-            let message = err.to_string();
-            PYTHON_ERROR.set(Some(err));
-            CoreError::Python(message)
-        })
+        .map_err(python_error)
+    }""",
+    "py_arr_at": """\
+    #[inline]
+    fn py_arr_at(idx: i64, len: usize, axis: usize) -> Result<usize, CoreError> {
+        let at = if idx < 0 { idx + len as i64 } else { idx };
+        if at < 0 || at >= len as i64 {
+            return Err(CoreError::Index(format!(
+                "index {idx} is out of bounds for axis {axis} with size {len}"
+            )));
+        }
+        Ok(at as usize)
     }""",
     "py_arr1_get": """\
     #[inline]
     fn py_arr1_get<T: Copy>(a: ndarray::ArrayView1<'_, T>, idx: i64) -> Result<T, CoreError> {
-        let len = a.len() as i64;
-        let norm = if idx < 0 { idx + len } else { idx };
-        if norm < 0 || norm >= len {
-            return Err(CoreError::Index("array index out of range".to_string()));
-        }
-        Ok(a[norm as usize])
+        Ok(a[py_arr_at(idx, a.len(), 0)?])
     }""",
     "py_arr1_set": """\
     #[inline]
@@ -399,12 +494,8 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         idx: i64,
         val: T,
     ) -> Result<(), CoreError> {
-        let len = a.len() as i64;
-        let norm = if idx < 0 { idx + len } else { idx };
-        if norm < 0 || norm >= len {
-            return Err(CoreError::Index("array assignment index out of range".to_string()));
-        }
-        a[norm as usize] = val;
+        let at = py_arr_at(idx, a.len(), 0)?;
+        a[at] = val;
         Ok(())
     }""",
     "py_arr2_get": """\
@@ -414,13 +505,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         i: i64,
         j: i64,
     ) -> Result<T, CoreError> {
-        let (rows, cols) = (a.nrows() as i64, a.ncols() as i64);
-        let ri = if i < 0 { i + rows } else { i };
-        let cj = if j < 0 { j + cols } else { j };
-        if ri < 0 || ri >= rows || cj < 0 || cj >= cols {
-            return Err(CoreError::Index("2D array index out of range".to_string()));
-        }
-        Ok(a[[ri as usize, cj as usize]])
+        Ok(a[[py_arr_at(i, a.nrows(), 0)?, py_arr_at(j, a.ncols(), 1)?]])
     }""",
     "py_arr2_set": """\
     #[inline]
@@ -430,13 +515,8 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         j: i64,
         val: T,
     ) -> Result<(), CoreError> {
-        let (rows, cols) = (a.nrows() as i64, a.ncols() as i64);
-        let ri = if i < 0 { i + rows } else { i };
-        let cj = if j < 0 { j + cols } else { j };
-        if ri < 0 || ri >= rows || cj < 0 || cj >= cols {
-            return Err(CoreError::Index("2D array assignment index out of range".to_string()));
-        }
-        a[[ri as usize, cj as usize]] = val;
+        let at = [py_arr_at(i, a.nrows(), 0)?, py_arr_at(j, a.ncols(), 1)?];
+        a[at] = val;
         Ok(())
     }""",
 }

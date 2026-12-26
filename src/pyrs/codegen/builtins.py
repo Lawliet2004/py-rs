@@ -9,9 +9,14 @@ from pyrs.codegen.helpers import (
 from pyrs.frontend.effects import are_apart
 from pyrs.ir import (
     ArrayType,
+    BinOpExpr,
     CallExpr,
+    ConstExpr,
     Expr,
     GenReduceExpr,
+    IfExpExpr,
+    IndexExpr,
+    ListCompExpr,
     ListType,
     MathCallExpr,
     MethodCallExpr,
@@ -20,6 +25,7 @@ from pyrs.ir import (
     SortedCallExpr,
     TupleType,
     Type,
+    UnaryOpExpr,
     VarExpr,
     place_root,
     walk,
@@ -48,6 +54,29 @@ _ACCEPTED = {
     **dict.fromkeys(("sin", "cos", "tan"), "a finite input"),
     **dict.fromkeys(("asin", "acos"), "a number in range from -1 up to 1"),
 }
+
+
+def _over_array(iterable: Expr) -> bool:
+    return isinstance(iterable, CallExpr) and iterable.func_name == "np:list"
+
+
+def is_numpy_number(expr: Expr, names: set[str]) -> bool:
+    """Whether a real number is a NumPy scalar in Python, which `sum()` adds without care."""
+    if isinstance(expr, IndexExpr):
+        return isinstance(expr.value.ty, ArrayType)
+    if isinstance(expr, VarExpr):
+        return expr.name in names
+    if isinstance(expr, BinOpExpr):
+        return is_numpy_number(expr.left, names) or is_numpy_number(expr.right, names)
+    if isinstance(expr, UnaryOpExpr):
+        return is_numpy_number(expr.operand, names)
+    if isinstance(expr, IfExpExpr):
+        return is_numpy_number(expr.body, names) and is_numpy_number(expr.orelse, names)
+    if isinstance(expr, CallExpr) and expr.is_builtin:
+        if expr.func_name == "abs":
+            return is_numpy_number(expr.args[0], names)
+        return expr.func_name.startswith("np:")
+    return False
 
 
 class _BuiltinsMixin:
@@ -94,6 +123,25 @@ class _BuiltinsMixin:
         }.get(name, name)
         return f"({a0}).{method}()"
 
+    def _emit_python_call(self, expr: CallExpr, *, checked: bool) -> str:
+        target, *args = expr.args
+        assert isinstance(target, ConstExpr)
+        module, _, name = str(target.value).rpartition(".")
+        given = [
+            self._emit_expr(a, checked=checked)
+            if a.ty.is_copy
+            else self._emit_ref_expr(a, checked=checked)
+            for a in args
+        ]
+        passed = f"({', '.join(given)}{',' if len(given) == 1 else ''})"
+        read = "Ok(())"
+        if expr.ty != Type.VOID:
+            read = f"Ok(pyo3::types::PyAnyMethods::extract::<{expr.ty.rust_type()}>(__v)?)"
+        self._use_helper("python_error")
+        call = self._use_helper("py_call_python")
+        shown = "_" if expr.ty == Type.VOID else "__v"
+        return self._prop(f'{call}("{module}", "{name}", {passed}, |{shown}| {read})')
+
     def _emit_sorted_call(self, expr: SortedCallExpr, *, checked: bool) -> str:
         assert isinstance(expr.iterable.ty, ListType)
         elem = expr.iterable.ty.elem
@@ -118,6 +166,13 @@ class _BuiltinsMixin:
                 f"if {best}.as_ref().is_none_or(|__b| {replace}) "
                 f"{{ {best} = Some((__k, {kp})); }} }}"
             )
+            if expr.default is not None:
+                wrap = "|__b| Some(__b.1)" if expr.ty != elem else "|__b| __b.1"
+                default = self._emit_copied(expr.default, checked=checked)
+                return (
+                    f"{{ {loop} match {best}.map({wrap}) "
+                    f"{{ Some(__v) => __v, None => {default} }} }}"
+                )
             found = self._prop(
                 f"{best}.map(|__b| __b.1).ok_or_else(|| CoreError::Value("
                 f'"{expr.pick}() iterable argument is empty".to_string()))'
@@ -185,7 +240,12 @@ class _BuiltinsMixin:
             return f"{{ let mut {acc}: bool = true; for {target} in {src} {{ {step} }} {acc} }}"
         # sum
         zero = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
-        if expr.ty == Type.FLOAT and self._compensated_sum:
+        targets = {expr.target} if _over_array(expr.iterable) else set()
+        if (
+            expr.ty == Type.FLOAT
+            and self._compensated_sum
+            and not is_numpy_number(expr.elt, targets)
+        ):
             guard = f"if {cc} " if cc is not None else ""
             add = f"{acc}.add({elt_code});"
             add = f"{guard}{{ {add} }}" if guard else add
@@ -302,10 +362,17 @@ class _BuiltinsMixin:
             at = _strip_outer_parens(self._emit_expr(expr.args[1], checked=checked))
             code = self._prop(f"{self._use_helper('py_dict_key_at')}({ref}, {at})")
             return f"*{code}" if expr.ty.is_copy else f"({code}).clone()"
+        if name.startswith("np:"):
+            return self._emit_array_op(expr, checked=checked)
         if name == "__print":
             text = self._emit_ref_expr(expr.args[0], checked=checked)
             flush = self._emit_expr(expr.args[1], checked=checked)
+            self._use_helper("python_error")
             return self._prop(f"{self._use_helper('py_print')}({text}, {flush})")
+        if name in ("__copy", "__deepcopy"):
+            return self._emit_copied(expr.args[0], checked=checked)
+        if name == "__python":
+            return self._emit_python_call(expr, checked=checked)
         if name == "__join_str":
             src = self._emit_comp_iter_source(expr.args[0], checked=checked)
             sep = self._emit_str_view(expr.args[1], checked=checked)
@@ -494,7 +561,11 @@ class _BuiltinsMixin:
                 init = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
             elem_ty = expr.args[0].ty.elem  # type: ignore[union-attr]
             cast = " as f64" if (expr.ty == Type.FLOAT and elem_ty == Type.INT) else ""
-            if elem_ty == Type.FLOAT and self._compensated_sum:
+            items = expr.args[0]
+            from_array = isinstance(items, ListCompExpr) and is_numpy_number(
+                items.elt, {items.target} if _over_array(items.iterable) else set()
+            )
+            if elem_ty == Type.FLOAT and self._compensated_sum and not from_array:
                 return (
                     f"{{ let mut {acc} = {self._use_helper('PyFloatSum')}::new({init}); "
                     f"for __x in ({ref_it}).iter() {{ {acc}.add(*__x); }} {acc}.finish() }}"

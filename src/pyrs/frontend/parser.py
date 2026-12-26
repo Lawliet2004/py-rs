@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.bounded import bound_attributes
 
 
 @dataclass(frozen=True)
@@ -31,11 +32,22 @@ def source_of(node: ast.AST, default: ParsedSource) -> ParsedSource:
     return getattr(node, "pyrs_source", default)
 
 
+def _for_type_checkers(node: ast.stmt) -> list[ast.stmt]:
+    """The statements inside `if TYPE_CHECKING:`, which matter to a compiler that reads types."""
+    if isinstance(node, ast.If) and not node.orelse:
+        if ast.unparse(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+            if all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in node.body):
+                return node.body
+    return [node]
+
+
 def parse_source(source: str, *, filename: str = "<string>", line_offset: int = 0) -> ParsedSource:
     """Parse Python source string into an AST module."""
     dedented = textwrap.dedent(source)
     try:
         tree = ast.parse(dedented, filename=filename)
+        tree.body = [s for node in tree.body for s in _for_type_checkers(node)]
+        bound_attributes(tree)
     except SyntaxError as exc:
         src_line: str | None = None
         if exc.lineno is not None:

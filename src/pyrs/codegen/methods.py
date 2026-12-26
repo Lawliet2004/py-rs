@@ -82,6 +82,9 @@ class _MethodsMixin:
             pre_v, val = self._hoist(expr.args[2], checked=checked)
             helper = self._use_helper("py_list_set_slice")
             return self._block(pre_v + pre_a + pre_b, f"{helper}({place}, {start}, {stop}, {val})")
+        if method == "reorder":
+            pre_v, val = self._hoist(expr.args[0], checked=checked)
+            return self._block(pre_v, f"*({place}) = {val}")
         if method == "sort":
             rev = expr.args[0] if expr.args else None
             return self._emit_sort_in_place(
@@ -164,6 +167,8 @@ class _MethodsMixin:
 
     def _emit_method_call(self, expr: MethodCallExpr, *, checked: bool) -> str:
         method = expr.method
+        if method == "__np_store":
+            return self._emit_array_store(expr, checked=checked)
         if isinstance(expr.receiver.ty, DequeType):
             return self._emit_deque_method(expr, checked=checked)
         if isinstance(expr.receiver.ty, ListType):

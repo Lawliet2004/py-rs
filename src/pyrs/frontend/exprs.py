@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from dataclasses import replace
 
 from pyrs.frontend.fstring import format_spec_error
@@ -111,6 +112,8 @@ class _ExprsMixin:
         expr = self._lower_expr(node, cur_init)
         if expr.ty == Type.BOOL:
             return expr
+        if isinstance(expr.ty, ArrayType):
+            raise self._truth_of_array(node)
         if expr.ty == Type.INT:
             return CompareExpr(expr, (CmpOpKind.NOT_EQ,), (ConstExpr(0, Type.INT),), Type.BOOL)
         if expr.ty == Type.FLOAT:
@@ -267,7 +270,9 @@ class _ExprsMixin:
         ]
 
     def _as_list(self, expr: Expr) -> Expr:
-        """A deque is read by most operations as a list of its elements."""
+        """A deque or an array is read by most operations as a list of its elements."""
+        if isinstance(expr.ty, ArrayType) and expr.ty.ndim == 1:
+            return self._to_list(expr)
         if isinstance(expr.ty, DequeType):
             return CallExpr("__deque_list", (expr,), ListType(expr.ty.elem), is_builtin=True)
         return expr
@@ -351,6 +356,13 @@ class _ExprsMixin:
         if isinstance(node, ast.Attribute):
             if (
                 isinstance(node.value, ast.Name)
+                and node.value.id in self.numpy_aliases
+                and node.value.id not in self.var_types
+                and node.attr in ("pi", "e", "inf", "nan")
+            ):
+                return ConstExpr(getattr(math, node.attr), Type.FLOAT)
+            if (
+                isinstance(node.value, ast.Name)
                 and node.value.id in self.math_imports.module_aliases
                 and node.value.id not in self.var_types
             ):
@@ -376,6 +388,9 @@ class _ExprsMixin:
                 return chosen
             if isinstance(recv.ty, ArrayType):
                 self.uses_numpy = True
+                on_array = self._array_attribute(recv, node.attr, node)
+                if on_array is not None:
+                    return on_array
                 if node.attr == "shape":
                     shape_ty = TupleType(tuple(Type.INT for _ in range(recv.ty.ndim)))
                     return ArrayAttrExpr(array=recv, attr="shape", ty=shape_ty)
@@ -384,7 +399,7 @@ class _ExprsMixin:
                 raise self._err(
                     node,
                     f"Unsupported NumPy array attribute '.{node.attr}'",
-                    hint="Supported array attributes: .shape, .size",
+                    hint="Supported array attributes: .shape, .size, .ndim, .T",
                 )
             if isinstance(recv.ty, ClassType) and recv.ty.name in self.module_classes:
                 cls_meta = self.module_classes[recv.ty.name]
@@ -583,6 +598,9 @@ class _ExprsMixin:
                 raise self._err(node, f"Unsupported unary operator '{op_type.__name__}'")
             op = UNARYOP_MAP[op_type]
             operand = self._lower_expr(node.operand, cur_init)
+            on_array = self._array_unary(op, operand, node)
+            if on_array is not None:
+                return on_array
             if op == UnaryOpKind.NOT:
                 cond = self._lower_bool_condition(node.operand, cur_init)
                 return UnaryOpExpr(op=op, operand=cond, ty=Type.BOOL)
@@ -610,6 +628,9 @@ class _ExprsMixin:
             op = BINOP_MAP[op_type]
             left = self._lower_expr(node.left, cur_init, expected_ty=_list_or_none(expected_ty))
             right = self._lower_expr(node.right, cur_init, expected_ty=_list_or_none(left.ty))
+            on_array = self._array_binop(op, left, right, node)
+            if on_array is not None:
+                return on_array
             bitwise = op in (BinOpKind.BIT_AND, BinOpKind.BIT_OR, BinOpKind.BIT_XOR)
             if bitwise and left.ty == right.ty == Type.BOOL:
                 return BinOpExpr(op=op, left=left, right=right, ty=Type.BOOL)
@@ -685,6 +706,9 @@ class _ExprsMixin:
                     elif isinstance(comp.ty, ListType):
                         self._refine(raw_comp, ListType(prev_ty))
                 if len(node.ops) == 1:
+                    on_array = self._array_compare(cmp_op, left, comp, node)
+                    if on_array is not None:
+                        return on_array
                     special = self._class_compare(cmp_op, left, comp, node)
                     if special is not None:
                         return special
@@ -828,7 +852,7 @@ class _ExprsMixin:
             )
 
         # Slicing: xs[start:stop:step] or s[start:stop:step]
-        if isinstance(node.slice, ast.Slice):
+        if isinstance(node.slice, ast.Slice) and not isinstance(container.ty, ArrayType):
             if isinstance(container.ty, DequeType) or (
                 not isinstance(container.ty, ListType) and container.ty != Type.STR
             ):
@@ -911,6 +935,9 @@ class _ExprsMixin:
 
         if isinstance(container.ty, ArrayType):
             self.uses_numpy = True
+            part = self._array_part(container, node.slice, cur_init)
+            if part is not None:
+                return part
             idx_ir = self._lower_array_index(node.slice, container.ty, cur_init)
             return IndexExpr(value=container, index=idx_ir, ty=container.ty.elem_py_type)
 

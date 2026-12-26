@@ -11,6 +11,7 @@ from collections.abc import Callable
 
 from pyrs.frontend.constants import is_immutable
 from pyrs.ir import (
+    ArrayType,
     CallExpr,
     DictType,
     ExceptHandlerIR,
@@ -46,7 +47,11 @@ def is_rows(ty: PyrsType) -> bool:
 
 def fixed_params(fn: FunctionIR) -> frozenset[str]:
     """Container parameters that always name the object the caller passed."""
-    names = {p.name for p in fn.params if is_writable(p.ty) or is_rows(p.ty)}
+    names = {
+        p.name
+        for p in fn.params
+        if is_writable(p.ty) or is_rows(p.ty) or isinstance(p.ty, ArrayType)
+    }
     for m in find_mutations(fn.body, call_modes=lambda _: (), self_mut=lambda *_: False):
         if m.kind == "rebind":
             names.discard(m.root)

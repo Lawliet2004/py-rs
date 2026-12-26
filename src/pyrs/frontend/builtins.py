@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.arrays import ARRAY_REDUCTIONS
 from pyrs.frontend.generators import UsesGenerator
 from pyrs.frontend.generic_classes import GenericClass
 from pyrs.frontend.library import load_library
+from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     FORBIDDEN_CALLS,
     INT_ONLY_MATH,
@@ -80,12 +82,19 @@ class _BuiltinsMixin:
                 func.id in ("sorted", "min", "max")
                 or func.id in self.module_classes
                 or func.id in self.module_sigs
+                or self.math_imports.resolve_direct(func.id) in load_library("_math_more")
             )
         if not isinstance(func, ast.Attribute):
             return False
         if isinstance(func.value, ast.Name) and func.value.id not in self.var_types:
             if func.value.id in self.numpy_aliases:
                 return True
+            if func.value.id in self.math_imports.module_aliases:
+                return func.attr in load_library("_math_more")
+        if ast.unparse(func.value) in {f"{name}.linalg" for name in self.numpy_aliases}:
+            return True
+        if func.attr in ARRAY_REDUCTIONS:
+            return True
         known = any(func.attr in m.methods for m in self.module_classes.values())
         return known or func.attr in ("sort", "split", "rsplit", "replace", "update")
 
@@ -115,6 +124,8 @@ class _BuiltinsMixin:
                 return self._lower_numpy_call(
                     node.func.attr, node, cur_init, expected_ty=expected_ty
                 )
+            if ast.unparse(node.func.value) in {f"{name}.linalg" for name in self.numpy_aliases}:
+                return self._numpy_function(f"linalg.{node.func.attr}", node, cur_init)
             if (
                 isinstance(node.func.value, ast.Name)
                 and node.func.value.id in self.math_imports.module_aliases
@@ -302,6 +313,9 @@ class _BuiltinsMixin:
                 else:
                     raise self._err(kw, f"Unsupported keyword argument '{kw.arg}' in sorted()")
             if key is None and not is_orderable(it.ty.elem):
+                by_object = self._lower_ordered(name, node, it.ty.elem, cur_init)
+                if by_object is not None:
+                    return by_object
                 raise self._err(node, f"Cannot sort list of '{it.ty.elem}' without a key=")
             return SortedCallExpr(
                 iterable=it,
@@ -435,6 +449,9 @@ class _BuiltinsMixin:
                 function = self._generator_method(arg.ty, "__iter__")
                 if function is not None:
                     raise UsesGenerator(a, function)
+        on_array = self._array_builtin(name, args, node)
+        if on_array is not None:
+            return on_array
         if name not in ("len", "bool", "str", "repr", "isinstance"):
             args = tuple(map(self._as_list, args))
 
@@ -635,7 +652,15 @@ class _BuiltinsMixin:
                 return CallExpr(name, args, out_ty, is_builtin=True)
             if len(args) >= 2 and all(a.ty == Type.STR for a in args):
                 return CallExpr(name, args, Type.STR, is_builtin=True)
-            raise self._err(node, f"{name}() expects a list/set or 2+ numeric/str arguments")
+            kinds = (ClassType, TupleType, ListType)
+            if len(args) == 1 and isinstance(args[0].ty, ListType):
+                values = node.args[0]
+            elif len(args) >= 2 and args[0].ty == args[1].ty and isinstance(args[0].ty, kinds):
+                values = ast.List(node.args, ast.Load())
+            else:
+                raise self._err(node, f"{name}() expects a list/set or 2+ numeric/str arguments")
+            one = ast.copy_location(ast.Call(node.func, [values], []), node)
+            return self._lower_min_max(name, ast.fix_missing_locations(one), cur_init)
 
         raise self._err(
             node,
@@ -655,6 +680,10 @@ class _BuiltinsMixin:
         expected_ty: PyrsType | None = None,
     ) -> ArrayAllocExpr:
         self.uses_numpy = True
+        if fn_name == "full" and len(node.args) == 2:
+            return self._full(node, cur_init)
+        if fn_name not in ("zeros", "ones", "empty", "array"):
+            return self._numpy_function(fn_name, node, cur_init)
         if fn_name in ("zeros", "ones", "empty"):
             if len(node.args) != 1:
                 raise self._err(node, f"np.{fn_name}() expects 1 shape argument")
@@ -691,6 +720,8 @@ class _BuiltinsMixin:
             if len(node.args) != 1:
                 raise self._err(node, "np.array() expects 1 list argument")
             src_list = self._lower_expr(node.args[0], cur_init)
+            if isinstance(src_list.ty, ListType) and isinstance(src_list.ty.elem, ListType):
+                return self._table(src_list, node)
             if not isinstance(src_list.ty, ListType) or src_list.ty.elem not in (
                 Type.INT,
                 Type.FLOAT,
@@ -713,11 +744,7 @@ class _BuiltinsMixin:
                 kind="from_list", args=(src_list,), ty=ArrayType(dtype=dtype, ndim=1)
             )
 
-        raise self._err(
-            node,
-            f"Unsupported numpy function 'np.{fn_name}()'",
-            hint="Supported numpy constructors: zeros, ones, empty, array",
-        )
+        raise AssertionError(fn_name)
 
     def _lower_math_call(
         self,
@@ -725,7 +752,11 @@ class _BuiltinsMixin:
         raw_args: list[ast.expr],
         node: ast.AST,
         cur_init: set[str],
-    ) -> MathCallExpr:
+    ) -> Expr:
+        more = load_library("_math_more")
+        variant = f"_hypot{len(raw_args)}" if fn_name == "hypot" else fn_name
+        if variant in more and isinstance(node, ast.Call):
+            return self._lower_generic_call(more[variant], node, cur_init)
         if fn_name not in MATH_FUNCTIONS:
             raise self._err(
                 node,
@@ -752,6 +783,49 @@ class _BuiltinsMixin:
                 )
         return MathCallExpr(name=fn_name, args=args, ty=ret_ty)
 
+    def _ordering_fields(self, node: ast.expr, ty: PyrsType) -> ast.expr | None:
+        """What `@dataclass(order=True)` compares: the tuple of all fields."""
+        meta = self.module_classes.get(ty.name) if isinstance(ty, ClassType) else None
+        if meta is None or not meta.order or place_key(node) is None:
+            return None
+        parts: list[ast.expr] = []
+        for f in meta.fields:
+            part: ast.expr = ast.Attribute(node, f.name, ast.Load())
+            if not is_orderable(f.ty):
+                inner = self._ordering_fields(part, f.ty)
+                if inner is None:
+                    return None
+                part = inner
+            parts.append(part)
+        made = ast.Tuple(parts, ast.Load())
+        return ast.fix_missing_locations(ast.copy_location(made, node))
+
+    def _lower_ordered(
+        self, name: str, node: ast.Call, elem: PyrsType, cur_init: set[str]
+    ) -> Expr | None:
+        """`sorted`, `min` or `max` of objects, by their fields or their `__lt__` method."""
+        meta = self.module_classes.get(elem.name) if isinstance(elem, ClassType) else None
+        if meta is None:
+            return None
+        if meta.order:
+            item = ast.arguments([], [ast.arg("__item")], None, [], [], None, [])
+            same = ast.Lambda(item, ast.Name("__item", ast.Load()))
+            call = ast.Call(node.func, node.args, [*node.keywords, ast.keyword("key", same)])
+        else:
+            reverse = [k for k in node.keywords if k.arg == "reverse"]
+            fixed = reverse and isinstance(reverse[0].value, ast.Constant)
+            if "__lt__" not in meta.methods or len(reverse) != len(node.keywords):
+                return None
+            if reverse and not fixed:
+                return None
+            back = bool(reverse) and bool(reverse[0].value.value)  # type: ignore[attr-defined]
+            function = load_library("_ordering")[f"_{name}{'_reversed' if back else ''}"]
+            call = ast.Call(node.func, node.args, [])
+            ast.fix_missing_locations(ast.copy_location(call, node))
+            return self._lower_generic_call(function, call, cur_init)
+        ast.fix_missing_locations(ast.copy_location(call, node))
+        return self._lower_call(call, cur_init)
+
     def _lower_key(
         self, func: str, node: ast.expr, elem_ty: PyrsType, cur_init: set[str]
     ) -> tuple[str, Expr]:
@@ -765,6 +839,9 @@ class _BuiltinsMixin:
         self.var_types[param] = elem_ty
         try:
             body = self._lower_expr(node.body, cur_init | {param})
+            fields = None if is_orderable(body.ty) else self._ordering_fields(node.body, body.ty)
+            if fields is not None:
+                body = self._lower_expr(fields, cur_init | {param})
         finally:
             if prev_ty is None:
                 self.var_types.pop(param, None)
@@ -785,10 +862,10 @@ class _BuiltinsMixin:
             node = ast.copy_location(
                 ast.Call(func=node.func, args=[values], keywords=node.keywords), node
             )
-        if len(node.args) != 1 or not set(options) <= {"key", "default"} or len(options) > 1:
+        if len(node.args) != 1 or not set(options) <= {"key", "default"}:
             raise self._err(
                 node,
-                f"{name}() supports one iterable with either key= or default=, "
+                f"{name}() supports one iterable with key= and default=, "
                 "or two or more plain values",
             )
         it = self._lower_iterable(node.args[0], cur_init)
@@ -796,12 +873,32 @@ class _BuiltinsMixin:
         elem = it.ty.elem
         if "key" in options:
             param, body = self._lower_key(name, options["key"], elem, cur_init)
-            return SortedCallExpr(it, None, param, body, elem, pick=name)
+            if "default" not in options:
+                return SortedCallExpr(it, None, param, body, elem, pick=name)
+            raw = options["default"]
+            none = isinstance(raw, ast.Constant) and raw.value is None
+            ty = OptionalType(elem) if none and not isinstance(elem, OptionalType) else elem
+            default = self._lower_expr(raw, cur_init, expected_ty=ty)
+            default = self._coerce_assign(default, ty, raw)
+            return SortedCallExpr(it, None, param, body, ty, pick=name, default=default)
         if not is_orderable(elem):
+            by_object = self._lower_ordered(name, node, elem, cur_init)
+            if by_object is not None:
+                return by_object
             raise self._err(node, f"{name}() cannot compare values of type '{elem}'")
         args: tuple[Expr, ...] = (it,)
         if "default" in options:
             raw = options["default"]
+            if isinstance(raw, ast.Constant) and raw.value is None:
+                # min(xs, default=None) is min(xs, key=lambda x: x, default=None).
+                same = ast.Lambda(
+                    ast.arguments([], [ast.arg("__item")], None, [], [], None, []),
+                    ast.Name("__item", ast.Load()),
+                )
+                keywords = [*node.keywords, ast.keyword("key", same)]
+                keyed = ast.Call(node.func, node.args, keywords)
+                ast.fix_missing_locations(ast.copy_location(keyed, node))
+                return self._lower_min_max(name, keyed, cur_init)
             default = self._lower_expr(raw, cur_init, expected_ty=elem)
             args = (it, self._coerce_assign(default, elem, raw))
         return CallExpr(f"{name}_iter", args, elem, is_builtin=True)

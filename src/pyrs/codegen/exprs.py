@@ -285,7 +285,11 @@ class _ExprsMixin:
                 return f"{ident}.clone()"
             if expr.ty.is_copy or expr.ty.is_move_type:
                 return ident
-            if self._cur_param_modes.get(expr.name) == ParamMode.BORROW:
+            mode = self._cur_param_modes.get(expr.name)
+            if isinstance(expr.ty, ArrayType) and mode in (ParamMode.BORROW, ParamMode.BORROW_MUT):
+                self._use_helper("arrays")
+                return self._prop(f"arrays::map({ident}.view(), |__x| __x)")
+            if mode == ParamMode.BORROW:
                 return f"(*{ident}).clone()"
             return f"{ident}.clone()"
 

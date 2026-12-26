@@ -22,7 +22,8 @@ from typing import Any
 from pyrs.errors import PyrsBuildError, PyrsCompileError
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.function_values import callable_aliases
-from pyrs.frontend.library import imported_names, is_template
+from pyrs.frontend.import_names import imported_names
+from pyrs.frontend.library import is_template
 from pyrs.frontend.linker import Linker, Origin, first_line, origin_of
 from pyrs.frontend.names import (
     DEFINITIONS,
@@ -37,7 +38,7 @@ from pyrs.frontend.names import (
 from pyrs.frontend.parser import ParsedSource, parse_file
 from pyrs.frontend.prepare import prepare
 from pyrs.frontend.typecheck import lower_module
-from pyrs.ir import ArrayType, CallExpr, FunctionIR, ModuleIR, ParamMode, walk
+from pyrs.ir import RUNS_PYTHON, ArrayType, CallExpr, FunctionIR, ModuleIR, ParamMode, walk
 
 
 @dataclass(frozen=True)
@@ -417,14 +418,14 @@ def with_fallback(
 
 
 def functions_with_output(module_ir: ModuleIR) -> set[str]:
-    """Functions that may print, directly or through the functions they call."""
+    """Functions that print or change Python's state, directly or through functions they call."""
     calls = {
         f.name: {n.func_name for n in walk(f) if isinstance(n, CallExpr)}
         for f in module_ir.functions
     }
-    if any(isinstance(n, CallExpr) and n.func_name == "__print" for n in walk(module_ir.classes)):
+    if any(isinstance(n, CallExpr) and n.func_name in RUNS_PYTHON for n in walk(module_ir.classes)):
         return set(calls)
-    found = {name for name, used in calls.items() if "__print" in used}
+    found = {name for name, used in calls.items() if RUNS_PYTHON & used}
     while more := {n for n, used in calls.items() if used & found} - found:
         found |= more
     return found

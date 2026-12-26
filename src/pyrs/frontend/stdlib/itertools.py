@@ -84,3 +84,49 @@ def _transpose[T](rows: list[list[T]]) -> list[tuple[T, ...]]:
     """`zip(*rows)`"""
     size = min((len(row) for row in rows), default=0)
     return [tuple([row[i] for row in rows]) for i in range(size)]
+
+
+def _check_lengths(sizes: list[int]) -> None:
+    """What `zip(..., strict=True)` does at the end."""
+    least = min(sizes)
+    i = sizes.index(least)
+    if i > 0:
+        raise ValueError(
+            f"zip() argument {i + 1} is shorter than argument{' ' if i == 1 else 's 1-'}{i}"
+        )
+    for j in range(1, len(sizes)):
+        if sizes[j] > least:
+            raise ValueError(
+                f"zip() argument {j + 1} is longer than argument{' ' if j == 1 else 's 1-'}{j}"
+            )
+
+
+def _zip_strict2[A, B](a: list[A], b: list[B]) -> list[tuple[A, B]]:
+    _check_lengths([len(a), len(b)])
+    return list(zip(a, b, strict=False))
+
+
+def _zip_strict3[A, B, C](a: list[A], b: list[B], c: list[C]) -> list[tuple[A, B, C]]:
+    _check_lengths([len(a), len(b), len(c)])
+    return list(zip(a, b, c, strict=False))
+
+
+def groupby[T](items: list[T]) -> list[tuple[T, list[T]]]:
+    groups: list[tuple[T, list[T]]] = []
+    start = 0
+    for i in range(1, len(items) + 1):
+        if i == len(items) or items[i] != items[start]:
+            groups.append((items[start], items[start:i]))
+            start = i
+    return groups
+
+
+def _groupby_key[T, K](items: list[T], key: Callable[[T], K]) -> list[tuple[K, list[T]]]:
+    keys = [key(x) for x in items]
+    groups: list[tuple[K, list[T]]] = []
+    start = 0
+    for i in range(1, len(items) + 1):
+        if i == len(items) or keys[i] != keys[start]:
+            groups.append((keys[start], items[start:i]))
+            start = i
+    return groups

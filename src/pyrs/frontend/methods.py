@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 
 from pyrs.frontend.generators import UsesGenerator
+from pyrs.frontend.library import load_library
 from pyrs.ir import (
+    ArrayType,
     BoolOpExpr,
     BoolOpKind,
     CallExpr,
@@ -84,6 +86,22 @@ class _MethodsMixin:
             self._lower_place(place, cur_init)
         return MethodCallExpr(receiver=receiver, method=method, args=args, ty=ty)
 
+    def _translated(self, node: ast.Call, cur_init: set[str]) -> Expr:
+        assert isinstance(node.func, ast.Attribute)
+        table = self._lower_expr(node.args[0], cur_init).ty
+        kinds: dict[PyrsType, str] = {
+            DictType(Type.INT, Type.INT): "codes",
+            DictType(Type.INT, OptionalType(Type.INT)): "optional",
+            DictType(Type.INT, Type.STR): "texts",
+        }
+        if table not in kinds:
+            raise self._err(
+                node, f"str.translate() needs a table from str.maketrans(), got '{table}'"
+            )
+        call = ast.Call(node.func, [node.func.value, node.args[0]], [])
+        function = load_library("_strings")[f"_translate_{kinds[table]}"]
+        return self._lower_generic_call(function, ast.copy_location(call, node), cur_init)
+
     def _lower_method_call(self, node: ast.Call, cur_init: set[str]) -> MethodCallExpr:
         assert isinstance(node.func, ast.Attribute)
         method = node.func.attr
@@ -99,7 +117,14 @@ class _MethodsMixin:
             grouped = self._lower_setdefault_append(inner.func.value, inner.args, node, cur_init)
             if grouped is not None:
                 return grouped
+        if method == "maketrans" and ast.unparse(inner) == "str" and "str" not in self.var_types:
+            made = load_library("_strings").get(f"_maketrans{len(node.args)}")
+            if made is None or node.keywords:
+                raise self._err(node, "str.maketrans() needs one dict or two or three strings")
+            return self._lower_generic_call(made, node, cur_init)
         receiver = self._lower_expr(inner, cur_init)
+        if method == "translate" and receiver.ty == Type.STR and len(node.args) == 1:
+            return self._translated(node, cur_init)
         if method == "__swap":
             if not isinstance(receiver.ty, ListType):
                 raise NotAList(ast.dump(inner))
@@ -113,6 +138,8 @@ class _MethodsMixin:
             receiver = UnwrapOptExpr(value=receiver, ty=receiver.ty.inner, attr=method)
         if isinstance(receiver.ty, DequeType):
             return self._lower_deque_method(receiver, node, cur_init)
+        if isinstance(receiver.ty, ArrayType):
+            return self._array_method(receiver, node, cur_init)
         generator = self._generator_method(receiver.ty, method)
         if generator is not None:
             raise UsesGenerator(node, generator, method=True)

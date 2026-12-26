@@ -51,6 +51,9 @@ def load_library(module: str) -> dict[str, Generic]:
     if not path.is_file():
         return {}
     parsed = parse_file(path)
+    for n in ast.walk(parsed.module):
+        if isinstance(n, ast.FunctionDef):
+            n.pyrs_checked = True  # type: ignore[attr-defined]  # may use reserved names
     return {
         n.name: Generic(n, parsed, module)
         for n in parsed.module.body
@@ -77,16 +80,26 @@ LIBRARY_CONSTANTS: dict[str, dict[str, int | float | str]] = {
 
 # Modules whose supported names come from the compiler itself.
 SPECIAL_NAMES: dict[str, frozenset[str]] = {
+    "copy": frozenset({"copy", "deepcopy"}),
+    "dataclasses": frozenset({"asdict", "astuple", "replace"}),
     "functools": frozenset({"cache", "lru_cache"}),
     "collections": frozenset({"deque", "defaultdict", "Counter"}),
     "itertools": frozenset(
-        {"chain", "product", "combinations", "permutations", "combinations_with_replacement"}
+        {
+            "chain",
+            "combinations",
+            "combinations_with_replacement",
+            "count",
+            "groupby",
+            "permutations",
+            "product",
+        }
     ),
 }
 
 
 def library_modules() -> frozenset[str]:
-    files = {p.stem for p in STDLIB_DIR.glob("*.py")}
+    files = {p.stem for p in STDLIB_DIR.glob("*.py") if not p.stem.startswith("_")}
     return frozenset(files | LIBRARY_CONSTANTS.keys() | SPECIAL_NAMES.keys())
 
 
@@ -94,28 +107,6 @@ def exported_names(module: str) -> set[str]:
     names = {n for n in load_library(module) if not n.startswith("_")}
     names |= LIBRARY_CONSTANTS.get(module, {}).keys()
     return names | SPECIAL_NAMES.get(module, frozenset())
-
-
-def imported_names(module: ast.Module) -> dict[str, str]:
-    """How a file spells what it imports, for example `{"lru_cache": "functools.lru_cache"}`."""
-    found: dict[str, str] = {}
-    for n in ast.walk(module):
-        if isinstance(n, ast.ImportFrom) and n.module and not n.level:
-            found.update({a.asname or a.name: f"{n.module}.{a.name}" for a in n.names})
-        elif isinstance(n, ast.Import):
-            found.update({a.asname: a.name for a in n.names if a.asname})
-            found.update({p: p for a in n.names if not a.asname for p in [a.name.split(".")[0]]})
-    return found
-
-
-def full_name(node: ast.AST, imported: dict[str, str]) -> str | None:
-    """`functools.lru_cache` for whichever way `node` refers to it."""
-    if isinstance(node, ast.Name):
-        return imported.get(node.id, node.id)
-    if isinstance(node, ast.Attribute):
-        owner = full_name(node.value, imported)
-        return owner and f"{owner}.{node.attr}"
-    return None
 
 
 def is_template(node: ast.FunctionDef, aliases: frozenset[str] = frozenset()) -> bool:

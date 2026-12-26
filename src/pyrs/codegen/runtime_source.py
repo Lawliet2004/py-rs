@@ -68,6 +68,13 @@ def _indent(text: str) -> str:
     return "\n".join(f"    {line}" if line else "" for line in text.splitlines())
 
 
+@lru_cache(maxsize=1)
+def array_module() -> str:
+    """The NumPy operations, as a module inside `core_impl`."""
+    source = (RUNTIME_DIR / "arrays.rs").read_text(encoding="utf-8")
+    return f"    #[allow(dead_code)]\n    mod arrays {{\n{_indent(_indent(source))}\n    }}"
+
+
 def used_variants(code: str) -> tuple[str, ...]:
     """CoreError variants mentioned in `code`, in declaration order."""
     found = set(_VARIANT_RE.findall(code)) | set(BASE_VARIANTS)

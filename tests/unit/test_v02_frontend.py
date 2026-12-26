@@ -108,7 +108,7 @@ def test_cli_check_command_ok_and_error(tmp_path: Path, capsys):
             "expected 'int', got 'int \\| None'",
         ),
         (
-            "from math import perm\ndef f(n: int) -> int:\n    return n\n",
+            "from math import perms\ndef f(n: int) -> int:\n    return perms(n)\n",
             "Unsupported math import",
         ),
         (

@@ -88,9 +88,11 @@ def test_import_math_and_dataclasses_allowed() -> None:
     assert len(ir.functions) == 1
 
 
-def test_import_numpy_with_invalid_module_rejected() -> None:
-    with pytest.raises(PyrsCompileError):
-        _lower("import numpy, definitely_invalid_mod\ndef f(x: int) -> int:\n    return x\n")
+def test_unusable_imports_only_matter_where_they_are_used() -> None:
+    source = "import numpy, definitely_invalid_mod\ndef f(x: int) -> int:\n    return "
+    _lower(source + "x\n")
+    with pytest.raises(PyrsCompileError, match="definitely_invalid_mod"):
+        _lower(source + "definitely_invalid_mod.g(x)\n")
 
 
 def test_nested_optional_is_flattened() -> None:

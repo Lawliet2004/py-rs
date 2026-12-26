@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.arrays import is_view
 from pyrs.frontend.effects import Effects, are_apart, iteration_changes
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.updating import updated_argument
@@ -418,7 +419,10 @@ class _Checker:
         if isinstance(expr, SliceExpr):
             return self.contents(expr.value, scope), False
         if isinstance(expr, SortedCallExpr):
-            return self.contents(expr.iterable, scope), expr.pick is not None
+            found = self.contents(expr.iterable, scope)
+            if expr.default is not None:
+                found |= self.sources(expr.default, scope)[0]
+            return found, expr.pick is not None
         if isinstance(expr, BinOpExpr):
             return self.contents(expr.left, scope) | self.contents(expr.right, scope), False
         if isinstance(expr, (ListCompExpr, SetCompExpr)):
@@ -459,6 +463,10 @@ class _Checker:
         if isinstance(expr, CallExpr):
             if not expr.is_builtin:
                 return self.call(expr.func_name, expr.args, expr.ty, scope)
+            if expr.func_name == "__deepcopy":
+                return set(), False
+            if is_view(expr):
+                return self.sources(expr.args[0], scope)[0], True
             if expr.func_name in ("__or", "__and"):
                 found = set().union(*(self.sources(a, scope)[0] for a in expr.args))
                 return found, True
@@ -487,6 +495,10 @@ class _Checker:
             return set()
         if spread and not any(is_mutable(t) for t in self.inner(expr.ty)):
             return set()
+        if isinstance(expr, CallExpr) and expr.is_builtin and expr.func_name == "__deepcopy":
+            return set()
+        if isinstance(expr, CallExpr) and expr.func_name.startswith("np:"):
+            return self.whole(expr.args[0], scope) if is_view(expr) else set()
         if isinstance(expr, VarExpr):
             if expr.name in scope:
                 return set()
@@ -512,7 +524,10 @@ class _Checker:
         if isinstance(expr, SliceExpr):
             return self.whole(expr.value, scope, spread=True)
         if isinstance(expr, SortedCallExpr):
-            return self.whole(expr.iterable, scope, spread=True)
+            inside = self.whole(expr.iterable, scope, spread=True)
+            if expr.default is not None:
+                inside |= self.whole(expr.default, scope, spread=spread)
+            return inside
         if isinstance(expr, BinOpExpr):
             return self.whole(expr.left, scope, spread=True) | self.whole(
                 expr.right, scope, spread=True
@@ -759,6 +774,10 @@ class _Checker:
                 ty = (place.value if isinstance(place, IndexExpr) else place.receiver).ty
             elif not isinstance(n, IndexFieldAssignStmt):
                 ty = n.target_ty if isinstance(n, ReplaceStmt) else self.types.get(m.root)
+            if isinstance(ty, ArrayType):
+                # Rows and other parts of the array show the change as well.
+                yield _Change(m.root, None, True, n)
+                continue
             yield _Change(m.root, ty, m.deep, n)
         for n in walk(node):
             target = self.callee(n)
@@ -771,6 +790,12 @@ class _Checker:
                 if i >= len(args):
                     continue
                 self.check_overlap(n, args, i, change.ty)
+                if is_view(args[i]):
+                    raise self.fail(
+                        n,
+                        f"'{key}()' would change a part of an array through its argument",
+                        "Pass the whole array and the positions to change",
+                    )
                 root = place_root(args[i])
                 is_self = i == 0 and isinstance(n, (MethodCallExpr, FieldAccessExpr))
                 by_value = modes[i] == ParamMode.OWNED if i < len(modes) else not is_self
@@ -857,10 +882,7 @@ class _Checker:
             )
         owners = state.owners(name)
         visible = bool(owners) and (
-            not self.is_public
-            or (name in owners and isinstance(self.types.get(name), ArrayType))
-            or name == "self"
-            or (name in owners and name in self.in_place)
+            not self.is_public or name == "self" or (name in owners and name in self.in_place)
         )
         if c.lost:
             # The callee got its own copy, so not even this variable sees the change.

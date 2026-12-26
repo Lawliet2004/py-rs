@@ -13,10 +13,12 @@ import re
 import string
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.bounded import bound_deques
 from pyrs.frontend.decorators import rewrite_nested_caches
 from pyrs.frontend.default_dicts import rewrite_default_dicts
 from pyrs.frontend.function_values import LambdaHoister
-from pyrs.frontend.library import imported_names
+from pyrs.frontend.grouping import mark_groupby, mark_groups_in
+from pyrs.frontend.import_names import full_name, imported_names
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.scopes import Substitute, box_nonlocals, target_names
 from pyrs.frontend.types import _make_compile_error
@@ -173,6 +175,11 @@ class _ExprRewriter(ast.NodeTransformer):
             out.elt = self._simplify(out.elt)
         return out
 
+    def generic_visit(self, node: ast.AST) -> ast.AST:
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            mark_groups_in(node)
+        return super().generic_visit(node)
+
     def visit_ListComp(self, node: ast.ListComp) -> ast.expr:
         self.generic_visit(node)
         return self._simplify(node)
@@ -186,6 +193,16 @@ class _ExprRewriter(ast.NodeTransformer):
         if len(node.generators) == 1:
             return self._simplify(node)
         return node  # `visit_Call` handles the remaining shapes
+
+    def _endless(self, gen: ast.comprehension) -> None:
+        """Counting from a small number never gets to the end of a range over all numbers."""
+        counted = self.owner.counter_args(gen.iter)
+        values = [n.value for n in counted or () if isinstance(n, ast.Constant)]
+        if len(values) == 2 and all(type(v) is int and abs(v) < 1000 for v in values):
+            if values[1] > 0:
+                end = ast.Constant(2**63 - 1)
+                numbers = _call("range", ast.Constant(values[0]), end, ast.Constant(values[1]))
+                gen.iter = ast.fix_missing_locations(ast.copy_location(numbers, gen.iter))
 
     def _materialise(self, gen: ast.comprehension) -> None:
         """`for x in map(int, words)` inside a comprehension may compute the values up front."""
@@ -219,13 +236,28 @@ class _ExprRewriter(ast.NodeTransformer):
     # --- calls ---
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
+        name = node.func.id if isinstance(node.func, ast.Name) else ""
+        sorts = name in ("sorted", "min", "max")
+        sorts |= isinstance(node.func, ast.Attribute) and node.func.attr == "sort"
         for kw in node.keywords:
             # `key=len` means the same as `key=lambda k: len(k)`.
-            if kw.arg == "key" and isinstance(kw.value, (ast.Name, ast.Attribute)):
+            if sorts and kw.arg == "key" and isinstance(kw.value, (ast.Name, ast.Attribute)):
                 kw.value = ast.copy_location(self._key_lambda(kw.value), kw.value)
         self.generic_visit(node)
         func = node.func
+        if isinstance(func, ast.Name) and func.id == "zip" and len(node.args) == 2:
+            counted = self.owner.counter_args(node.args[0])
+            if counted and ast.unparse(counted[1]) == "1" and not node.keywords:
+                numbered = _call("enumerate", node.args[1], counted[0])
+                return self.visit_Call(ast.fix_missing_locations(ast.copy_location(numbered, node)))
         node.args = [self._lazy_map(a) for a in node.args]
+        if (
+            isinstance(func, ast.Name)
+            and func.id in ("next", "any")
+            and node.args
+            and isinstance(node.args[0], ast.GeneratorExp)
+        ):
+            self._endless(node.args[0].generators[0])
         if isinstance(func, ast.Name) and func.id == "next" and len(node.args) in (1, 2):
             first = node.args[0]
             if (
@@ -267,15 +299,11 @@ class _ExprRewriter(ast.NodeTransformer):
                         node.args.append(kw.value)
                         node.keywords.remove(kw)
             elif func.id == "zip":
-                node.keywords = [
-                    k
-                    for k in node.keywords
-                    if not (
-                        k.arg == "strict"
-                        and isinstance(k.value, ast.Constant)
-                        and k.value.value is False
-                    )
-                ]
+                given = [k.value for k in node.keywords if k.arg == "strict"]
+                if given and isinstance(given[0], ast.Constant):
+                    node.keywords = [k for k in node.keywords if k.arg != "strict"]
+                    if given[0].value is True and len(node.args) in (2, 3):
+                        node.func = ast.copy_location(_name("__pyrs_zip_strict"), func)
             elif func.id == "format" and len(node.args) in (1, 2) and not node.keywords:
                 spec = node.args[1] if len(node.args) == 2 else None
                 value = ast.FormattedValue(node.args[0], -1, None)
@@ -546,6 +574,7 @@ class Desugarer:
         self.parsed = parsed
         self.not_lists = not_lists  # places known not to support an element swap
         self.counter = 0
+        self.imported: dict[str, str] = {}
         self.exprs = _ExprRewriter(self)
 
     def err(self, node: ast.AST, message: str, *, hint: str | None = None) -> PyrsCompileError:
@@ -579,7 +608,8 @@ class Desugarer:
             return self.err(node, message, hint=hint)
 
         LambdaHoister(func, RESERVED_PREFIX).run()
-        imported = imported_names(self.parsed.module)
+        imported = self.imported = imported_names(self.parsed.module)
+        bound_deques(func, imported)
         rewrite_nested_caches(func, imported, fail)
         rewrite_default_dicts(func, imported, fail)
         self._persist_loop_vars(func)
@@ -654,7 +684,11 @@ class Desugarer:
             node.body, node.orelse = self.block(node.body), self.block(node.orelse)
         elif isinstance(node, ast.While):
             node.body, node.orelse = self.block(node.body), self.block(node.orelse)
+        elif isinstance(node, ast.For) and self.counter_args(node.iter) is not None:
+            return [*pre, *self._count_loop(node)]
         elif isinstance(node, ast.For):
+            mark_groupby(node.target, node.iter, node.body)
+            pre += self._strict_zip(node)
             self._for_generator(node)
             self._for_target(node)
             node.body, node.orelse = self.block(node.body), self.block(node.orelse)
@@ -685,6 +719,41 @@ class Desugarer:
             elif isinstance(value, list) and value and isinstance(value[0], ast.expr):
                 setattr(node, name, [self.exprs.visit(v) for v in value])
 
+    def counter_args(self, node: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+        """Start and step if `node` is `itertools.count(...)`."""
+        if not isinstance(node, ast.Call) or len(node.args) > 2:
+            return None
+        if full_name(node.func, self.imported) != "itertools.count":
+            return None
+        given = dict(zip(("start", "step"), node.args, strict=False))
+        given.update({k.arg: k.value for k in node.keywords if k.arg})
+        if not given.keys() <= {"start", "step"}:
+            return None
+        return given.get("start", ast.Constant(0)), given.get("step", ast.Constant(1))
+
+    def _count_loop(self, node: ast.For) -> list[ast.stmt]:
+        """`for i in count(a, b)` as a `while True` loop that adds `b` each time."""
+        found = self.counter_args(node.iter)
+        assert found is not None
+        start, step = found
+        following, by = self.fresh("count"), self.fresh("step")
+        advance = ast.BinOp(_name(following), ast.Add(), _name(by))
+        body: list[ast.stmt] = [
+            ast.Assign([node.target], _name(following)),
+            ast.Assign([_name(following, store=True)], advance),
+            *node.body,
+        ]
+        made: list[ast.stmt] = [
+            ast.Assign([_name(following, store=True)], start),
+            ast.Assign([_name(by, store=True)], step),
+            ast.While(ast.Constant(True), body, []),
+        ]
+        for s in made:
+            for n in ast.walk(s):
+                if isinstance(n, (ast.expr, ast.stmt)) and not hasattr(n, "lineno"):
+                    ast.copy_location(n, node)
+        return [r for s in made for r in self.stmt(s)]
+
     def _sort_with_key(self, node: ast.Expr) -> ast.stmt:
         call = node.value
         if (
@@ -695,12 +764,14 @@ class Desugarer:
             and any(k.arg == "key" for k in call.keywords)
         ):
             target = call.func.value
-            store = copy.deepcopy(target)
-            if not isinstance(store, (ast.Name, ast.Subscript, ast.Attribute)):
+            if not isinstance(target, (ast.Name, ast.Subscript, ast.Attribute)):
                 raise self.err(node, "list.sort() must be called on a variable")
-            store.ctx = ast.Store()
+            # The list itself changes, which its other names and the caller can see.
+            store = ast.Subscript(copy.deepcopy(target), ast.Slice(), ast.Store())
             value = ast.Call(func=_name("sorted"), args=[target], keywords=call.keywords)
-            return ast.Assign(targets=[store], value=value)
+            made = ast.Assign(targets=[store], value=value)
+            made.pyrs_reorders = True  # type: ignore[attr-defined]
+            return made
         return node
 
     # --- walrus ---
@@ -954,6 +1025,29 @@ class Desugarer:
         return [*out, ast.Assign(targets=[target], value=value)]
 
     # --- for loops over generator expressions ---
+
+    def _strict_zip(self, node: ast.For) -> list[ast.stmt]:
+        """`for x, y in zip(xs, ys, strict=True)` compares the lengths after the last round."""
+        call = node.iter
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "enumerate" and call.args:
+            call = call.args[0]
+        if not isinstance(call, ast.Call) or ast.unparse(call.func) != "__pyrs_zip_strict":
+            return []
+        pre: list[ast.stmt] = []
+        for i, a in enumerate(call.args):
+            if not isinstance(a, ast.Name):
+                name = self.fresh("z")
+                items = _call("list", a)
+                pre.append(ast.Assign([_name(name, store=True)], items))
+                call.args[i] = _name(name)
+        call.func = _name("zip")
+        sizes = ast.List([_call("len", copy.deepcopy(a)) for a in call.args], ast.Load())
+        check = ast.Expr(_call("__pyrs_check_lengths", sizes))
+        node.orelse = [check, *node.orelse]
+        for s in (*pre, check):
+            ast.fix_missing_locations(ast.copy_location(s, node))
+        ast.fix_missing_locations(node)
+        return pre
 
     def _for_generator(self, node: ast.For) -> None:
         """`for x in (f(y) for y in ys if c): body` computes each `x` as the loop reaches it."""

@@ -20,9 +20,7 @@ if TYPE_CHECKING:
     from pyrs.frontend.library import Generic
 
 # Calls that understand a lambda themselves.
-_TAKES_LAMBDA = frozenset(
-    "sorted min max map filter sort defaultdict nlargest nsmallest groupby any all".split()
-)
+_TAKES_LAMBDA = frozenset("sorted min max map filter sort defaultdict any all".split())
 
 
 @dataclass(frozen=True)

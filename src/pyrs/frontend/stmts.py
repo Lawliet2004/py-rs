@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import copy
 from dataclasses import replace
 
 from pyrs.frontend.desugar import has_own_break
+from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     BINOP_MAP,
     BUILTIN_EXCEPTIONS,
@@ -146,6 +148,10 @@ class _StmtsMixin:
                 spelled = self._changed_by_method(node, cur_init)
                 if spelled is not None:
                     node = spelled[0]
+            stored_array = self._array_statement(node, cur_init)
+            if stored_array is not None:
+                stmts.append(stored_array)
+                continue
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
                 stored = self._stored_by_method(node.targets[0], node.value, cur_init)
                 if stored is not None:
@@ -301,6 +307,10 @@ class _StmtsMixin:
                 stmts.append(PassStmt())
             elif isinstance(node, ast.Expr):
                 if _is_docstring_stmt(node):
+                    continue
+                ordered = self._sort_objects(node.value, cur_init)
+                if ordered is not None:
+                    stmts.append(self._lower_assign(ordered, cur_init, cur_declared))
                     continue
                 expr = self._lower_expr(node.value, cur_init)
                 stmts.append(ExprStmt(expr))
@@ -710,6 +720,9 @@ class _StmtsMixin:
         val = self._lower_expr(node.value, cur_init, expected_ty=owner.ty)
         if val.ty != owner.ty:
             raise self._err(node.value, f"Expected '{owner.ty}', got '{val.ty}'")
+        if getattr(node, "pyrs_reorders", False):
+            # The same elements in another order, so nothing becomes shared.
+            return ExprStmt(MethodCallExpr(owner, "reorder", (val,), Type.VOID))
         return ExprStmt(MethodCallExpr(owner, "set_slice", (*bounds, val), Type.VOID))
 
     def _lower_ann_assign(
@@ -770,13 +783,13 @@ class _StmtsMixin:
             cty = self.var_types[var_name]
             if isinstance(cty, ArrayType):
                 self.uses_numpy = True
-                idx_ir = self._lower_array_index(node.target.slice, cty, cur_init)
                 op_type = type(node.op)
                 if op_type not in BINOP_MAP:
                     raise self._err(
                         node, f"Unsupported augmented assignment operator '{op_type.__name__}'"
                     )
                 op = BINOP_MAP[op_type]
+                idx_ir = self._lower_array_index(node.target.slice, cty, cur_init)
                 rhs = self._lower_expr(node.value, cur_init)
                 res_ty = self._check_binop_types(op, cty.elem_py_type, rhs.ty, node)
                 if res_ty != cty.elem_py_type:
@@ -1108,6 +1121,22 @@ class _StmtsMixin:
 
         return WhileStmt(test=test, body=tuple(body_stmts), orelse=tuple(else_stmts))
 
+    def _sort_objects(self, call: ast.expr, cur_init: set[str]) -> ast.Assign | None:
+        """`xs.sort()` as `xs = sorted(xs)` where the elements are objects."""
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            return None
+        items = call.func.value
+        if call.func.attr != "sort" or call.args or place_key(items) is None:
+            return None
+        ty = self._lower_expr_or_none(items, cur_init)
+        if not isinstance(ty, ListType) or not isinstance(ty.elem, ClassType) or ty.elem.ordered:
+            return None
+        store = ast.Subscript(copy.deepcopy(items), ast.Slice(), ast.Store())
+        value = ast.Call(ast.Name("sorted", ast.Load()), [items], call.keywords)
+        made = ast.copy_location(ast.Assign([store], value), call)
+        made.pyrs_reorders = True  # type: ignore[attr-defined]
+        return ast.fix_missing_locations(made)
+
     def _lower_for(
         self,
         node: ast.For,
@@ -1405,7 +1434,9 @@ class _StmtsMixin:
             raw_iter_node = node.iter.args[0]
 
         # 3. `for x in xs:` (list, set, or dict keys)
-        iterable = self._as_list(self._lower_sequence(raw_iter_node, cur_init))
+        iterable = self._lower_sequence(raw_iter_node, cur_init)
+        if not isinstance(iterable.ty, ArrayType):
+            iterable = self._as_list(iterable)
         if iterable.ty == Type.STR:
             iterable = CallExpr("list", (iterable,), ListType(Type.STR), is_builtin=True)
         elif reversed_iter and isinstance(iterable.ty, DictType):
@@ -1704,6 +1735,7 @@ class _StmtsMixin:
             self.sig = replace(self.sig, return_ty=val.ty)
             return ReturnStmt(None if val.ty == Type.VOID and isinstance(val, ConstExpr) else val)
         val = self._lower_expr(node.value, cur_init, expected_ty=self.sig.return_ty)
+        self._check_returned_array(val, node)
         if self.sig.return_ty == Type.VOID:
             if val.ty == Type.VOID:
                 return ReturnStmt(None)

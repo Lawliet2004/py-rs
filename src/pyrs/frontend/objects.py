@@ -6,9 +6,11 @@ import ast
 import copy
 from typing import TYPE_CHECKING
 
+from pyrs.frontend.arrays import is_array
 from pyrs.frontend.classes import SETTER_PREFIX
 from pyrs.frontend.generators import UsesGenerator
 from pyrs.ir import (
+    ArrayType,
     BinOpKind,
     ClassType,
     CmpOpKind,
@@ -24,6 +26,7 @@ from pyrs.ir import (
     UnaryOpExpr,
     UnaryOpKind,
     UnionType,
+    walk,
 )
 
 if TYPE_CHECKING:
@@ -249,6 +252,9 @@ class _ObjectsMixin:
 
     def _matmul(self, node: ast.BinOp, cur_init: set[str]) -> Expr:
         left, right = self._lower_expr(node.left, cur_init), self._lower_expr(node.right, cur_init)
+        if is_array(left.ty) and is_array(right.ty):
+            product = ast.Call(ast.Attribute(node.left, "dot", ast.Load()), [node.right], [])
+            return self._np_product(left, right, ast.copy_location(product, node))
         if self._special_method(left.ty, "__matmul__") is not None:
             return self._call_special(left, "__matmul__", ((right, node.right),), node)
         return self._call_special(right, "__rmatmul__", ((left, node.left),), node)
@@ -294,7 +300,25 @@ class _ObjectsMixin:
             inner = ty.variants
         return next((n for t in inner if (n := self._compares_identity(t)) is not None), None)
 
+    def _holds_array(self, ty: PyrsType, seen: frozenset[str] = frozenset()) -> bool:
+        for t in walk(ty):
+            if isinstance(t, ArrayType):
+                return True
+            if isinstance(t, ClassType) and t.name in self.module_classes and t.name not in seen:
+                meta = self.module_classes[t.name]
+                if "__eq__" not in meta.methods and any(
+                    self._holds_array(f.ty, seen | {t.name}) for f in meta.fields
+                ):
+                    return True
+        return False
+
     def _require_equality(self, ty: PyrsType, node: ast.AST) -> None:
+        if self._holds_array(ty):
+            raise self._err(
+                node,
+                f"Comparing '{ty}' compares NumPy arrays, whose result is not one truth value",
+                hint="Compare the arrays with np.array_equal()",
+            )
         name = self._compares_identity(ty)
         if name is not None:
             raise self._err(

@@ -77,3 +77,11 @@ def nsmallest[T](n: int, iterable: Iterable[T]) -> list[T]:
 
 def nlargest[T](n: int, iterable: Iterable[T]) -> list[T]:
     return sorted(iterable, reverse=True)[: max(n, 0)]
+
+
+def _nsmallest_key[T, K](n: int, iterable: Iterable[T], key: Callable[[T], K]) -> list[T]:
+    return sorted(iterable, key=lambda x: key(x))[: max(n, 0)]
+
+
+def _nlargest_key[T, K](n: int, iterable: Iterable[T], key: Callable[[T], K]) -> list[T]:
+    return sorted(iterable, key=lambda x: key(x), reverse=True)[: max(n, 0)]

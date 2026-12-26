@@ -16,7 +16,7 @@ from typing import Any
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.decorators import cache_mark, cache_of
-from pyrs.frontend.library import full_name
+from pyrs.frontend.import_names import full_name
 from pyrs.frontend.linker import Linker
 from pyrs.frontend.names import reads
 from pyrs.frontend.parser import ParsedSource, parse_file, parse_function

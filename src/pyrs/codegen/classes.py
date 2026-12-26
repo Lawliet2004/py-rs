@@ -9,6 +9,7 @@ from pyrs.codegen.helpers import (
 )
 from pyrs.frontend.classes import SETTER_PREFIX
 from pyrs.ir import (
+    RUNS_PYTHON,
     ArrayType,
     CallExpr,
     ClassIR,
@@ -101,6 +102,8 @@ class _ClassesMixin:
         inner = [n for f in cls.fields for n in walk(f.ty) if isinstance(n, ClassType)]
         seen |= {cls.name}
         others = {n.name for n in inner} - seen
+        if any(isinstance(t, ArrayType) for f in cls.fields for t in walk(f.ty)):
+            return False
         return all(self._is_comparable(self._class_map[n], seen) for n in others)
 
     def _emit_constructor(self, cls: ClassIR) -> list[str]:
@@ -231,7 +234,7 @@ class _ClassesMixin:
             why = "never ends"
         elif m.self_mut:
             why = "changes the object while it runs"
-        elif "__print" in self._builtins_used(m.function):
+        elif RUNS_PYTHON & self._builtins_used(m.function):
             why = "prints while it runs"
         lines = [
             *self._py_signature(shown.params, "        "),

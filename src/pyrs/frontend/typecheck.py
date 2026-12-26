@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.arrays import _ArraysMixin
 from pyrs.frontend.builtins import _BuiltinsMixin
 from pyrs.frontend.calls import Instances, Nested, _CallsMixin
 from pyrs.frontend.classes import (
@@ -27,12 +28,14 @@ from pyrs.frontend.exprs import _ExprsMixin
 from pyrs.frontend.function_values import FuncValue, _FunctionValuesMixin
 from pyrs.frontend.generators import Generators, UsesGenerator
 from pyrs.frontend.generic_classes import MAX_COPIES, Copy, GenericClass, MissingCopies
+from pyrs.frontend.import_names import imported_names
 from pyrs.frontend.library import (
+    SPECIAL_NAMES,
     Generic,
     exported_names,
-    imported_names,
     is_template,
     library_modules,
+    load_library,
 )
 from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
@@ -42,7 +45,7 @@ from pyrs.frontend.objects import _ObjectsMixin
 from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.frontend.plain_classes import constructor_name
 from pyrs.frontend.prepare import ConstantValue, Prepared, prepare
-from pyrs.frontend.scopes import captures, local_names
+from pyrs.frontend.scopes import captures, free_names, local_names
 from pyrs.frontend.stmts import OuterRetype, Retype, _StmtsMixin
 from pyrs.frontend.types import (
     BUILTIN_EXCEPTIONS,
@@ -93,6 +96,7 @@ class _FunctionLowerer(
     _DispatchMixin,
     _StmtsMixin,
     _ExprsMixin,
+    _ArraysMixin,
     _BuiltinsMixin,
     _MethodsMixin,
     _MoreMethodsMixin,
@@ -142,6 +146,7 @@ class _FunctionLowerer(
         self.module_exceptions: dict[str, CustomExceptionIR] = module_exceptions or {}
         self.module_classes: dict[str, ClassMeta] = module_classes or {}
         self.numpy_aliases = numpy_aliases
+        self.array_parts: set[str] | None = None
         self.uses_numpy = any(isinstance(ty, ArrayType) for _, ty in sig.params) or isinstance(
             sig.return_ty, ArrayType
         )
@@ -758,6 +763,35 @@ def _lower_module(
         raise
 
 
+def _one_import_each(body: list[ast.stmt]) -> list[ast.stmt]:
+    """`import a, b` as two statements."""
+    out: list[ast.stmt] = []
+    for node in body:
+        if isinstance(node, ast.Import):
+            out += [ast.copy_location(ast.Import([alias]), node) for alias in node.names]
+        else:
+            out.append(node)
+    return out
+
+
+def _check_foreign(
+    func: ast.FunctionDef,
+    foreign: dict[str, tuple[str, str | None]],
+    fail: Callable[[ast.AST, str, str | None], Exception],
+) -> None:
+    """Refuse a function that uses something imported from a module compiled code cannot use."""
+    if not foreign:
+        return
+    outside = free_names(func)
+    args = func.args
+    for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+        if a is not None and a.annotation is not None:
+            outside |= {n.id for n in ast.walk(a.annotation) if isinstance(n, ast.Name)}
+    for n in ast.walk(func):
+        if isinstance(n, ast.Name) and n.id in foreign and n.id in outside:
+            raise fail(n, *foreign[n.id])
+
+
 def _lower_prepared(
     parsed: ParsedSource,
     prepared: Prepared,
@@ -782,7 +816,9 @@ def _lower_prepared(
         return _make_compile_error(parsed, node, message, hint=hint)
 
     imported = imported_names(parsed.module)
-    for node in map(_implicit_final(parsed.module), prepared.body):
+    # Imported names that compiled code cannot use, which only matters where they are used.
+    foreign: dict[str, tuple[str, str | None]] = {}
+    for node in map(_implicit_final(parsed.module), _one_import_each(prepared.body)):
         if isinstance(node, ast.FunctionDef):
             if is_template(node):
                 if cache_of(node, imported, fail) is not None:
@@ -795,19 +831,22 @@ def _lower_prepared(
                 library_aliases[alias.asname or alias.name] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.module in library_modules():
             for alias in node.names:
+                if alias.name == "*":
+                    raise fail(node, f"'from {node.module} import *' is not supported", None)
                 if alias.name not in exported_names(node.module):
-                    raise _make_compile_error(
-                        parsed,
-                        node,
+                    foreign[alias.asname or alias.name] = (
                         f"Unsupported import '{alias.name}' from '{node.module}'",
-                        hint="Supported: " + ", ".join(sorted(exported_names(node.module))),
+                        "Supported: " + ", ".join(sorted(exported_names(node.module))),
                     )
-                library_names[alias.asname or alias.name] = (node.module, alias.name)
+                else:
+                    library_names[alias.asname or alias.name] = (node.module, alias.name)
         elif isinstance(node, ast.Import) and all(
             a.name in ("math", "numpy", "pyrs", "typing", "dataclasses") for a in node.names
         ):
             for alias in node.names:
-                if alias.name == "numpy":
+                if alias.name == "dataclasses":
+                    library_aliases[alias.asname or alias.name] = "dataclasses"
+                elif alias.name == "numpy":
                     numpy_aliases.add(alias.asname or "numpy")
                 elif alias.name == "math":
                     math_aliases.add(alias.asname or "math")
@@ -929,19 +968,27 @@ def _lower_prepared(
             module_consts[cname] = ConstDeclIR(name=cname, ty=cty, value=cval)
         elif isinstance(node, ast.ImportFrom) and node.module == "math":
             for alias in node.names:
-                if alias.name not in MATH_FUNCTIONS and alias.name not in MATH_CONSTANTS:
-                    raise _make_compile_error(
-                        parsed,
-                        node,
+                known = set(MATH_FUNCTIONS) | MATH_CONSTANTS | load_library("_math_more").keys()
+                if alias.name not in known:
+                    foreign[alias.asname or alias.name] = (
                         f"Unsupported math import '{alias.name}'",
-                        hint=(
-                            "Supported math symbols: "
-                            f"{', '.join(sorted(set(MATH_FUNCTIONS) | MATH_CONSTANTS))}"
-                        ),
+                        f"Supported math symbols: {', '.join(sorted(known))}",
                     )
-                math_direct[alias.asname or alias.name] = alias.name
+                else:
+                    math_direct[alias.asname or alias.name] = alias.name
         elif _is_ignored_top_level(node):
-            continue
+            if isinstance(node, ast.ImportFrom) and node.module == "dataclasses":
+                for alias in node.names:
+                    if alias.name in SPECIAL_NAMES["dataclasses"]:
+                        library_names[alias.asname or alias.name] = ("dataclasses", alias.name)
+        elif isinstance(node, _IMPORTS) and node.names[0].name != "*":
+            for alias in node.names:
+                module = "." * getattr(node, "level", 0) + (getattr(node, "module", None) or "")
+                name = alias.asname or alias.name.split(".")[0]
+                foreign[name] = (
+                    f"'{name}' comes from '{module or alias.name}', which compiled code cannot use",
+                    None,
+                )
         else:
             raise _make_compile_error(
                 parsed,
@@ -949,6 +996,13 @@ def _lower_prepared(
                 f"Unsupported top-level statement '{type(node).__name__}' in py-rs module",
                 hint="Define typed functions at module top level",
             )
+
+    for definition in [*func_nodes, *(g.node for g in generics.values())]:
+        _check_foreign(definition, foreign, fail)
+    for cls_node, *_ in dataclass_nodes:
+        for item in cls_node.body:
+            if isinstance(item, ast.FunctionDef):
+                _check_foreign(item, foreign, fail)
 
     if not func_nodes and not dataclass_nodes:
         raise _make_compile_error(

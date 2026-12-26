@@ -14,11 +14,14 @@ from pyrs.frontend.library import (
     load_library,
     unify,
 )
+from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.scopes import free_names, nested_functions
 from pyrs.frontend.types import FuncSig, _make_compile_error, _parse_type_annotation
 from pyrs.ir import (
+    ArrayType,
     CallableType,
     CallExpr,
+    ClassType,
     ConstExpr,
     DequeType,
     DictType,
@@ -30,9 +33,12 @@ from pyrs.ir import (
     OptionalType,
     PyrsType,
     Type,
+    UnionType,
     VarExpr,
     VarTupleType,
     has_unknown,
+    is_mutable,
+    walk,
 )
 
 
@@ -73,6 +79,11 @@ class Instances:
         self.names = {k: v for k, v in self.names.items() if v != name}
 
 
+# Modules whose functions accept strings, ranges, tuples and so on where a list is declared.
+_TAKE_ANY_ITERABLE = frozenset(
+    {"collections", "itertools", "functools", "random", "statistics", "_math_more", "_ordering"}
+)
+_INTERNAL = {"__pyrs_chain2": "_chain2", "__pyrs_check_lengths": "_check_lengths"}
 COUNTER_HELPERS = frozenset(
     {"__pyrs_count", "__pyrs_count_items", "__pyrs_count_into", "__pyrs_most_common"}
 )
@@ -202,7 +213,7 @@ class _CallsMixin:
         ):
             raise self._err(node, "Argument unpacking (*args) is not supported")
         positional = [p for p, _ in pattern.params if pattern.kinds.get(p) != "kwonly"]
-        if fn.module in ("collections", "itertools", "functools"):
+        if fn.module in _TAKE_ANY_ITERABLE:
             types_of = dict(pattern.params)
             args = [
                 self._listed(a, cur_init) if isinstance(types_of[p], ListType) else a
@@ -355,7 +366,11 @@ class _CallsMixin:
         self, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None
     ) -> Expr:
         if node.keywords or len(node.args) > 1:
-            raise self._err(node, "deque() supports one iterable; maxlen is not supported")
+            raise self._err(
+                node,
+                "deque() supports one iterable; maxlen= only works for a local variable or an "
+                "attribute that is not passed on, returned or shown",
+            )
         if node.args:
             items = self._lower_iterable(node.args[0], cur_init)
             assert isinstance(items.ty, ListType)
@@ -412,6 +427,16 @@ class _CallsMixin:
             if variant in load_library("itertools"):
                 return call(args[:1]), variant
             raise self._err(node, f"{name}() needs a literal length of 2 or 3")
+        if name == "groupby":
+            if not getattr(node, "pyrs_direct", False):
+                raise self._err(
+                    node,
+                    "groupby() can only be used as 'for key, group in groupby(...)', reading each "
+                    "group once",
+                    hint="CPython empties a group as soon as the next one starts",
+                )
+            keyed = len(args) == 2 or any(k.arg == "key" for k in node.keywords)
+            return node, "_groupby_key" if keyed else "groupby"
         if name == "product":
             if len(args) == 1 and [k.arg for k in node.keywords] == ["repeat"]:
                 times = node.keywords[0].value
@@ -439,11 +464,16 @@ class _CallsMixin:
                 return self._lower_nested_call(func.id, node, cur_init)
             if func.id in self.generics:
                 return self._lower_generic_call(self.generics[func.id], node, cur_init)
+            if func.id == "__pyrs_python":
+                args = tuple(self._lower_expr(a, cur_init) for a in node.args)
+                return CallExpr("__python", args, self.sig.return_ty, is_builtin=True)
+            if func.id == "__pyrs_deepcopy":
+                return self._lower_copy("deepcopy", node, cur_init)
             if func.id in COUNTER_HELPERS:
                 return self._lower_counter_helper(func.id, node, cur_init)
-            if func.id == "__pyrs_chain2":
-                chain = load_library("itertools")["_chain2"]
-                return self._lower_generic_call(chain, node, cur_init)
+            if func.id in _INTERNAL or func.id == "__pyrs_zip_strict":
+                name = _INTERNAL.get(func.id) or f"_zip_strict{len(node.args)}"
+                return self._lower_generic_call(load_library("itertools")[name], node, cur_init)
             if func.id == "print" and func.id not in self.module_sigs:
                 return self._lower_print(node, cur_init)
         target = self._library_target(func)
@@ -455,14 +485,102 @@ class _CallsMixin:
             return self._lower_generic_call(load_library(module)[name], node, cur_init)
         if (module, name) == ("collections", "deque"):
             return self._lower_deque(node, cur_init, expected_ty)
-        if (module, name) == ("functools", "reduce") and len(node.args) == 2:
-            name = f"_{name}"
-            return self._lower_generic_call(load_library(module)[name], node, cur_init)
+        if module == "copy" and name in ("copy", "deepcopy"):
+            return self._lower_copy(name, node, cur_init)
+        if module == "dataclasses" and name in ("asdict", "astuple"):
+            return self._lower_as_parts(name, node, cur_init, expected_ty)
+        if (module, name) == ("dataclasses", "replace"):
+            return self._lower_replace(node, cur_init)
+        variant = self._library_variant(module, name, node)
+        if variant is not None:
+            return self._lower_generic_call(load_library(module)[variant], node, cur_init)
         fn = load_library(module).get(name)
         if fn is not None and not name.startswith("_"):
             return self._lower_generic_call(fn, node, cur_init)
         hint = "Assign it to a variable first" if module == "collections" else None
         raise self._err(node, f"Unsupported use of '{module}.{name}()'", hint=hint)
+
+    @staticmethod
+    def _library_variant(module: str, name: str, node: ast.Call) -> str | None:
+        """Functions that exist once per number or kind of arguments."""
+        if (module, name) == ("functools", "reduce") and len(node.args) == 2:
+            return "_reduce"
+        if (module, name) == ("random", "randrange") and 1 <= len(node.args) <= 3:
+            return f"_randrange{len(node.args)}"
+        if module == "heapq" and any(k.arg == "key" for k in node.keywords):
+            return f"_{name}_key"
+        if (module, name) == ("random", "choices") and len(node.args) == 2:
+            return "_choices_weighted"
+        if (module, name) == ("random", "choices"):
+            if any(k.arg == "weights" for k in node.keywords):
+                return "_choices_weighted"
+        return None
+
+    def _lower_copy(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        """`copy.copy(x)` and `copy.deepcopy(x)`."""
+        if len(node.args) != 1 or node.keywords:
+            raise self._err(node, f"{name}() takes exactly one argument here")
+        value = self._lower_expr(node.args[0], cur_init)
+        for n in walk(value.ty):
+            meta = self.module_classes.get(n.name) if isinstance(n, ClassType) else None
+            if meta is not None:
+                special = {"__copy__", "__deepcopy__", "__reduce__", "__getstate__"} & {
+                    *meta.methods
+                }
+                if special:
+                    raise self._err(node, f"'{meta.name}' defines its own {special.pop()}")
+        if not is_mutable(value.ty):
+            return value
+        return CallExpr(f"__{name}", (value,), value.ty, is_builtin=True)
+
+    def _lower_as_parts(
+        self, name: str, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None
+    ) -> Expr:
+        """`asdict(point)` as `{"x": point.x, "y": point.y}`, `astuple(point)` as a tuple."""
+        if len(node.args) != 1 or node.keywords:
+            raise self._err(node, f"{name}() takes one object here")
+        source = node.args[0]
+        if place_key(source) is None:
+            raise self._err(source, f"Store the object in a variable before {name}()")
+        ty = self._lower_expr(source, cur_init).ty
+        meta = self.module_classes.get(ty.name) if isinstance(ty, ClassType) else None
+        if meta is None or not meta.shows_fields:
+            raise self._err(node, f"{name}() needs a dataclass, got '{ty}'")
+        parts: list[ast.expr] = []
+        for f in meta.fields:
+            value: ast.expr = ast.Attribute(source, f.name, ast.Load())
+            if any(isinstance(t, (ClassType, UnionType, ArrayType)) for t in walk(f.ty)):
+                raise self._err(node, f"{name}() does not support the field '{f.name}: {f.ty}'")
+            if is_mutable(f.ty):
+                value = ast.Call(ast.Name("__pyrs_deepcopy", ast.Load()), [value], [])
+            parts.append(value)
+        keys: list[ast.expr | None] = [ast.Constant(f.name) for f in meta.fields]
+        made = ast.Tuple(parts, ast.Load()) if name == "astuple" else ast.Dict(keys, parts)
+        ast.fix_missing_locations(ast.copy_location(made, node))
+        return self._lower_expr(made, cur_init, expected_ty=expected_ty)
+
+    def _lower_replace(self, node: ast.Call, cur_init: set[str]) -> Expr:
+        """`replace(point, x=1)` as `Point(x=1, y=point.y)`."""
+        if len(node.args) != 1 or any(k.arg is None for k in node.keywords):
+            raise self._err(node, "replace() takes one object and the fields to change")
+        source = node.args[0]
+        if place_key(source) is None:
+            raise self._err(source, "Store the object in a variable before replace()")
+        ty = self._lower_expr(source, cur_init).ty
+        meta = self.module_classes.get(ty.name) if isinstance(ty, ClassType) else None
+        if meta is None or not meta.shows_fields and not meta.frozen:
+            raise self._err(node, f"replace() needs a dataclass, got '{ty}'")
+        given = {k.arg: k.value for k in node.keywords}
+        for name in given:
+            if meta.field_by_name(str(name)) is None:
+                raise self._err(node, f"'{meta.name}' has no field '{name}'")
+        fields = [
+            ast.keyword(f.name, given.get(f.name) or ast.Attribute(source, f.name, ast.Load()))
+            for f in meta.fields
+        ]
+        order = [k for k in fields if k.arg in given] + [k for k in fields if k.arg not in given]
+        call = ast.Call(ast.Name(meta.name, ast.Load()), [], order)
+        return self._lower_expr(ast.fix_missing_locations(ast.copy_location(call, node)), cur_init)
 
     def _library_constant(self, node: ast.expr) -> ConstExpr | None:
         target = self._library_target(node)

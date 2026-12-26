@@ -272,7 +272,7 @@ def _infer_param_modes(
                 changed |= visit_expr(fn_name, a, consumed=True)
             return changed
         if isinstance(expr, MethodCallExpr):
-            is_mut_method = expr.method in MUTATING_METHODS or (
+            is_mut_method = expr.method in MUTATING_METHODS - {"__np_store"} or (
                 isinstance(expr.receiver.ty, ClassType)
                 and (expr.receiver.ty.name, expr.method) in mut_class_methods
             )
@@ -427,8 +427,12 @@ def _infer_param_modes(
                     changed |= promote(fn.name, m.root, ParamMode.BORROW_MUT)
         if not changed:
             # Returning a parameter that turned out never to change moves it, as usual.
+            # An array is the caller's own object even then.
             for name, params in kept_params.items():
-                unchanged = {p for p in params if modes[name].get(p) != ParamMode.BORROW_MUT}
+                arrays = {p.name for p in func_map[name].params if isinstance(p.ty, ArrayType)}
+                unchanged = {
+                    p for p in params - arrays if modes[name].get(p) != ParamMode.BORROW_MUT
+                }
                 if unchanged:
                     kept_params[name] = params - unchanged
                     changed = True
@@ -645,7 +649,7 @@ def _check_moves_once(
                 check_expr(a, cur, consumed=True)
             return
         if isinstance(expr, MethodCallExpr):
-            is_mut_method = expr.method in MUTATING_METHODS or (
+            is_mut_method = expr.method in MUTATING_METHODS - {"__np_store"} or (
                 isinstance(expr.receiver.ty, ClassType)
                 and (expr.receiver.ty.name, expr.method) in mut_class_methods
             )
@@ -1036,8 +1040,11 @@ def _return_copies(stmts: tuple[Stmt, ...], changed: set[str]) -> tuple[Stmt, ..
     for s in stmts:
         if isinstance(s, ReturnStmt):
             v = s.value
-            if isinstance(v, VarExpr) and v.name in changed and not isinstance(v.ty, ArrayType):
-                s = ReturnStmt(MethodCallExpr(v, "copy", (), v.ty), gives_param=v.name)
+            if isinstance(v, VarExpr) and v.name in changed:
+                copied: Expr = MethodCallExpr(v, "copy", (), v.ty)
+                if isinstance(v.ty, ArrayType):
+                    copied = CallExpr("np:un:copy", (v,), v.ty, is_builtin=True)
+                s = ReturnStmt(copied, gives_param=v.name)
         elif not isinstance(s, (AssignStmt, ExprStmt)):
             nested: dict[str, tuple[Any, ...]] = {
                 f: _return_copies(getattr(s, f), changed)
@@ -1137,7 +1144,11 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         for p in fn.params
         if modes[fn.name][p.name] == ParamMode.BORROW_MUT
         and p.name in fixed_params(fn)
-        and (is_writable(p.ty) or (is_rows(p.ty) and (fn.name, p.name) not in reshaped))
+        and (
+            is_writable(p.ty)
+            or isinstance(p.ty, ArrayType)
+            or (is_rows(p.ty) and (fn.name, p.name) not in reshaped)
+        )
     }
 
     # Python code cannot make these calls (`_changed_arguments`), compiled code can.
@@ -1169,7 +1180,7 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
                 and (
                     (fn.name, p.name) not in in_place
                     or fn.name in constructors
-                    or any(isinstance(t, VarTupleType) for t in walk(p.ty))
+                    or any(isinstance(t, (VarTupleType, ArrayType)) for t in walk(p.ty))
                 )
             ):
                 raise PyrsCompileError(
@@ -1204,7 +1215,20 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         elif fn.from_python:
             fn = replace(fn, unshared=frozenset(p for f, p in lost if f == fn.name))
         changed = {p for p, mode in modes[fn.name].items() if mode == ParamMode.BORROW_MUT}
+        # An array that is returned is the caller's own, changed or not.
+        changed |= {
+            p.name
+            for p in fn.params
+            if isinstance(p.ty, ArrayType) and modes[fn.name][p.name] == ParamMode.BORROW
+        }
         fn = replace(fn, body=_return_copies(fn.body, changed), cursors=cursors[fn.name])
+        given = {n.gives_param for n in walk(fn.body) if isinstance(n, ReturnStmt)}
+        if isinstance(fn.return_ty, ArrayType) and len(given) > 1 and not fn.is_private:
+            raise PyrsCompileError(
+                f"'{fn.title}' returns its argument '{next(n for n in given if n)}' only sometimes",
+                filename=parsed.filename,
+                hint="Return a copy with .copy(), so that the result is always a new array",
+            )
         checked_fn, extra_mut = _check_function_moves(
             fn, modes, func_map, parsed, mut_class_methods, effects
         )

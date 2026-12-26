@@ -15,7 +15,8 @@ from pathlib import Path
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.decorators import cache_mark, cache_of
-from pyrs.frontend.library import exported_names, imported_names, library_modules
+from pyrs.frontend.import_names import imported_names
+from pyrs.frontend.library import exported_names, library_modules
 from pyrs.frontend.names import (
     as_literal,
     bound_names,

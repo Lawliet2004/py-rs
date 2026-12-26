@@ -12,7 +12,7 @@ import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pyrs.frontend.library import full_name
+from pyrs.frontend.import_names import full_name
 from pyrs.ir import MUTATING_METHODS
 
 _KINDS = {"defaultdict", "Counter"}

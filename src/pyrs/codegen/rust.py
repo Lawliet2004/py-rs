@@ -7,11 +7,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 
+from pyrs.codegen.arrays import _ArraysMixin
 from pyrs.codegen.builtins import _BuiltinsMixin
 from pyrs.codegen.classes import GENERATOR_CLASS, _ClassesMixin, _opaque_repr
 from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
     ARRAY_HELPER_DEFS,
+    ARRAY_VALUE_SUPPORT,
     EXC_PARENTS,
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
@@ -23,11 +25,12 @@ from pyrs.codegen.helpers import (
     _strip_outer_parens,
 )
 from pyrs.codegen.methods import _MethodsMixin
-from pyrs.codegen.runtime_source import inline_runtime
+from pyrs.codegen.runtime_source import array_module, inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
 from pyrs.frontend.effects import field_effects, iteration_changes
 from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
+    RUNS_PYTHON,
     ArrayType,
     CallExpr,
     ClassIR,
@@ -102,6 +105,7 @@ def _has_var_tuple(ty: PyrsType) -> bool:
 
 
 class _RustEmitter(
+    _ArraysMixin,
     _ClassesMixin,
     _StmtsMixin,
     _ExprsMixin,
@@ -141,10 +145,12 @@ class _RustEmitter(
         self._recursive_fns: set[str] = set()
         self._writes_back = False
         self._var_tuples = False  # whether a `tuple[T, ...]` goes to or comes from Python
+        self._inner_arrays = False  # whether arrays go there inside of other values
         self._clones: frozenset[str] = frozenset()
         self._cursors: frozenset[str] = frozenset()
         self._calls_python = any(
-            isinstance(n, CallExpr) and n.func_name == "__print"
+            isinstance(n, CallExpr)
+            and n.func_name.startswith((*RUNS_PYTHON, "np:call:", "np:solid:", "np:join:"))
             for n in walk((module.functions, module.classes))
         )
         # CPython 3.12 switched float sum() to compensated summation.
@@ -153,6 +159,8 @@ class _RustEmitter(
         self._index_error_names_value = sys.version_info < (3, 14)
 
     def _use_helper(self, name: str) -> str:
+        if name.startswith(("py_arr1_", "py_arr2_")):
+            self._use_helper("py_arr_at")
         if name not in self._helper_set:
             self._helper_set.add(name)
             self._helpers.append(name)
@@ -470,7 +478,7 @@ class _RustEmitter(
 
     def _contains_class(self, ty: PyrsType) -> bool:
         """Whether values look different on the Python side and need converting."""
-        if isinstance(ty, (ClassType, UnionType, VarTupleType)):
+        if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType)):
             return True
         if isinstance(ty, (ListType, SetType)):
             return self._contains_class(ty.elem)
@@ -487,6 +495,9 @@ class _RustEmitter(
             return py_class_ident(ty.name)
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}"
+        if isinstance(ty, ArrayType):
+            self._inner_arrays = True
+            return f"PyArrayValue<{ty.rust_type()}>"
         if isinstance(ty, VarTupleType):
             self._var_tuples = True
             return f"PyVarTuple<{self._py_rust_type(ty.elem)}>"
@@ -513,6 +524,8 @@ class _RustEmitter(
             return f"({expr}).inner"
         if isinstance(ty, UnionType):
             return f"({expr}).into()"
+        if isinstance(ty, ArrayType):
+            return f"({expr}).0"
         if isinstance(ty, VarTupleType):
             return self._py_to_core(ListType(ty.elem), f"({expr}).0")
         if isinstance(ty, SetType):
@@ -545,6 +558,8 @@ class _RustEmitter(
             return f"{py_class_ident(ty.name)} {{ inner: {expr} }}"
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}::from({expr})"
+        if isinstance(ty, ArrayType):
+            return f"PyArrayValue({expr})"
         if isinstance(ty, VarTupleType):
             return f"PyVarTuple({self._core_to_py(ListType(ty.elem), expr)})"
         if isinstance(ty, SetType):
@@ -674,6 +689,8 @@ class _RustEmitter(
         ]
 
         array_helpers = [ARRAY_HELPER_DEFS[h] for h in self._helpers if h in ARRAY_HELPER_DEFS]
+        if "arrays" in self._helpers:
+            array_helpers.append(array_module())
         core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
         body = "\n".join([*core_blocks, *py_blocks])
 
@@ -759,6 +776,8 @@ class _RustEmitter(
             lines += ["", IN_PLACE_SUPPORT]
         if self._var_tuples:
             lines += ["", VAR_TUPLE_SUPPORT]
+        if self._inner_arrays:
+            lines += ["", ARRAY_VALUE_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
             lines += ["", block]
         lines += ["}", ""]
@@ -816,7 +835,7 @@ class _RustEmitter(
             if p.mode == ParamMode.BORROW_MUT and not isinstance(p.ty, ArrayType)
         ]
         self._writes_back |= bool(changed)
-        returned = returned_param(fn) if changed else None
+        returned = returned_param(fn) if changed or isinstance(fn.return_ty, ArrayType) else None
         has_array = any(isinstance(p.ty, ArrayType) for p in fn.params) or isinstance(
             fn.return_ty, ArrayType
         )
@@ -905,9 +924,10 @@ class _RustEmitter(
             call_expr = "__out.map_err(map_err)"
         if returned is not None:
             ret_rust = "Bound<'py, PyAny>"
-            body = "\n".join(
-                [*pre_lines, f"        {call_expr}?;", f"        Ok({_rust_ident(returned)})"]
-            )
+            same = _rust_ident(returned)
+            if isinstance(fn.return_ty, ArrayType):
+                same += ".as_any().clone()"
+            body = "\n".join([*pre_lines, f"        {call_expr}?;", f"        Ok({same})"])
         elif isinstance(fn.return_ty, ArrayType):
             body = "\n".join(
                 [
