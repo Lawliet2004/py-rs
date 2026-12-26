@@ -583,6 +583,10 @@ class _ExprsMixin:
                         left, prev_ty = self._as_int(left), Type.INT
                     elif prev_ty.is_numeric:
                         comp = self._as_int(comp)
+                if prev_ty == comp.ty == Type.BOOL:
+                    # There is one True and one False.
+                    same = {CmpOpKind.IS: CmpOpKind.EQ, CmpOpKind.IS_NOT: CmpOpKind.NOT_EQ}
+                    cmp_op = same.get(cmp_op, cmp_op)
                 self._check_cmp_types(cmp_op, prev_ty, comp.ty, node)
                 ops.append(cmp_op)
                 comps.append(comp)

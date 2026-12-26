@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -67,6 +68,7 @@ from pyrs.ir import (
     Type,
     called_functions,
     has_unknown,
+    walk,
 )
 
 
@@ -520,6 +522,36 @@ def _reachable_instances(
     return list(used.values())
 
 
+def _has_hashable_fields(node: ast.ClassDef, known: dict[str, ClassType]) -> bool:
+    """Whether CPython's hash of a frozen instance depends on ints, strings and bools only."""
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef) and item.name in ("__eq__", "__hash__"):
+            return False
+        if isinstance(item, ast.AnnAssign):
+            names = set(re.findall(r"\w+", ast.unparse(item.annotation)))
+            allowed = {"int", "str", "bool", "tuple"} | {n for n, t in known.items() if t.hashable}
+            if not names <= allowed:
+                return False
+    return True
+
+
+def _reachable_classes(functions: list[FunctionIR], classes: list[ClassIR]) -> set[str]:
+    """Classes that appear in the signature of an exported function, directly or nested."""
+    by_name = {c.name: c for c in classes}
+    found: set[str] = set()
+    todo: list[object] = [
+        ty for f in functions if not f.is_private for ty in (f.return_ty, *(p.ty for p in f.params))
+    ]
+    while todo:
+        for ty in walk(todo.pop()):
+            if isinstance(ty, ClassType) and ty.name not in found and ty.name in by_name:
+                found.add(ty.name)
+                cls = by_name[ty.name]
+                todo += [f.ty for f in cls.fields]
+                todo += [t for m in cls.methods for t in (m.return_ty, *(p.ty for p in m.params))]
+    return found
+
+
 def lower_module(
     parsed: ParsedSource,
     *,
@@ -715,12 +747,15 @@ def lower_module(
 
     # Pass 1: register @dataclass names so they can be referenced in annotations
     known_classes: dict[str, ClassType] = {}
-    for cls_node, frozen, _order in dataclass_nodes:
+    for cls_node, frozen, order in dataclass_nodes:
         if cls_node.name in known_classes or cls_node.name in FORBIDDEN_IDENTS:
             raise _make_compile_error(
                 parsed, cls_node, f"Invalid or duplicate class name '{cls_node.name}'"
             )
-        known_classes[cls_node.name] = ClassType(name=cls_node.name, frozen=frozen)
+        simple = _has_hashable_fields(cls_node, known_classes)
+        known_classes[cls_node.name] = ClassType(
+            name=cls_node.name, frozen=frozen, hashable=frozen and simple, ordered=order and simple
+        )
 
     defined: list[ast.stmt] = [*func_nodes, *(c for c, _, _ in dataclass_nodes)]
     defined += [g.node for g in generics.values()]
@@ -991,6 +1026,11 @@ def lower_module(
                 frozen=frozen,
                 order=order,
                 init=cmeta.init,
+                constants=tuple(getattr(cls_node, "pyrs_constants", {}).items()),
+                members=tuple(getattr(cls_node, "pyrs_members", {}).items()),
+                hashable=cmeta.ty.hashable,
+                ordered=cmeta.ty.ordered,
+                like_tuple=getattr(cls_node, "pyrs_like_tuple", False),
                 identity=cmeta.identity,
                 shows_fields=cmeta.shows_fields,
             )
@@ -1008,6 +1048,10 @@ def lower_module(
             module_uses_numpy = True
     lowered_func_list += _reachable_instances(instances, lowered_func_list, lowered_classes)
     module_uses_numpy |= instances.uses_numpy
+    if exports is not None:
+        # Only classes that Python code can get hold of need a Python type.
+        visible = _reachable_classes(lowered_func_list, lowered_classes)
+        lowered_classes = [replace(c, exported=c.name in visible) for c in lowered_classes]
     module_ir = ModuleIR(
         name=module_name,
         functions=tuple(lowered_func_list),

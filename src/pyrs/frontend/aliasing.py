@@ -696,7 +696,8 @@ class _Checker:
                     continue
                 self.check_overlap(n, args, i, change.ty)
                 root = place_root(args[i])
-                by_value = i < len(modes) and modes[i] == ParamMode.OWNED
+                is_self = i == 0 and isinstance(n, (MethodCallExpr, FieldAccessExpr))
+                by_value = modes[i] == ParamMode.OWNED if i < len(modes) else not is_self
                 lost = f"{key}()" if change.lost or by_value or root is None else ""
                 deep = change.deep or change.lost or not isinstance(args[i], VarExpr)
                 for name in [root] if root is not None else self.sources(args[i], {})[0]:
@@ -1038,7 +1039,8 @@ def check_aliasing(
             if m.kind != "staticmethod":
                 own.insert(0, ("self", ClassType(cls.name, cls.frozen)))
             params[key] = own
-            units.append((key, FunctionIR(key, m.params, m.return_ty, m.body)))
+            private = not cls.exported
+            units.append((key, FunctionIR(key, m.params, m.return_ty, m.body, is_private=private)))
 
     fields = {c.name: tuple(f.ty for f in c.fields) for c in module.classes}
     constructors = {c.init: c.name for c in module.classes if c.init is not None}

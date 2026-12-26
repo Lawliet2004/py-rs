@@ -9,6 +9,7 @@ from pyrs.ir import (
     ArrayType,
     ClassIR,
     ClassType,
+    ConstExpr,
     MethodIR,
     NoneExpr,
     OptionalType,
@@ -38,6 +39,9 @@ class _ClassesMixin:
     def _emit_core_class(self, cls: ClassIR) -> str:
         own_eq = any(m.name == "__eq__" for m in cls.methods)
         derives = ["Debug", "Clone"]
+        derives += ["Eq"] if cls.hashable or cls.ordered else []
+        derives += ["Hash"] if cls.hashable else []
+        derives += ["Ord"] if cls.ordered else []
         if self._is_comparable(cls) and not own_eq:
             derives.append("PartialEq")
         if cls.order:
@@ -125,6 +129,49 @@ class _ClassesMixin:
             "        }",
         ]
 
+    def _emit_class_attributes(self, cls: ClassIR) -> list[str]:
+        """What Python code can read from the class itself, and tuple access for NamedTuple."""
+
+        def literal(value: object) -> str:
+            ty = {int: Type.INT, float: Type.FLOAT, str: Type.STR, bool: Type.BOOL}[type(value)]
+            return self._emit_expr(ConstExpr(value, ty), checked=False)
+
+        lines: list[str] = []
+        attr = ["        #[classattr]", "        #[allow(non_snake_case)]"]
+        for name, value in cls.constants:
+            rust = {int: "i64", float: "f64", str: "String", bool: "bool"}[type(value)]
+            lines += [
+                *attr,
+                f'        #[pyo3(name = "{name}")]',
+                f"        fn __const_{name}() -> {rust} {{ {literal(value)} }}",
+            ]
+        for name, values in cls.members:
+            shown, value = map(literal, values)
+            inner = f"core_impl::{_rust_ident(cls.name)} {{ name: {shown}, value: {value} }}"
+            lines += [
+                *attr,
+                f'        #[pyo3(name = "{name}")]',
+                f"        fn __member_{name}() -> Self {{ Self {{ inner: {inner} }} }}",
+            ]
+        if cls.like_tuple:
+            values = [f'slf.getattr("{f.name}")?' for f in cls.fields]
+            lines += [
+                "        fn __pyrs_tuple<'py>(slf: &Bound<'py, Self>) "
+                "-> PyResult<Bound<'py, pyo3::types::PyTuple>> {",
+                f"            pyo3::types::PyTuple::new(slf.py(), [{', '.join(values)}])",
+                "        }",
+                "        fn __iter__<'py>(slf: &Bound<'py, Self>) "
+                "-> PyResult<Bound<'py, pyo3::types::PyIterator>> {",
+                "            Self::__pyrs_tuple(slf)?.try_iter()",
+                "        }",
+                f"        fn __len__(&self) -> usize {{ {len(cls.fields)} }}",
+                "        fn __getitem__<'py>(slf: &Bound<'py, Self>, index: &Bound<'py, PyAny>) "
+                "-> PyResult<Bound<'py, PyAny>> {",
+                "            Self::__pyrs_tuple(slf)?.as_any().get_item(index)",
+                "        }",
+            ]
+        return lines
+
     def _emit_core_method(self, cls: ClassIR, m: MethodIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in m.params}
         self._clones = m.clones
@@ -206,6 +253,9 @@ class _ClassesMixin:
             pyclass_attrs.append("ord")
         pyclass_attrs.append("from_py_object")
         py_derives = ["Clone", "PartialEq"] if comparable else ["Clone"]
+        if cls.hashable:
+            pyclass_attrs += ["frozen", "hash"]
+            py_derives += ["Eq", "Hash"]
         if cls.order:
             py_derives.append("PartialOrd")
         lines: list[str] = [
@@ -278,6 +328,8 @@ class _ClassesMixin:
             lines.append("        fn __eq__(&self, other: &Self) -> bool {")
             lines.append("            self == other")
             lines.append("        }")
+
+        lines += self._emit_class_attributes(cls)
 
         # Getters and setters
         for fld in cls.fields:

@@ -202,7 +202,7 @@ def _rewrite_classes(body: list[ast.stmt], fail: Fail) -> list[ast.stmt]:
             out.append(node)
     if rewriter.constants:
         out = [
-            replace_class_constants(n, rewriter.constants) if isinstance(n, ast.FunctionDef) else n
+            replace_class_constants(n, rewriter) if isinstance(n, ast.FunctionDef) else n
             for n in out
         ]
     return out

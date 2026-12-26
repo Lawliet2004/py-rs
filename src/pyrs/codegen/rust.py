@@ -539,7 +539,8 @@ class _RustEmitter(
         class_blocks = [self._emit_core_class(cls) for cls in self.module.classes]
         func_blocks = [self._emit_core_function(fn) for fn in self.module.functions]
         const_lines = [self._emit_constant(c) for c in self.module.constants]
-        py_blocks = [self._emit_py_class(cls) for cls in self.module.classes]
+        exported = [cls for cls in self.module.classes if cls.exported]
+        py_blocks = [self._emit_py_class(cls) for cls in exported]
         py_blocks += [self._emit_py_wrapper(f) for f in self.module.functions if not f.is_private]
         # Emitting bodies registers any union types they use.
         core_unions = [self._emit_core_union(u) for u in self._union_types.values()]
@@ -620,7 +621,7 @@ class _RustEmitter(
             "        }",
             "    }",
         ]
-        n_cls = len(self.module.classes)
+        n_cls = len(exported)
         if self._writes_back:
             lines += ["", IN_PLACE_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:

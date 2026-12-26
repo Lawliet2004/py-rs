@@ -9,8 +9,11 @@ function behind each one for inputs that compiled code cannot represent.
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import functools
+import inspect
+import re
 import sys
 import warnings
 from collections.abc import Callable
@@ -84,31 +87,87 @@ def _split_import(node: ast.stmt) -> list[ast.stmt]:
     return [node]
 
 
-def _accepts(parsed: ParsedSource, body: list[ast.stmt]) -> str | None:
-    """Return None if `body` compiles as a module, else the reason it does not."""
+def _lower(
+    parsed: ParsedSource, body: list[ast.stmt], exports: frozenset[str] | None = None
+) -> ModuleIR | str:
+    """The compiled form of `body` as a module, or the reason it does not compile."""
     module = ast.Module(body=body, type_ignores=[])
     try:
-        lower_module(replace(parsed, module=module), module_name="pyrs_probe")
+        return lower_module(
+            replace(parsed, module=module), module_name="pyrs_probe", exports=exports
+        )
     except PyrsCompileError as exc:
         return exc.message
     except RecursionError:
         return "Function is nested too deeply to analyse"
-    return None
 
 
-def _reads(func: ast.FunctionDef) -> set[str]:
-    return {n.id for n in ast.walk(func) if isinstance(n, ast.Name)}
+def _accepts(parsed: ParsedSource, body: list[ast.stmt]) -> str | None:
+    """Return None if `body` compiles as a module, else the reason it does not."""
+    result = _lower(parsed, body)
+    return result if isinstance(result, str) else None
+
+
+def _reads(node: ast.AST) -> set[str]:
+    """Names used in a definition, including those in quoted annotations."""
+    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+    for ann in _annotations(node):
+        for n in ast.walk(ann):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                names |= set(re.findall(r"[^\W\d]\w*", n.value))
+    return names
+
+
+def _annotations(node: ast.AST) -> list[ast.expr]:
+    found: list[ast.expr | None] = []
+    for n in ast.walk(node):
+        if isinstance(n, (ast.arg, ast.AnnAssign)):
+            found.append(n.annotation)
+        elif isinstance(n, ast.FunctionDef):
+            found.append(n.returns)
+    return [a for a in found if a is not None]
+
+
+def _uses(node: ast.FunctionDef | ast.ClassDef) -> set[str]:
+    """Module-level names a function or class depends on."""
+    if isinstance(node, ast.FunctionDef):
+        return _reads(node) - _locals(node)
+    inside: set[str] = set()
+    names: set[str] = set()
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef):
+            names |= _reads(item) - _locals(item)
+        else:
+            names |= _reads(item)
+            inside |= _bound_names(item)
+    for part in (*node.bases, *node.decorator_list):
+        names |= _reads(part)
+    return names - inside - {node.name}
+
+
+def _is_exception(node: ast.ClassDef, classes: dict[str, ast.ClassDef]) -> bool:
+    for base in node.bases:
+        name = ast.unparse(base)
+        if name in classes and name != node.name and _is_exception(classes[name], classes):
+            return True
+        known = getattr(builtins, name, None)
+        if isinstance(known, type) and issubclass(known, BaseException):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
 class _Plan:
     report: AccelerationReport
     shared: list[ast.stmt]
-    functions: dict[str, ast.FunctionDef]
+    # Compiled definitions. Those in `inner` can be used by others, but not from Python.
+    functions: dict[str, ast.FunctionDef | ast.ClassDef]
     constants: dict[str, Any] = field(default_factory=dict)
+    inner: dict[str, str] = field(default_factory=dict)
+    skipped_classes: dict[str, str] = field(default_factory=dict)
 
     def closure(self, name: str) -> list[ast.stmt]:
-        """`name` with every compiled function it needs, plus shared constants and imports."""
+        """`name` with every compiled definition it needs, plus shared constants and imports."""
         needed: set[str] = set()
         todo = [name]
         while todo:
@@ -152,11 +211,27 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
         else:
             opaque.add(name)
     all_functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    classes = {n.name: n for n in body if isinstance(n, ast.ClassDef)}
+    # `Config.LIMIT = 5` anywhere makes the definition of the class misleading.
+    patched = {
+        n.value.id
+        for n in ast.walk(parsed.module)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.ctx, (ast.Store, ast.Del))
+        and isinstance(n.value, ast.Name)
+    }
+    usable_classes = {
+        name
+        for name, n in classes.items()
+        if name not in rebound | patched and not _is_exception(n, classes)
+    }
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if isinstance(node, ast.FunctionDef) and node.type_params and node.name not in rebound:
                 shared.append(node)
             all_functions.append(node)
+            continue
+        if isinstance(node, ast.ClassDef) and node.name in usable_classes:
             continue
         names = _bound_names(node)
         usable = (
@@ -167,11 +242,11 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
         if usable:
             shared.append(node)
         else:
-            # Classes stay in Python: a compiled copy would be a different type.
+            # Exceptions stay in Python: a compiled copy would be a different type.
             opaque |= names
 
     reasons: dict[str, str] = {}
-    candidates: dict[str, ast.FunctionDef] = {}
+    candidates: dict[str, ast.FunctionDef | ast.ClassDef] = {}
     for fn in all_functions:
         if fn.name in rebound:
             reasons[fn.name] = "The name is bound more than once in the module"
@@ -187,30 +262,56 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             candidates[fn.name] = fn
 
     generic = {n.name for n in shared if isinstance(n, ast.FunctionDef)}
+    if "*" not in times_bound:
+        order = {n.name: i for i, n in enumerate(body) if isinstance(n, (*_DEFINITIONS,))}
+        candidates |= {n: classes[n] for n in usable_classes}
+        candidates = dict(sorted(candidates.items(), key=lambda item: order[item[0]]))
     plan = _Plan(AccelerationReport(parsed.filename, ()), shared, candidates)
     changed = True
     while changed:
         changed = False
         unavailable = opaque | (reasons.keys() - generic)
-        for name, fn in list(candidates.items()):
-            blocked = sorted((_reads(fn) - _locals(fn)) & unavailable)
-            reason = (
-                f"Uses '{blocked[0]}', which stays in Python"
-                if blocked
-                else _accepts(parsed, plan.closure(name))
+        for name, node in list(candidates.items()):
+            blocked = sorted(_uses(node) & unavailable)
+            if blocked:
+                reason = f"Uses '{blocked[0]}', which stays in Python"
+                if blocked[0] in classes and blocked[0] in reasons:
+                    reason += f" ({reasons[blocked[0]]})"
+            else:
+                body = plan.closure(name)
+                found = _accepts(parsed, [*body, probe] if name in classes else body)
+                if found is None:
+                    continue
+                reason = found
+            reasons[name] = reason
+            del candidates[name]
+            changed = True
+            break
+    for name in candidates:
+        if name in classes:
+            plan.inner[name] = "Classes stay in Python"
+            continue
+        ir = _lower(parsed, plan.closure(name), frozenset({name}))
+        if isinstance(ir, str):
+            plan.inner[name] = ir
+        elif outer := next((c.name for c in ir.classes if c.exported), None):
+            plan.inner[name] = (
+                f"Takes or returns '{outer}' objects, which Python creates "
+                "(compiled where other compiled functions call it)"
             )
-            if reason is not None:
-                reasons[name] = reason
-                del candidates[name]
-                changed = True
-                break
     # A combined build must compile too; interprocedural inference sees all callers there.
     functions = tuple(
-        FunctionReport(f.name, f.lineno, f.name in candidates, reasons.get(f.name))
+        FunctionReport(
+            f.name,
+            f.lineno,
+            f.name in candidates and f.name not in plan.inner,
+            reasons.get(f.name) or plan.inner.get(f.name),
+        )
         for f in all_functions
     )
     report = AccelerationReport(parsed.filename, functions)
-    return _Plan(report, shared, candidates, constants)
+    skipped = {name: reason for name, reason in reasons.items() if name in classes}
+    return replace(plan, report=report, constants=constants, skipped_classes=skipped)
 
 
 def _as_literal(const: ConstantValue) -> ast.stmt:
@@ -250,8 +351,31 @@ def _constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: as
     return unsafe_use(body, name, found.ty, hides) is None
 
 
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
 def _is_function(node: ast.stmt) -> bool:
-    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    return isinstance(node, _DEFINITIONS)
+
+
+def _is_unchanged(live: object, node: ast.FunctionDef | ast.ClassDef, module: str) -> bool:
+    """Whether a function or class is still the one in the source file, not a replacement."""
+    if isinstance(node, ast.FunctionDef):
+        return (
+            isinstance(live, FunctionType)
+            and live.__module__ == module
+            and live.__code__.co_firstlineno == node.lineno
+        )
+    if not isinstance(live, type) or live.__module__ != module:
+        return False
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef):
+            method = inspect.getattr_static(live, item.name, None)
+            method = getattr(method, "__func__", getattr(method, "fget", method))
+            first = min([item.lineno, *(d.lineno for d in item.decorator_list)])
+            if not isinstance(method, FunctionType) or method.__code__.co_firstlineno != first:
+                return False
+    return True
 
 
 def _locals(fn: ast.FunctionDef) -> set[str]:
@@ -358,17 +482,23 @@ def accelerate(
     if stale:
         # Something changed these constants after they were defined.
         plan = _plan(parsed, frozenset(stale))
-    live = {}
-    for name in plan.functions:
-        fn = getattr(module, name, None)
-        # Skip functions that were replaced at runtime, for example by monkeypatching.
-        if isinstance(fn, FunctionType) and fn.__module__ == module.__name__:
-            if fn.__code__.co_firstlineno == plan.functions[name].lineno:
-                live[name] = fn
+    # Skip functions that were replaced at runtime, for example by monkeypatching.
+    replaced = {
+        name
+        for name, node in plan.functions.items()
+        if not _is_unchanged(getattr(module, name, None), node, module.__name__)
+    }
+    while more := {
+        n for n, node in plan.functions.items() if n not in replaced and _uses(node) & replaced
+    }:
+        replaced |= more
+    kept = {n: node for n, node in plan.functions.items() if n not in replaced}
+    plan = replace(plan, functions=kept)
+    live = {name: getattr(module, name) for name in kept if name not in plan.inner}
     if not live:
         return plan.report
 
-    everything: list[ast.stmt] = [*plan.shared, *plan.functions.values()]
+    everything: list[ast.stmt] = [*plan.shared, *kept.values()]
     bodies = [(everything, list(live))]
     failures: dict[str, str] = {}
     while bodies:

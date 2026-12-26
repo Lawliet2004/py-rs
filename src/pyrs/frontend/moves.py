@@ -1063,7 +1063,7 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
 
     # Validate public boundary functions: BORROW_MUT on Python containers would silently diverge.
     # ArrayType IS allowed to be BORROW_MUT because PyReadwriteArray mutates NumPy buffers in-place.
-    constructors = {c.init for c in module.classes}
+    constructors = {c.init for c in module.classes if c.exported}
     for fn in module.functions:
         if fn.is_private and fn.name not in constructors:
             continue

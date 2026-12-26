@@ -580,6 +580,7 @@ def _is_ignored_top_level(stmt: ast.stmt) -> bool:
             "typing",
             "typing_extensions",
             "abc",
+            "enum",
             "collections.abc",
             "dataclasses",
             "numpy",

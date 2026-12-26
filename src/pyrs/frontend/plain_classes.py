@@ -45,6 +45,15 @@ def _at(node: ast.AST, where: ast.AST) -> ast.AST:
     return node
 
 
+def _special_base(node: ast.ClassDef) -> str | None:
+    """`NamedTuple` or `Enum` if the class is one."""
+    for b in node.bases:
+        name = b.attr if isinstance(b, ast.Attribute) else b.id if isinstance(b, ast.Name) else ""
+        if name in ("NamedTuple", "Enum"):
+            return name
+    return None
+
+
 def _is_self(node: ast.AST) -> bool:
     return isinstance(node, ast.Name) and node.id == "self"
 
@@ -75,6 +84,7 @@ class ClassRewriter:
         self.returns = {n.name: n.returns for n in body if isinstance(n, ast.FunctionDef)}
         self.members: dict[str, _Members] = {}
         self.constants: dict[tuple[str, str], ast.expr] = {}
+        self.enums: dict[str, list[ast.expr]] = {}
 
     def handles(self, node: ast.ClassDef) -> bool:
         """Whether `node` is a plain class, or a dataclass using more than plain fields."""
@@ -82,6 +92,8 @@ class ClassRewriter:
             return False
         if _dataclass_decorator(node) is None and node.decorator_list:
             return False
+        if _special_base(node) is not None:
+            return len(node.bases) == 1
         for b in node.bases:
             if not isinstance(b, ast.Name):
                 return False
@@ -91,7 +103,16 @@ class ClassRewriter:
         return True
 
     def rewrite(self, node: ast.ClassDef) -> list[ast.stmt]:
+        special = _special_base(node)
+        if special == "Enum":
+            return [self._enum(node)]
         decorator = _dataclass_decorator(node)
+        if special == "NamedTuple":
+            # A tuple with names is a frozen struct that is compared field by field.
+            options = [ast.keyword(k, ast.Constant(True)) for k in ("frozen", "order")]
+            decorator = ast.Call(func=_name("dataclass"), args=[], keywords=options)
+            node = copy.copy(node)
+            node.bases, node.decorator_list = [], [decorator]
         members = self._merge(node)
         if members.abstract:
             return []  # Cannot be instantiated; only its subclasses are compiled.
@@ -127,7 +148,70 @@ class ClassRewriter:
         ast.copy_location(out, node)
         out.pyrs_flags = flags  # type: ignore[attr-defined]
         out.pyrs_init = constructor_name(node.name) if made else None  # type: ignore[attr-defined]
+        out.pyrs_like_tuple = special == "NamedTuple"  # type: ignore[attr-defined]
+        out.pyrs_constants = {  # type: ignore[attr-defined]
+            k: ast.literal_eval(v) for k, v in members.constants.items()
+        }
         return [_at(out, node), *(_at(m, node) for m in made)]  # type: ignore[list-item]
+
+    def _enum(self, node: ast.ClassDef) -> ast.ClassDef:
+        """An enum member is a frozen struct with a name and a value."""
+        values: dict[str, object] = {}
+        methods: list[ast.stmt] = []
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef):
+                if item.name.startswith("__") and item.name not in ("__str__", "__repr__"):
+                    raise self.fail(item, f"Enum method '{item.name}' is not supported", None)
+                methods.append(copy.deepcopy(item))
+            elif isinstance(item, ast.Assign) and isinstance(item.targets[0], ast.Name):
+                value = item.value
+                if isinstance(value, ast.Call) and ast.unparse(value) in ("auto()", "enum.auto()"):
+                    last = list(values.values())[-1] if values else 0
+                    if type(last) is not int:
+                        raise self.fail(item, "auto() needs integer values before it", None)
+                    result: object = max(v for v in [0, *values.values()] if type(v) is int) + 1
+                else:
+                    try:
+                        result = evaluate(value, dict(values), {})
+                    except NotConstant:
+                        result = None
+                if len(item.targets) != 1 or type(result) not in (int, str, float):
+                    raise self.fail(item, "Enum values must be constant numbers or strings", None)
+                values[item.targets[0].id] = result
+            elif not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)):
+                raise self.fail(item, "Unsupported statement in an Enum", None)
+        kinds = {type(v).__name__ for v in values.values()}
+        if len(kinds) != 1:
+            raise self.fail(node, f"All values of enum '{node.name}' must have one type", None)
+        first = {v: k for k, v in reversed(values.items())}  # repeated values are aliases
+        members: list[ast.expr] = []
+        for name, value in values.items():
+            args: list[ast.expr] = [ast.Constant(first[value]), ast.Constant(value)]
+            member = ast.Call(func=_name(node.name), args=args, keywords=[])
+            self.constants[node.name, name] = member
+            if first[value] == name:
+                members.append(member)
+        self.enums[node.name] = members
+        source = (
+            f"class {node.name}:\n    name: str\n    value: {kinds.pop()}\n"
+            f"    def __repr__(self) -> str:\n"
+            f"        return f'<{node.name}.{{self.name}}: {{self.value!r}}>'\n"
+            f"    def __str__(self) -> str:\n        return f'{node.name}.{{self.name}}'\n"
+        )
+        out = ast.parse(source).body[0]
+        assert isinstance(out, ast.ClassDef)
+        for n in ast.walk(out):
+            if isinstance(n, (ast.expr, ast.stmt, ast.arg)):
+                ast.copy_location(n, node)
+        own = {m.name for m in methods if isinstance(m, ast.FunctionDef)}
+        out.body = [m for m in out.body if getattr(m, "name", "") not in own] + [
+            _ClassConstants(self.constants, node.name, self.enums).visit(m) for m in methods
+        ]
+        out.decorator_list = [_name("dataclass")]
+        out.pyrs_flags = {"frozen": True, "order": False, "eq": True, "repr": True}  # type: ignore[attr-defined]
+        out.pyrs_members = {n: (first[v], v) for n, v in values.items()}  # type: ignore[attr-defined]
+        _at(out, node)
+        return out
 
     # --- merging base classes ---
 
@@ -474,7 +558,7 @@ class ClassRewriter:
     def _constants(self, cls: ast.ClassDef, members: _Members) -> _ClassConstants:
         for name, value in members.constants.items():
             self.constants[cls.name, name] = value
-        return _ClassConstants(self.constants, cls.name)
+        return _ClassConstants(self.constants, cls.name, self.enums)
 
     def _method(
         self, cls: ast.ClassDef, func: ast.FunctionDef, members: _Members
@@ -598,9 +682,56 @@ class _FieldsToLocals(ast.NodeTransformer):
 class _ClassConstants(ast.NodeTransformer):
     """Replace reads of class-level constants by their values."""
 
-    def __init__(self, table: dict[tuple[str, str], ast.expr], cls: str | None) -> None:
+    def __init__(
+        self,
+        table: dict[tuple[str, str], ast.expr],
+        cls: str | None,
+        enums: dict[str, list[ast.expr]],
+    ) -> None:
         self.table = table
         self.cls = cls
+        self.enums = enums
+
+    def _is_member(self, node: ast.expr) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.enums
+            and (node.value.id, node.attr) in self.table
+        )
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        # There is one object per enum member, so identity is the same as equality.
+        operands = [node.left, *node.comparators]
+        for i, op in enumerate(node.ops):
+            if isinstance(op, (ast.Is, ast.IsNot)) and any(
+                map(self._is_member, operands[i : i + 2])
+            ):
+                node.ops[i] = ast.Eq() if isinstance(op, ast.Is) else ast.NotEq()
+        self.generic_visit(node)
+        return node
+
+    def _members_of(self, node: ast.expr) -> ast.expr:
+        if isinstance(node, ast.Name) and node.id in self.enums:
+            made = ast.List([copy.deepcopy(m) for m in self.enums[node.id]], ast.Load())
+            return _at(made, node)  # type: ignore[return-value]
+        return node
+
+    def visit_For(self, node: ast.For) -> ast.stmt:
+        node.iter = self._members_of(node.iter)
+        self.generic_visit(node)
+        return node
+
+    def visit_comprehension(self, node: ast.comprehension) -> ast.comprehension:
+        node.iter = self._members_of(node.iter)
+        self.generic_visit(node)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        if isinstance(node.func, ast.Name) and node.func.id in ("list", "len", "enumerate"):
+            node.args = [self._members_of(a) for a in node.args]
+        self.generic_visit(node)
+        return node
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
         self.generic_visit(node)
@@ -608,7 +739,11 @@ class _ClassConstants(ast.NodeTransformer):
             owner = self.cls if node.value.id == "self" else node.value.id
             found = self.table.get((owner or "", node.attr))
             if found is not None:
-                return ast.copy_location(copy.deepcopy(found), node)
+                made = copy.deepcopy(found)
+                for n in ast.walk(made):
+                    if isinstance(n, ast.expr):
+                        ast.copy_location(n, node)
+                return made
         return node
 
 
@@ -722,7 +857,7 @@ class _FieldTypes:
         return None
 
 
-def replace_class_constants(node: ast.stmt, table: dict[tuple[str, str], ast.expr]) -> ast.stmt:
-    out = _ClassConstants(table, None).visit(node)
+def replace_class_constants(node: ast.stmt, classes: ClassRewriter) -> ast.stmt:
+    out = _ClassConstants(classes.constants, None, classes.enums).visit(node)
     assert isinstance(out, ast.stmt)
     return out

@@ -227,6 +227,8 @@ class ClassType:
 
     name: str
     frozen: bool = False
+    hashable: bool = field(default=False, compare=False)
+    ordered: bool = field(default=False, compare=False)  # total order, field by field
 
     def rust_type(self) -> str:
         return f"{self.name}_" if self.name in RUST_TYPE_NAMES else self.name
@@ -241,7 +243,7 @@ class ClassType:
 
     @property
     def is_hashable(self) -> bool:
-        return False
+        return self.hashable
 
     @property
     def is_move_type(self) -> bool:
@@ -1050,6 +1052,12 @@ class ClassIR:
     order: bool = False
     init: str | None = None  # function that builds an instance
     identity: bool = False  # no __eq__: equal only to itself
+    exported: bool = True  # Python code can create instances and call methods
+    constants: tuple[tuple[str, int | float | str | bool], ...] = ()
+    members: tuple[tuple[str, tuple[int | float | str, ...]], ...] = ()  # of an enum
+    like_tuple: bool = False  # a NamedTuple
+    hashable: bool = False
+    ordered: bool = False
     shows_fields: bool = True
 
 
@@ -1106,6 +1114,8 @@ def contains_float(ty: PyrsType) -> bool:
 
 def is_orderable(ty: PyrsType) -> bool:
     """Types that `sorted`, `min`, `max` and `<` can order exactly as CPython does."""
+    if isinstance(ty, ClassType):
+        return ty.ordered
     if isinstance(ty, TupleType):
         return all(is_orderable(e) for e in ty.elems)
     if isinstance(ty, ListType):
