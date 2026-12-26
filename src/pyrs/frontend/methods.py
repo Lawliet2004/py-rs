@@ -20,6 +20,7 @@ from pyrs.ir import (
     SetType,
     TupleType,
     Type,
+    UnwrapOptExpr,
     VarExpr,
     has_unknown,
     is_orderable,
@@ -102,6 +103,8 @@ class _MethodsMixin:
                 if i.ty != Type.INT:
                     raise self._err(a, f"List index must be 'int', got '{i.ty}'")
             return MethodCallExpr(receiver, "__swap", idx, Type.VOID)
+        if isinstance(receiver.ty, OptionalType):
+            receiver = UnwrapOptExpr(value=receiver, ty=receiver.ty.inner, attr=method)
         if isinstance(receiver.ty, DequeType):
             return self._lower_deque_method(receiver, node, cur_init)
         special = self._lower_optional_method(receiver, node, cur_init)

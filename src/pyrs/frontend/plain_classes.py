@@ -12,6 +12,7 @@ import copy
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 
+from pyrs.frontend.classes import SETTER_PREFIX, returns_self
 from pyrs.frontend.constants import NotConstant, evaluate
 
 Fail = Callable[[ast.AST, str, str | None], Exception]
@@ -305,6 +306,22 @@ class ClassRewriter:
                     n.attr = f"_{cls.name.lstrip('_')}{n.attr}"
         if func.name.startswith("__") and not func.name.endswith("__"):
             func.name = f"_{cls.name.lstrip('_')}{func.name}"
+        for i, d in enumerate(func.decorator_list):
+            if isinstance(d, ast.Attribute) and d.attr == "setter":
+                del func.decorator_list[i]
+                func.name = SETTER_PREFIX + func.name
+                func.returns = ast.copy_location(ast.Constant(None), func)
+                break
+        if func.name == "__exit__":
+            self._plain_exit(func)
+        if func.name in ("__enter__", "__iadd__", "__isub__", "__imul__", "__itruediv__"):
+            if returns_self(func):
+                # `with obj` and `obj += x` go on using `obj`, so the result is not needed.
+                func.pyrs_returns_self = True  # type: ignore[attr-defined]
+                func.returns = ast.copy_location(ast.Constant(None), func)
+                for n in ast.walk(func):
+                    if isinstance(n, ast.Return):
+                        n.value = None
         if func.name == "__init__":
             func.body = self._inline_super_init(func, parent)
             out.init = func
@@ -327,6 +344,23 @@ class ClassRewriter:
         if func.name == "__eq__":
             self._typed_equality(cls, func)
         out.methods[func.name] = func
+
+    def _plain_exit(self, func: ast.FunctionDef) -> None:
+        """`__exit__` that ignores the exception, which is all that compiled code can offer it."""
+        a = func.args
+        extra = {p.arg for p in [*a.args[1:], *a.kwonlyargs, a.vararg, a.kwarg] if p is not None}
+        for n in ast.walk(ast.Module(body=func.body, type_ignores=[])):
+            if isinstance(n, ast.Name) and n.id in extra:
+                raise self.fail(n, "__exit__ cannot look at the exception in py-rs", None)
+            if isinstance(n, ast.Return):
+                if n.value is not None and not (
+                    isinstance(n.value, ast.Constant) and not n.value.value
+                ):
+                    raise self.fail(n, "__exit__ cannot suppress exceptions in py-rs", None)
+                n.value = None
+        a.args, a.kwonlyargs, a.vararg, a.kwarg = a.args[:1], [], None, None
+        a.defaults, a.kw_defaults = [], []
+        func.returns = ast.copy_location(ast.Constant(None), func)
 
     def _typed_equality(self, cls: ast.ClassDef, func: ast.FunctionDef) -> None:
         """Compiled code only ever compares two instances of the same class."""
@@ -768,7 +802,11 @@ class _FieldTypes:
 
     def learn(self, stmt: ast.stmt) -> None:
         for n in ast.walk(stmt):
-            if isinstance(n, ast.AnnAssign):
+            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Tuple):
+                if isinstance(n.value, ast.Tuple):
+                    for t, v in zip(n.targets[0].elts, n.value.elts, strict=False):
+                        self.learn(ast.Assign(targets=[t], value=v))
+            elif isinstance(n, ast.AnnAssign):
                 if isinstance(n.target, ast.Attribute) and _is_self(n.target.value):
                     self.known[n.target.attr] = n.annotation
                 elif isinstance(n.target, ast.Name):

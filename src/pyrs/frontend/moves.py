@@ -7,7 +7,9 @@ from typing import Any
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.aliasing import check_aliasing
+from pyrs.frontend.cursors import find_cursors
 from pyrs.frontend.in_place import fixed_params, is_rows, is_writable, reshaped_params
+from pyrs.frontend.lift import lift_methods
 from pyrs.frontend.parser import ParsedSource
 from pyrs.ir import (
     MUTATING_METHODS,
@@ -130,8 +132,11 @@ def _infer_param_modes(
     functions: tuple[FunctionIR, ...],
     mut_class_methods: frozenset[tuple[str, str]] = frozenset(),
     keep: dict[str, frozenset[str]] | None = None,
-) -> dict[str, dict[str, ParamMode]]:
-    """Infer ParamMode (BORROW, BORROW_MUT, OWNED) for every move-type parameter via fixed-point."""
+) -> tuple[dict[str, dict[str, ParamMode]], dict[str, frozenset[str]]]:
+    """Infer ParamMode (BORROW, BORROW_MUT, OWNED) for every move-type parameter via fixed-point.
+
+    Also returns each function's variables that can be references, see cursors.py.
+    """
     modes: dict[str, dict[str, ParamMode]] = {}
     func_map: dict[str, FunctionIR] = {fn.name: fn for fn in functions}
 
@@ -159,8 +164,10 @@ def _infer_param_modes(
     def visit_expr(fn_name: str, expr: Expr, *, consumed: bool) -> bool:
         changed = False
         if isinstance(expr, VarExpr):
-            if consumed and expr.ty.is_move_type and expr.name in modes[fn_name]:
-                changed |= promote(fn_name, expr.name, ParamMode.OWNED)
+            if consumed:
+                moved[fn_name].add(expr.name)
+                if expr.ty.is_move_type and expr.name not in cursors[fn_name]:
+                    changed |= promote(fn_name, expr.name, ParamMode.OWNED)
             return changed
         if isinstance(expr, (ConstExpr, ConstRefExpr, MathConstExpr, NoneExpr)):
             return False
@@ -300,7 +307,9 @@ def _infer_param_modes(
     def visit_stmts(fn_name: str, stmts: tuple[Stmt, ...]) -> bool:
         changed = False
         for stmt in stmts:
-            if isinstance(stmt, AssignStmt):
+            if isinstance(stmt, AssignStmt) and stmt.target in cursors[fn_name]:
+                changed |= visit_expr(fn_name, stmt.value, consumed=False)
+            elif isinstance(stmt, AssignStmt):
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
                 if stmt.target in modes[fn_name] and stmt.target_ty.is_move_type:
                     changed |= promote(fn_name, stmt.target, ParamMode.OWNED)
@@ -384,14 +393,27 @@ def _infer_param_modes(
         return changed
 
     kept_params = {fn.name: (keep or {}).get(fn.name, frozenset()) for fn in functions}
+    moved: dict[str, set[str]] = {fn.name: set() for fn in functions}
+
+    def call_modes(call: CallExpr) -> tuple[ParamMode, ...]:
+        return _call_modes(call, func_map, modes)
+
+    cursors = {
+        fn.name: find_cursors(fn, modes[fn.name], call_modes, moved[fn.name]) for fn in functions
+    }
     changed = True
     while changed:
         changed = False
         for fn in functions:
             changed |= visit_stmts(fn.name, fn.body)
+            if cursors[fn.name]:
+                # What was learned about modes can only rule out more of them.
+                still = find_cursors(fn, modes[fn.name], call_modes, moved[fn.name])
+                changed |= still != cursors[fn.name]
+                cursors[fn.name] &= still
             for m in find_mutations(
                 fn.body,
-                call_modes=lambda call: _call_modes(call, func_map, modes),
+                call_modes=call_modes,
                 self_mut=lambda cls, method: (cls, method) in mut_class_methods,
             ):
                 if m.kind != "rebind":
@@ -404,7 +426,7 @@ def _infer_param_modes(
                     kept_params[name] = params - unchanged
                     changed = True
 
-    return modes
+    return modes, cursors
 
 
 def _call_modes(
@@ -447,7 +469,7 @@ def _check_function_moves(
             return replace(checked, clones=frozenset(clones)), extra
         except _MovedError as exc:
             has_array = any(isinstance(t, ArrayType) for t in walk(types.get(exc.name)))
-            if exc.name in clones or exc.name == "self" or has_array:
+            if exc.name in clones or has_array:
                 raise
             clones.add(exc.name)
 
@@ -507,7 +529,7 @@ def _check_moves_once(
                         expr.lineno,
                         moved_at if moved_at > 0 else None,
                     )
-                if consumed and expr.name not in clones:
+                if consumed and expr.name not in clones and expr.name not in fn.cursors:
                     cur[expr.name] = expr.lineno if expr.lineno is not None else 0
             return
         if isinstance(expr, (ConstExpr, ConstRefExpr, MathConstExpr, NoneExpr)):
@@ -651,10 +673,10 @@ def _check_moves_once(
                     both = callee_modes[callee.params[j].name] == ParamMode.BORROW_MUT
                     raise PyrsCompileError(
                         f"Cannot pass '{root}' as mutable argument more than once "
-                        f"to '{callee.name}()'"
+                        f"to '{callee.title}()'"
                         if both
                         else f"Cannot borrow '{root}' while it is also mutably borrowed "
-                        f"in call to '{callee.name}()'",
+                        f"in call to '{callee.title}()'",
                         filename=parsed.filename,
                         lineno=var.lineno + parsed.line_offset if var.lineno is not None else None,
                         source_line=_source_line(parsed, var.lineno),
@@ -680,7 +702,7 @@ def _check_moves_once(
         updated: list[Stmt] = []
         for stmt in stmts:
             if isinstance(stmt, AssignStmt):
-                check_expr(stmt.value, cur, consumed=True)
+                check_expr(stmt.value, cur, consumed=stmt.target not in fn.cursors)
                 is_move = isinstance(stmt.value, VarExpr) and stmt.value.ty.is_move_type
                 if stmt.target_ty.is_move_type:
                     cur[stmt.target] = None
@@ -1018,6 +1040,7 @@ def _return_copies(stmts: tuple[Stmt, ...], changed: set[str]) -> tuple[Stmt, ..
 
 def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleIR:
     """Infer parameter borrow modes, validate Python FFI boundary mutability, and check moves."""
+    module = lift_methods(module)
     try:
         return _analyze(module, parsed, keep_private=False)
     except PyrsCompileError as exc:
@@ -1044,14 +1067,14 @@ def _unshared_params(
 
 
 def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> ModuleIR:
-    mut_class_methods = frozenset(
-        (c.name, m.name) for c in module.classes for m in c.methods if m.self_mut
-    )
+    mut_class_methods: frozenset[tuple[str, str]] = frozenset()  # methods are functions here
     func_map = {fn.name: fn for fn in module.functions}
     keep = {
-        fn.name: fixed_params(fn) for fn in module.functions if keep_private or not fn.is_private
+        fn.name: fixed_params(fn)
+        for fn in module.functions
+        if keep_private or fn.method or not fn.is_private
     }
-    modes = _infer_param_modes(module.functions, mut_class_methods, keep)
+    modes, cursors = _infer_param_modes(module.functions, mut_class_methods, keep)
     reshaped = reshaped_params(module.functions, lambda call: _call_modes(call, func_map, modes))
     in_place = {
         (fn.name, p.name)
@@ -1060,6 +1083,14 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         if modes[fn.name][p.name] == ParamMode.BORROW_MUT
         and p.name in fixed_params(fn)
         and (is_writable(p.ty) or (is_rows(p.ty) and (fn.name, p.name) not in reshaped))
+    }
+
+    # Python code cannot make these calls (`_changed_arguments`), compiled code can.
+    in_place |= {
+        (fn.name, p.name)
+        for fn in module.functions
+        for p in fn.params
+        if fn.method and p.name != "self" and modes[fn.name][p.name] == ParamMode.BORROW_MUT
     }
 
     # Validate public boundary functions: BORROW_MUT on Python containers would silently diverge.
@@ -1071,7 +1102,7 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         for ty in (fn.return_ty, *(p.ty for p in fn.params)):
             if any(isinstance(t, DequeType) for t in walk(ty)):
                 raise PyrsCompileError(
-                    f"'{ty}' cannot be passed between Python and '{fn.name}'",
+                    f"'{ty}' cannot be passed between Python and '{fn.title}'",
                     filename=parsed.filename,
                     hint="Use list in the signature, and deque inside the function",
                 )
@@ -1083,7 +1114,7 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
                 and ((fn.name, p.name) not in in_place or fn.name in constructors)
             ):
                 raise PyrsCompileError(
-                    f"Cannot mutate '{p.ty}' parameter '{p.name}' in public function '{fn.name}'",
+                    f"Cannot mutate '{p.ty}' parameter '{p.name}' in public function '{fn.title}'",
                     filename=parsed.filename,
                     hint=(
                         "PyO3 copies Python containers across the boundary so in-place edits "
@@ -1105,7 +1136,7 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         if fn.name in constructors:
             fn = replace(fn, unshared=_unshared_params(fn, lost, parsed))
         changed = {p for p, mode in modes[fn.name].items() if mode == ParamMode.BORROW_MUT}
-        fn = replace(fn, body=_return_copies(fn.body, changed))
+        fn = replace(fn, body=_return_copies(fn.body, changed), cursors=cursors[fn.name])
         checked_fn, extra_mut = _check_function_moves(
             fn, modes, func_map, parsed, mut_class_methods
         )
@@ -1121,28 +1152,14 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         updated_body = _apply_extra_mut(checked_fn.body, extra_mut)
         new_funcs.append(replace(checked_fn, params=updated_params, body=updated_body))
 
-    new_classes = []
-    for cls in module.classes:
-        new_methods = []
-        for m in cls.methods:
-            synth_fn = FunctionIR(
-                name=f"{cls.name}.{m.name}",
-                params=m.params,
-                return_ty=m.return_ty,
-                body=m.body,
-                checked_overflow=m.checked_overflow,
-                is_private=True,
-            )
-            checked_m, extra_mut = _check_function_moves(
-                synth_fn, modes, func_map, parsed, mut_class_methods
-            )
-            updated_params = tuple(
-                replace(p, is_mut=(p.is_mut or p.name in extra_mut)) for p in checked_m.params
-            )
-            updated_body = _apply_extra_mut(checked_m.body, extra_mut)
-            new_methods.append(
-                replace(m, params=updated_params, body=updated_body, clones=checked_m.clones)
-            )
-        new_classes.append(replace(cls, methods=tuple(new_methods)))
-
+    new_classes = [
+        replace(
+            cls,
+            methods=tuple(
+                replace(m, self_mut=modes[m.function].get("self") == ParamMode.BORROW_MUT)
+                for m in cls.methods
+            ),
+        )
+        for cls in module.classes
+    ]
     return replace(module, functions=tuple(new_funcs), classes=tuple(new_classes))

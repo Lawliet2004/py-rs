@@ -161,11 +161,7 @@ class _ExprsMixin:
 
         if isinstance(expr, UnwrapOptExpr):
             ref_v = self._emit_ref_expr(expr.value, checked=checked)
-            # Narrowing can be invalidated by a later assignment; CPython raises TypeError then.
-            inner = self._prop(
-                f"({ref_v}).as_ref()"
-                '.ok_or_else(|| CoreError::Type("unexpected None value".to_string()))'
-            )
+            inner = self._prop(f"({ref_v}).as_ref().ok_or_else(|| {self._none_error(expr)})")
             return f"(*({inner}))" if expr.ty.is_copy else f"({inner}).clone()"
 
         if isinstance(expr, SetLitExpr):
@@ -202,7 +198,7 @@ class _ExprsMixin:
             for fld, arg_e in zip(cls_ir.fields, expr.args, strict=True):
                 acode = _strip_outer_parens(self._emit_expr(arg_e, checked=checked))
                 if fld.is_boxed:
-                    parts.append(f"{_rust_ident(fld.name)}: ({acode}).map(Box::new)")
+                    parts.append(f"{_rust_ident(fld.name)}: {self._boxed(fld.ty)}::new({acode})")
                 else:
                     parts.append(f"{_rust_ident(fld.name)}: {acode}")
             return f"{cname} {{ {', '.join(parts)} }}"
@@ -211,12 +207,14 @@ class _ExprsMixin:
             fname = _rust_ident(expr.field_name)
             if isinstance(expr.receiver, VarExpr):
                 recv = _rust_ident(expr.receiver.name)
+            elif self._can_borrow(expr.receiver):
+                recv = f"({self._emit_borrow(expr.receiver, checked=checked)})"
             else:
                 recv = f"({self._emit_expr(expr.receiver, checked=checked)})"
             if expr.is_property:
                 return self._prop(f"{recv}.{fname}()")
             if expr.is_boxed:
-                return f"{recv}.{fname}.as_deref().cloned()"
+                return f"(*{recv}.{fname}).clone()"
             suffix = "" if expr.ty.is_copy else ".clone()"
             return f"{recv}.{fname}{suffix}"
 
@@ -279,6 +277,8 @@ class _ExprsMixin:
 
         if isinstance(expr, VarExpr):
             ident = _rust_ident(expr.name)
+            if expr.name in self._cursors:
+                return f"(*{ident}).clone()"
             if expr.name in self._clones and not expr.ty.is_copy:
                 return f"{ident}.clone()"
             if expr.ty.is_copy or expr.ty.is_move_type:

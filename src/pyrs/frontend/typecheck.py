@@ -27,9 +27,10 @@ from pyrs.frontend.library import Generic, exported_names, imported_names, libra
 from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
-from pyrs.frontend.narrowing import _NarrowingMixin
+from pyrs.frontend.narrowing import _NarrowingMixin, assigned_attributes
 from pyrs.frontend.objects import _ObjectsMixin
 from pyrs.frontend.parser import ParsedSource, source_of
+from pyrs.frontend.plain_classes import constructor_name
 from pyrs.frontend.prepare import ConstantValue, prepare
 from pyrs.frontend.scopes import captures, local_names
 from pyrs.frontend.stmts import OuterRetype, Retype, _StmtsMixin
@@ -67,7 +68,9 @@ from pyrs.ir import (
     ParamIR,
     PyrsType,
     ReturnStmt,
+    TupleType,
     Type,
+    UnionType,
     called_functions,
     has_unknown,
     walk,
@@ -110,8 +113,10 @@ class _FunctionLowerer(
         captured_names: frozenset[str] = frozenset(),
         lower_other: Callable[..., FunctionIR] | None = None,
         extract_signature: Callable[..., FuncSig] | None = None,
+        attribute_writes: dict[str, frozenset[str]] | None = None,
     ) -> None:
         self.func = func
+        self.attribute_writes = attribute_writes or {}
         self.sig = sig
         self.module_sigs = module_sigs
         self.parsed = parsed
@@ -151,6 +156,7 @@ class _FunctionLowerer(
         self.hoisted_vars: set[str] = set()
         self.narrowed: dict[str, PyrsType] = {}
         self._loop_depth = 0
+        self._withs = 0
         self._except_depth = 0
 
     def _err(
@@ -234,6 +240,71 @@ class _FunctionLowerer(
 
 class _UnresolvedEmpty(Exception):
     """An unannotated `[]`, `{}` or `set()` was never given an element type."""
+
+
+def _inline_classes(ty: PyrsType) -> set[str]:
+    """Classes whose instances are stored directly inside a value of type `ty`."""
+    if isinstance(ty, ClassType):
+        return {ty.name}
+    if isinstance(ty, OptionalType):
+        return _inline_classes(ty.inner)
+    if isinstance(ty, TupleType):
+        return set().union(*(_inline_classes(e) for e in ty.elems))
+    if isinstance(ty, UnionType):
+        return set().union(*(_inline_classes(v) for v in ty.variants))
+    return set()
+
+
+def _box_recursive_fields(classes: dict[str, ClassMeta]) -> None:
+    """Put fields that lead back to their own class behind a pointer, or it would be infinite."""
+    holds = {
+        name: set().union(*(_inline_classes(f.ty) for f in meta.fields))
+        for name, meta in classes.items()
+    }
+
+    def reaches(start: set[str], goal: str) -> bool:
+        seen: set[str] = set()
+        todo = list(start)
+        while todo:
+            name = todo.pop()
+            if name == goal:
+                return True
+            if name not in seen:
+                seen.add(name)
+                todo.extend(holds.get(name, ()))
+        return False
+
+    for name, meta in classes.items():
+        fields = tuple(
+            replace(f, is_boxed=reaches(_inline_classes(f.ty), name)) for f in meta.fields
+        )
+        classes[name] = replace(meta, fields=fields)
+
+
+def _returns_nothing(func: ast.FunctionDef) -> bool:
+    """Whether an unannotated function can only ever return None."""
+    todo: list[ast.AST] = list(func.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return False
+        if isinstance(node, ast.Return) and node.value is not None:
+            if not (isinstance(node.value, ast.Constant) and node.value.value is None):
+                return False
+        if not isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ClassDef)):
+            todo.extend(ast.iter_child_nodes(node))
+    return True
+
+
+def _attribute_writes(
+    functions: list[ast.FunctionDef],
+    methods: dict[str, list[tuple[ast.FunctionDef, MethodSig]]],
+) -> dict[str, frozenset[str]]:
+    """Attributes that calling a function, method or class (by name) may assign."""
+    found = assigned_attributes(
+        [*functions, *(node for nodes in methods.values() for node, _ in nodes)]
+    )
+    return found | {c: found.get(constructor_name(c), frozenset()) for c in methods}
 
 
 def _lower_function(func: ast.FunctionDef, sig: FuncSig, **options: Any) -> _LoweredFunction:
@@ -368,6 +439,8 @@ def _extract_signature(
                 raise err(raw, "Default values must be immutable literals")
             defaults[arg.arg] = default
 
+    if func.returns is None and _returns_nothing(func):
+        func.returns = ast.copy_location(ast.Constant(None), func)
     if func.returns is None:
         raise err(
             func,
@@ -834,9 +907,6 @@ def lower_module(
                     allow_none=False,
                     known_classes=known_classes,
                 )
-                is_boxed = (
-                    isinstance(fty, OptionalType) and fty.inner == known_classes[cls_node.name]
-                )
                 default_ir: Expr | None = None
                 default_fac: str | None = None
                 if item.value is not None:
@@ -847,7 +917,6 @@ def lower_module(
                         ty=fty,
                         default=default_ir,
                         default_factory=default_fac,
-                        is_boxed=is_boxed,
                     )
                 )
             elif isinstance(item, ast.FunctionDef):
@@ -911,6 +980,8 @@ def lower_module(
                                 parsed, raw, "Default values must be immutable literals"
                             )
                         m_defaults[a.arg] = default_ir
+                if item.returns is None and _returns_nothing(item):
+                    item.returns = ast.copy_location(ast.Constant(None), item)
                 if item.returns is None:
                     raise _make_compile_error(
                         parsed, item, f"Method '{item.name}' is missing a return type annotation"
@@ -930,6 +1001,7 @@ def lower_module(
                     kind=kind,
                     self_mut=s_mut,
                     defaults=m_defaults,
+                    returns_self=getattr(item, "pyrs_returns_self", False),
                 )
                 methods_map[item.name] = msig
                 method_defs.append((item, msig))
@@ -955,6 +1027,8 @@ def lower_module(
             shows_fields=flags["repr"],
         )
         cls_method_nodes[cls_node.name] = method_defs
+
+    _box_recursive_fields(module_classes)
 
     sigs: dict[str, FuncSig] = {}
     for func in func_nodes:
@@ -1024,6 +1098,7 @@ def lower_module(
         library_modules=library_aliases,
         lower_other=lower_other,
         extract_signature=extract,
+        attribute_writes=_attribute_writes(func_nodes, cls_method_nodes),
     )
 
     # Pass 3: lower dataclass methods

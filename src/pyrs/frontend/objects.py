@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import copy
 from typing import TYPE_CHECKING
 
+from pyrs.frontend.classes import SETTER_PREFIX
 from pyrs.ir import (
     BinOpKind,
     ClassType,
@@ -26,7 +28,9 @@ from pyrs.ir import (
 if TYPE_CHECKING:
     from pyrs.frontend.types import MethodSig
 
+_AUGMENTED = {ast.Add: "iadd", ast.Sub: "isub", ast.Mult: "imul", ast.Div: "itruediv"}
 _BINARY = {
+    BinOpKind.POW: "pow",
     BinOpKind.ADD: "add",
     BinOpKind.SUB: "sub",
     BinOpKind.MULT: "mul",
@@ -83,6 +87,126 @@ class _ObjectsMixin:
             out.append(self._coerce_assign(value, types[name], raw))
         return tuple(out)
 
+    def _owner_type(self, place: ast.expr, cur_init: set[str]) -> PyrsType | None:
+        """Type of the object whose item or attribute is being stored, None aside."""
+        ty = self._declared_type(place)
+        if ty is None and not isinstance(place, ast.Name):
+            ty = self._lower_expr(place, cur_init).ty
+        return ty.inner if isinstance(ty, OptionalType) else ty
+
+    def _stored_by_method(
+        self, target: ast.expr, value: ast.expr | None, cur_init: set[str]
+    ) -> Expr | None:
+        """`obj[i] = v`, `del obj[i]` or `obj.prop = v` where the class defines what that does."""
+        if not isinstance(target, (ast.Subscript, ast.Attribute)):
+            return None
+        owner = self._owner_type(target.value, cur_init)
+        args = [] if value is None else [value]
+        if isinstance(target, ast.Attribute):
+            name = SETTER_PREFIX + target.attr
+        else:
+            name = "__setitem__" if value is not None else "__delitem__"
+            args.insert(0, target.slice)
+        if owner is None or self._special_method(owner, name) is None:
+            return None
+        func = ast.Attribute(value=target.value, attr=name, ctx=ast.Load())
+        call = ast.Call(func=func, args=args, keywords=[])
+        ast.fix_missing_locations(ast.copy_location(call, target))
+        return self._lower_method_call(call, cur_init)
+
+    def _changed_by_method(self, node: ast.AugAssign, cur_init: set[str]) -> list[ast.stmt] | None:
+        """`obj += v`, `obj[i] += v` or `obj.prop += v` spelled out for a class of the module."""
+        target, load = node.target, copy.deepcopy(node.target)
+        load.ctx = ast.Load()
+        if isinstance(target, ast.Name):
+            ty = self.var_types.get(target.id)
+            if not isinstance(ty, ClassType):
+                return None
+            symbol = _AUGMENTED.get(type(node.op))
+            own = self._special_method(ty, f"__{symbol}__") if symbol else None
+            if own is not None:
+                if not own.returns_self:
+                    raise self._err(node, f"__{symbol}__ must return self in py-rs")
+                func = ast.Attribute(value=load, attr=own.name, ctx=ast.Load())
+                call = ast.Call(func=func, args=[node.value], keywords=[])
+                out: ast.stmt = ast.Expr(value=call)
+                return [ast.fix_missing_locations(ast.copy_location(out, node))]
+        else:
+            owner = self._owner_type(target.value, cur_init)
+            name = "__setitem__"
+            if isinstance(target, ast.Attribute):
+                name = SETTER_PREFIX + target.attr
+            if owner is None or self._special_method(owner, name) is None:
+                return None
+        value = ast.BinOp(left=load, op=node.op, right=node.value)
+        out = ast.Assign(targets=[target], value=value)
+        return [ast.fix_missing_locations(ast.copy_location(out, node))]
+
+    def _with_block(self, node: ast.With, cur_init: set[str]) -> list[ast.stmt]:
+        """`with obj as x:` for a class that defines `__enter__` and `__exit__`."""
+        item = node.items[0]
+        ty = self._lower_expr(item.context_expr, cur_init).ty
+        enter, leave = (self._special_method(ty, n) for n in ("__enter__", "__exit__"))
+        if enter is None or leave is None:
+            raise self._err(item.context_expr, f"'with' is not supported for '{ty}'")
+        self._withs += 1
+        target = item.optional_vars
+        manager: ast.expr = ast.Name(f"__pyrs_with_{self._withs}", ast.Load())
+        begin: list[ast.stmt] = [
+            ast.Assign(
+                targets=[ast.Name(f"__pyrs_with_{self._withs}", ast.Store())],
+                value=item.context_expr,
+            )
+        ]
+        if enter.returns_self and target is not None:
+            # Both names are one object, so use only one.
+            if not isinstance(target, ast.Name) or any(
+                isinstance(n, ast.Name) and n.id == target.id and not isinstance(n.ctx, ast.Load)
+                for s in node.body
+                for n in ast.walk(s)
+            ):
+                raise self._err(target, "The target of 'with' must keep its value in py-rs")
+            begin = [ast.Assign(targets=[target], value=item.context_expr)]
+            manager, target = ast.Name(target.id, ast.Load()), None
+        elif isinstance(item.context_expr, ast.Name) and not any(
+            isinstance(n, ast.Name)
+            and n.id == item.context_expr.id
+            and not isinstance(n.ctx, ast.Load)
+            for s in node.body
+            for n in ast.walk(s)
+        ):
+            begin, manager = [], item.context_expr
+
+        def call(method: str) -> ast.Call:
+            func = ast.Attribute(value=copy.deepcopy(manager), attr=method, ctx=ast.Load())
+            return ast.Call(func=func, args=[], keywords=[])
+
+        entered: ast.stmt = ast.Expr(value=call("__enter__"))
+        if target is not None:
+            entered = ast.Assign(targets=[target], value=call("__enter__"))
+        out: list[ast.stmt] = [
+            *begin,
+            entered,
+            ast.Try(body=node.body, handlers=[], orelse=[], finalbody=[ast.Expr(call("__exit__"))]),
+        ]
+        return [ast.fix_missing_locations(ast.copy_location(s, node)) for s in out]
+
+    def _called_object(self, node: ast.Call, cur_init: set[str]) -> Expr | None:
+        """`obj(x)` for an instance whose class defines `__call__`."""
+        func = node.func
+        if isinstance(func, ast.Name):
+            ty = self.var_types.get(func.id)
+        elif isinstance(func, (ast.Subscript, ast.Call)):
+            ty = self._lower_expr(func, cur_init).ty
+        else:
+            return None
+        if ty is None or self._special_method(ty, "__call__") is None:
+            return None
+        method = ast.Attribute(value=func, attr="__call__", ctx=ast.Load())
+        call = ast.Call(func=method, args=node.args, keywords=node.keywords)
+        ast.fix_missing_locations(ast.copy_location(call, node))
+        return self._lower_method_call(call, cur_init)
+
     def _special_method(self, ty: PyrsType, name: str) -> MethodSig | None:
         if not isinstance(ty, ClassType):
             return None
@@ -119,6 +243,12 @@ class _ObjectsMixin:
                 node, f"Operator '{op.value}' is not defined for '{left.ty}' and '{right.ty}'"
             )
         return None
+
+    def _matmul(self, node: ast.BinOp, cur_init: set[str]) -> Expr:
+        left, right = self._lower_expr(node.left, cur_init), self._lower_expr(node.right, cur_init)
+        if self._special_method(left.ty, "__matmul__") is not None:
+            return self._call_special(left, "__matmul__", ((right, node.right),), node)
+        return self._call_special(right, "__rmatmul__", ((left, node.left),), node)
 
     def _class_compare(
         self, op: CmpOpKind, left: Expr, right: Expr, node: ast.Compare

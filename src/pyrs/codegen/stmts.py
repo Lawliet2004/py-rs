@@ -54,8 +54,10 @@ from pyrs.ir import (
     TupleUnpackStmt,
     Type,
     UnionType,
+    UnwrapOptExpr,
     VarExpr,
     WhileStmt,
+    place_root,
     walk,
 )
 
@@ -103,6 +105,25 @@ class _StmtsMixin:
             return f"{_rust_ident(ty.name)} {{ {fields} }}"
         return "Default::default()"
 
+    def _emit_taken(self, stmt: AssignStmt, *, checked: bool) -> str | None:
+        """`node = node.next`: move the field out, since the rest of `node` is dropped anyway."""
+        place = stmt.value
+        wanted = place if isinstance(place, UnwrapOptExpr) else None
+        if wanted is not None:
+            place = wanted.value
+        if (
+            stmt.is_declaration
+            or not isinstance(place, FieldAccessExpr)
+            or not isinstance(place.ty, OptionalType)
+            or place_root(place) != stmt.target
+            or self._cur_param_modes.get(stmt.target) in (ParamMode.BORROW, ParamMode.BORROW_MUT)
+        ):
+            return None
+        taken = f"({self._emit_place_mut(place, checked=checked)}).take()"
+        if wanted is None:
+            return taken
+        return self._prop(f"{taken}.ok_or_else(|| {self._none_error(wanted)})")
+
     def _emit_stmt(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
         pad = " " * indent
 
@@ -114,7 +135,18 @@ class _StmtsMixin:
                 return [allow, f"{decl} = {self._placeholder(stmt.ty)};"]
             return [f"{decl};"]
 
+        if isinstance(stmt, AssignStmt) and stmt.target in self._cursors:
+            ref = _strip_outer_parens(self._emit_ref_expr(stmt.value, checked=checked))
+            ident = _rust_ident(stmt.target)
+            if stmt.is_declaration:
+                mut_kw = "mut " if stmt.is_mut else ""
+                return [f"{pad}let {mut_kw}{ident}: &{stmt.target_ty.rust_type()} = {ref};"]
+            return [f"{pad}{ident} = {ref};"]
+
         if isinstance(stmt, AssignStmt):
+            taken = self._emit_taken(stmt, checked=checked)
+            if taken is not None:
+                return [f"{pad}{_rust_ident(stmt.target)} = {taken};"]
             val_code = self._emit_expr(stmt.value, checked=checked)
             if not isinstance(stmt.value, TupleLitExpr):
                 val_code = _strip_outer_parens(val_code)
@@ -141,7 +173,7 @@ class _StmtsMixin:
                 return [f"{pad}{ident}.{fname} {stmt.value.op.value}= {rhs};"]
             val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             if stmt.is_boxed:
-                return [f"{pad}{ident}.{fname} = ({val_code}).map(Box::new);"]
+                return [f"{pad}{ident}.{fname} = {self._boxed(stmt.field_ty)}::new({val_code});"]
             return [f"{pad}{ident}.{fname} = {val_code};"]
 
         if isinstance(stmt, IndexFieldAssignStmt):
@@ -175,7 +207,7 @@ class _StmtsMixin:
                 return [
                     f"{pad}let {tmp_val} = {val_code};",
                     *([f"{pad}{pre_idx.strip()}"] if pre_idx else []),
-                    f"{pad}({elem_ref}).{fname} = ({tmp_val}).map(Box::new);",
+                    f"{pad}({elem_ref}).{fname} = {self._boxed(stmt.field_ty)}::new({tmp_val});",
                 ]
             return [
                 f"{pad}let {tmp_val} = {val_code};",
@@ -201,7 +233,11 @@ class _StmtsMixin:
             lines = [f"{pad}let {tmp_val}: {val_ty} = {val_code};"]
             if isinstance(stmt.place, FieldAccessExpr):
                 owner = self._emit_place_mut(stmt.place.receiver, checked=checked)
-                stored = f"{tmp_val}.map(Box::new)" if stmt.place.is_boxed else tmp_val
+                stored = (
+                    f"{self._boxed(stmt.place.ty)}::new({tmp_val})"
+                    if stmt.place.is_boxed
+                    else tmp_val
+                )
                 return [
                     *lines,
                     f"{pad}({owner}).{_rust_ident(stmt.place.field_name)} = {stored};",

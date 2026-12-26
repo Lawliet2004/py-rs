@@ -73,5 +73,5 @@ def test_self_referential_dataclass_boxes_field():
         next: "Node | None" = None
     """
     rs = transpile_source(src, module_name="m3_node")
-    assert "pub next: Option<Box<Node>>," in rs
+    assert "pub next: Link<Node>," in rs
     assert '#[pyclass(name = "Node", eq, from_py_object)]' in rs

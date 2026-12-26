@@ -6,6 +6,7 @@ import ast
 from dataclasses import replace
 
 from pyrs.frontend.fstring import format_spec_error
+from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     BINOP_MAP,
     CMPOP_MAP,
@@ -35,6 +36,7 @@ from pyrs.ir import (
     FStringPart,
     IfExpExpr,
     IndexExpr,
+    IsInstanceExpr,
     ListCompExpr,
     ListLitExpr,
     ListType,
@@ -69,6 +71,9 @@ from pyrs.ir import (
 def _list_or_none(ty: PyrsType | None) -> PyrsType | None:
     """Operand type hint, useful only for empty container literals such as `xs + []`."""
     return ty if isinstance(ty, (ListType, DictType, SetType)) and not has_unknown(ty) else None
+
+
+_TRUE = ConstExpr(True, Type.BOOL)
 
 
 class _ExprsMixin:
@@ -132,9 +137,20 @@ class _ExprsMixin:
         values: list[Expr] = []
         for v in node.values:
             values.append(self._lower_bool_condition(v, cur_init))
-            when_true, when_false = self._none_facts(v)
-            self._narrow_non_none(when_true if is_and else when_false)
+            if values[-1] == ConstExpr(not is_and, Type.BOOL):
+                break  # what follows never runs, and may not even make sense
+            when_true, when_false = self._facts(v)
+            self._learn(when_true if is_and else when_false)
         self.narrowed = saved
+        if any(isinstance(v, ConstExpr) for v in values):
+            decides = ConstExpr(not is_and, Type.BOOL)  # `False and …`, `True or …`
+            if values[0] == decides:
+                return decides
+            values = [v for v in values if v != ConstExpr(is_and, Type.BOOL)] or [
+                ConstExpr(is_and, Type.BOOL)
+            ]
+            if len(values) == 1:
+                return values[0]
         op = BoolOpKind.AND if is_and else BoolOpKind.OR
         return BoolOpExpr(op=op, values=tuple(values), ty=Type.BOOL)
 
@@ -155,8 +171,8 @@ class _ExprsMixin:
             ):
                 inner_expected = values[0].ty.inner
             values.append(self._lower_expr(v, cur_init, expected_ty=inner_expected))
-            when_true, when_false = self._none_facts(v)
-            self._narrow_non_none(when_true if is_and else when_false)
+            when_true, when_false = self._facts(v)
+            self._learn(when_true if is_and else when_false)
         self.narrowed = saved
         if all(v.ty == Type.BOOL for v in values):
             op = BoolOpKind.AND if is_and else BoolOpKind.OR
@@ -229,6 +245,17 @@ class _ExprsMixin:
             return CallExpr("int", (expr,), Type.INT, is_builtin=True)
         return expr
 
+    def _as_narrowed(self, place: Expr, key: str | None) -> Expr:
+        """Read a variable or field as the type it is known to have at this point."""
+        found = None if key is None else self.narrowed.get(key)
+        if found is None:
+            return place
+        if isinstance(place.ty, OptionalType) and not isinstance(found, OptionalType):
+            place = UnwrapOptExpr(value=place, ty=place.ty.inner)
+        if isinstance(place.ty, UnionType) and found in place.ty.variants:
+            return UnionUnwrapExpr(value=place, variant_name=place.ty.variant_name(found), ty=found)
+        return place
+
     def _lower_expr(
         self,
         node: ast.expr,
@@ -236,6 +263,10 @@ class _ExprsMixin:
         *,
         expected_ty: PyrsType | None = None,
     ) -> Expr:
+        if isinstance(expected_ty, OptionalType) and not isinstance(
+            node, (ast.IfExp, ast.BoolOp, ast.Constant)
+        ):
+            expected_ty = expected_ty.inner
         if isinstance(node, ast.Constant):
             val = node.value
             if isinstance(val, bool):
@@ -260,28 +291,7 @@ class _ExprsMixin:
             name = node.id
             if name in cur_init and name in self.var_types:
                 base_ty = self.var_types[name]
-                raw_var: Expr = VarExpr(name=name, ty=base_ty, lineno=node.lineno)
-                if name in self.narrowed:
-                    target_n = self.narrowed[name]
-                    if isinstance(base_ty, OptionalType):
-                        unwrapped: Expr = UnwrapOptExpr(value=raw_var, ty=base_ty.inner)
-                        if (
-                            isinstance(base_ty.inner, UnionType)
-                            and target_n in base_ty.inner.variants
-                        ):
-                            return UnionUnwrapExpr(
-                                value=unwrapped,
-                                variant_name=base_ty.inner.variant_name(target_n),
-                                ty=target_n,
-                            )
-                        return unwrapped
-                    if isinstance(base_ty, UnionType) and target_n in base_ty.variants:
-                        return UnionUnwrapExpr(
-                            value=raw_var,
-                            variant_name=base_ty.variant_name(target_n),
-                            ty=target_n,
-                        )
-                return raw_var
+                return self._as_narrowed(VarExpr(name=name, ty=base_ty, lineno=node.lineno), name)
             if name in self.var_types:
                 raise self._err(
                     node,
@@ -322,6 +332,8 @@ class _ExprsMixin:
             if const is not None:
                 return const
             recv = self._lower_expr(node.value, cur_init)
+            if isinstance(recv.ty, OptionalType):
+                recv = UnwrapOptExpr(value=recv, ty=recv.ty.inner, attr=node.attr)
             if isinstance(recv.ty, ArrayType):
                 self.uses_numpy = True
                 if node.attr == "shape":
@@ -336,15 +348,23 @@ class _ExprsMixin:
                 )
             if isinstance(recv.ty, ClassType) and recv.ty.name in self.module_classes:
                 cls_meta = self.module_classes[recv.ty.name]
+                if node.attr.startswith("__match_arg_"):
+                    at = int(node.attr.removeprefix("__match_arg_"))
+                    if not cls_meta.shows_fields or at >= len(cls_meta.fields):
+                        raise self._err(node, f"'{cls_meta.name}' takes no such positional pattern")
+                    node = ast.copy_location(
+                        ast.Attribute(node.value, cls_meta.fields[at].name, node.ctx), node
+                    )
                 fld = cls_meta.field_by_name(node.attr)
                 if fld is not None:
-                    return FieldAccessExpr(
+                    field = FieldAccessExpr(
                         receiver=recv,
                         field_name=fld.name,
                         ty=fld.ty,
                         is_boxed=fld.is_boxed,
                         is_property=False,
                     )
+                    return self._as_narrowed(field, place_key(node))
                 msig = cls_meta.methods.get(node.attr)
                 if msig is not None and msig.kind == "property":
                     return FieldAccessExpr(
@@ -506,8 +526,9 @@ class _ExprsMixin:
             if op == UnaryOpKind.NOT:
                 cond = self._lower_bool_condition(node.operand, cur_init)
                 return UnaryOpExpr(op=op, operand=cond, ty=Type.BOOL)
-            if op == UnaryOpKind.NEG and isinstance(operand.ty, ClassType):
-                return self._call_special(operand, "__neg__", (), node)
+            if isinstance(operand.ty, ClassType):
+                name = {UnaryOpKind.NEG: "neg", UnaryOpKind.POS: "pos"}.get(op, "invert")
+                return self._call_special(operand, f"__{name}__", (), node)
             if op in (UnaryOpKind.NEG, UnaryOpKind.POS):
                 if not operand.ty.is_numeric:
                     raise self._err(
@@ -522,6 +543,8 @@ class _ExprsMixin:
 
         if isinstance(node, ast.BinOp):
             op_type = type(node.op)
+            if op_type is ast.MatMult:
+                return self._matmul(node, cur_init)
             if op_type not in BINOP_MAP:
                 raise self._err(node, f"Unsupported binary operator '{op_type.__name__}'")
             op = BINOP_MAP[op_type]
@@ -601,6 +624,10 @@ class _ExprsMixin:
                     special = self._class_compare(cmp_op, left, comp, node)
                     if special is not None:
                         return special
+                    if cmp_op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ) and prev_ty != comp.ty:
+                        mixed = self._mixed_equality(cmp_op, left, comp, node)
+                        if mixed is not None:
+                            return mixed
                 if Type.BOOL in (prev_ty, comp.ty) and prev_ty != comp.ty:
                     if prev_ty == Type.BOOL and comp.ty.is_numeric and not ops:
                         left, prev_ty = self._as_int(left), Type.INT
@@ -618,12 +645,12 @@ class _ExprsMixin:
 
         if isinstance(node, ast.IfExp):
             test = self._lower_bool_condition(node.test, cur_init)
-            when_true, when_false = self._none_facts(node.test)
+            when_true, when_false = self._facts(node.test)
             saved = dict(self.narrowed)
-            self._narrow_non_none(when_true)
+            self._learn(when_true)
             body = self._lower_expr(node.body, cur_init, expected_ty=expected_ty)
             self.narrowed = dict(saved)
-            self._narrow_non_none(when_false)
+            self._learn(when_false)
             orelse = self._lower_expr(node.orelse, cur_init, expected_ty=expected_ty)
             self.narrowed = saved
             if expected_ty is not None and body.ty != orelse.ty and expected_ty != Type.VOID:
@@ -1004,6 +1031,8 @@ class _ExprsMixin:
                     value=val, variant_name=target_ty.variant_name(val.ty), ty=target_ty
                 )
         if isinstance(target_ty, OptionalType):
+            if isinstance(val, UnwrapOptExpr) and val.value.ty == target_ty:
+                return val.value
             if val.ty == Type.VOID:
                 return NoneExpr(ty=target_ty)
             if val.ty == target_ty.inner:
@@ -1075,6 +1104,74 @@ class _ExprsMixin:
         if left == Type.FLOAT or right == Type.FLOAT:
             return Type.FLOAT
         return Type.INT
+
+    def _mixed_equality(
+        self, op: CmpOpKind, left: Expr, right: Expr, node: ast.Compare
+    ) -> Expr | None:
+        """`==` where a side may be None or one of several types; None if neither is."""
+        if not any(isinstance(e.ty, (OptionalType, UnionType)) for e in (left, right)):
+            return None
+        if left.ty == right.ty:
+            return None
+        for a, b in ((left, right), (right, left)):
+            if isinstance(a.ty, OptionalType) and a.ty.inner == b.ty:
+                self._require_equality(b.ty, node)
+                b = SomeExpr(value=b, ty=a.ty)
+                return CompareExpr(left=a, ops=(op,), comparators=(b,), ty=Type.BOOL)
+        for side in (left, right):
+            simple = isinstance(side, (ConstExpr, ConstRefExpr)) or place_root(side) is not None
+            if not simple:
+                raise self._err(
+                    node,
+                    f"Cannot compare '{left.ty}' and '{right.ty}' with '{op.value}'",
+                    hint="Store the value in a variable first",
+                )
+        options: list[Expr] = []
+        for tests_a, a in self._possible(left):
+            for tests_b, b in self._possible(right):
+                same = self._same_value(a, b, node)
+                if same is not None:
+                    parts = (*tests_a, *tests_b, *((same,) if same != _TRUE else ()))
+                    options.append(BoolOpExpr(BoolOpKind.AND, parts, Type.BOOL) if parts else _TRUE)
+        equal: Expr = BoolOpExpr(BoolOpKind.OR, tuple(options), Type.BOOL)
+        if len(options) < 2:
+            equal = options[0] if options else ConstExpr(False, Type.BOOL)
+        if op == CmpOpKind.EQ:
+            return equal
+        return UnaryOpExpr(op=UnaryOpKind.NOT, operand=equal, ty=Type.BOOL)
+
+    def _possible(self, value: Expr) -> list[tuple[tuple[Expr, ...], Expr]]:
+        """(conditions, value) for every type that `value` may have when it runs."""
+        none = ConstExpr(None, Type.VOID)
+        if isinstance(value.ty, OptionalType):
+            inner = UnwrapOptExpr(value=value, ty=value.ty.inner)
+            there = CompareExpr(value, (CmpOpKind.IS_NOT,), (none,), Type.BOOL)
+            missing = CompareExpr(value, (CmpOpKind.IS,), (none,), Type.BOOL)
+            return [
+                ((missing,), none),
+                *(((there, *tests), v) for tests, v in self._possible(inner)),
+            ]
+        if isinstance(value.ty, UnionType):
+            return [
+                (
+                    (IsInstanceExpr(value=value, target_tys=(t,), ty=Type.BOOL),),
+                    UnionUnwrapExpr(value=value, variant_name=value.ty.variant_name(t), ty=t),
+                )
+                for t in value.ty.variants
+            ]
+        return [((), value)]
+
+    def _same_value(self, a: Expr, b: Expr, node: ast.Compare) -> Expr | None:
+        """`a == b` for two values of known type, or None if they are never equal."""
+        if a.ty == b.ty == Type.VOID:
+            return _TRUE
+        number = (Type.INT, Type.FLOAT, Type.BOOL)
+        if a.ty != b.ty:
+            if a.ty not in number or b.ty not in number:
+                return None
+            a, b = self._as_int(a), self._as_int(b)
+        self._require_equality(a.ty, node)
+        return CompareExpr(left=a, ops=(CmpOpKind.EQ,), comparators=(b,), ty=Type.BOOL)
 
     def _check_cmp_types(
         self, op: CmpOpKind, left: PyrsType, right: PyrsType, node: ast.AST

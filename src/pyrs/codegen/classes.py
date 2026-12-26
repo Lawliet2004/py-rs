@@ -5,6 +5,7 @@ from __future__ import annotations
 from pyrs.codegen.helpers import (
     _rust_ident,
 )
+from pyrs.frontend.classes import SETTER_PREFIX
 from pyrs.ir import (
     ArrayType,
     ClassIR,
@@ -16,9 +17,7 @@ from pyrs.ir import (
     OptionalType,
     ParamMode,
     PyrsType,
-    ReturnStmt,
     Type,
-    UnionType,
     element_types,
     py_class_ident,
     walk,
@@ -26,11 +25,16 @@ from pyrs.ir import (
 
 
 def _opaque_repr(ty: PyrsType) -> bool:
-    if isinstance(ty, (UnionType, ArrayType)):
+    if isinstance(ty, ArrayType):
         return True
     return any(_opaque_repr(t) for t in element_types(ty))
 
 
+# Methods that Python code does not see: it has its own way of calling them, which differs.
+_COMPILED_ONLY = frozenset(
+    "__eq__ __iter__ __enter__ __exit__ __iadd__ __isub__ __imul__ __itruediv__ __pow__ "
+    "__rpow__".split()
+)
 _ORDER_METHODS = frozenset({"__lt__", "__le__", "__gt__", "__ge__"})
 
 
@@ -55,8 +59,8 @@ class _ClassesMixin:
         for fld in cls.fields:
             fname = _rust_ident(fld.name)
             if fld.is_boxed:
-                assert isinstance(fld.ty, OptionalType)
-                rty = f"Option<Box<{fld.ty.inner.rust_type()}>>"
+                inner = fld.ty.inner if isinstance(fld.ty, OptionalType) else fld.ty
+                rty = f"{self._boxed(fld.ty)}<{inner.rust_type()}>"
             else:
                 rty = fld.ty.rust_type()
             lines.append(f"        pub {fname}: {rty},")
@@ -66,7 +70,7 @@ class _ClassesMixin:
             lines.append("")
             lines.append(f"    impl {cname} {{")
             for m in cls.methods:
-                lines.append(self._emit_core_method(cls, m))
+                lines.append(self._emit_core_method(m))
             lines.append("    }")
         if own_eq:
             lines += [
@@ -79,6 +83,10 @@ class _ClassesMixin:
             ]
         lines += self._emit_core_repr(cls)
         return "\n".join(lines)
+
+    def _boxed(self, ty: PyrsType) -> str:
+        """Runtime type of a field that contains its own class."""
+        return self._use_helper("Link" if isinstance(ty, OptionalType) else "Boxed")
 
     def _is_comparable(self, cls: ClassIR) -> bool:
         """Whether `==` on instances compares values; other classes get no `PartialEq`."""
@@ -173,38 +181,41 @@ class _ClassesMixin:
             ]
         return lines
 
-    def _emit_core_method(self, cls: ClassIR, m: MethodIR) -> str:
-        self._cur_param_modes = {p.name: p.mode for p in m.params}
-        self._clones = m.clones
-        self._start_body(m.body)
-        param_parts: list[str] = []
-        if m.kind in ("instance", "property"):
-            self._cur_param_modes["self"] = ParamMode.BORROW_MUT if m.self_mut else ParamMode.BORROW
-            param_parts.append("&mut self" if m.self_mut else "&self")
-        for p in m.params:
+    def _emit_core_method(self, m: MethodIR) -> str:
+        """The entry through which Python and the trait implementations call a method."""
+        fn = self._func_map[m.function]
+        params: list[str] = []
+        args: list[str] = []
+        for p in fn.params:
+            if p.name == "self":
+                params.append("&mut self" if p.mode == ParamMode.BORROW_MUT else "&self")
+                args.append("self.clone()" if p.mode == ParamMode.OWNED else "self")
+                continue
             ident = _rust_ident(p.name)
-            rty = p.ty.rust_type()
-            mut_kw = "mut " if p.is_mut else ""
-            param_parts.append(f"{mut_kw}{ident}: {rty}")
-        params_sig = ", ".join(param_parts)
-        ret_rust = m.return_ty.rust_type()
-        mname = _rust_ident(m.name)
-        body_lines: list[str] = []
-        for idx, stmt in enumerate(m.body):
-            is_tail = idx == len(m.body) - 1 and isinstance(stmt, ReturnStmt)
-            if is_tail:
-                assert isinstance(stmt, ReturnStmt)
-                body_lines.extend(
-                    self._emit_tail_return(stmt, indent=12, checked=m.checked_overflow)
-                )
+            changes = p.mode == ParamMode.BORROW_MUT
+            params.append(f"{'mut ' if changes else ''}{ident}: {p.ty.rust_type()}")
+            if isinstance(p.ty, ArrayType):
+                views = {ParamMode.BORROW: ".view()", ParamMode.BORROW_MUT: ".view_mut()"}
+                args.append(ident + views.get(p.mode, ""))
             else:
-                body_lines.extend(self._emit_stmt(stmt, indent=12, checked=m.checked_overflow))
-        if m.return_ty == Type.VOID and (not m.body or not isinstance(m.body[-1], ReturnStmt)):
-            body_lines.append("            Ok(())")
-        header = f"        pub fn {mname}({params_sig}) -> Result<{ret_rust}, CoreError> {{"
-        if not body_lines:
-            return f"{header}\n            Ok(())\n        }}"
-        return f"{header}\n" + "\n".join(body_lines) + "\n        }"
+                refs = {ParamMode.BORROW: "&", ParamMode.BORROW_MUT: "&mut "}
+                args.append(refs.get(p.mode, "") + ident)
+        return (
+            f"        pub fn {_rust_ident(m.name)}({', '.join(params)}) "
+            f"-> Result<{m.return_ty.rust_type()}, CoreError> {{\n"
+            f"            {_rust_ident(fn.name)}({', '.join(args)})\n"
+            "        }"
+        )
+
+    def _changed_arguments(self, m: MethodIR, title: str) -> list[str]:
+        """Refuse calls from Python whose argument would have to change in place."""
+        return [
+            "            return Err(PyTypeError::new_err("
+            f"\"{title}() changes its argument '{p.name}' in place, which only works when "
+            'compiled code calls it"));'
+            for p in self._func_map[m.function].params
+            if p.name != "self" and p.mode == ParamMode.BORROW_MUT
+        ][:1]
 
     def _emit_core_repr(self, cls: ClassIR) -> list[str]:
         """`impl PyRepr`, so that a dataclass prints like CPython's even inside containers."""
@@ -212,11 +223,11 @@ class _ClassesMixin:
         parts: list[str] = []
         for fld in cls.fields:
             value = f"self.{_rust_ident(fld.name)}"
-            if fld.is_boxed:
-                value += ".as_deref().cloned()"
             shown = (
                 f'format!("{{:?}}", {value})' if _opaque_repr(fld.ty) else f"({value}).py_repr()"
             )
+            if fld.is_boxed:
+                shown = f"{self._use_helper('py_boxed_repr')}(&*{value})"
             parts.append(f'format!("{fld.name}={{}}", {shown})')
         if any(m.name == "__repr__" for m in cls.methods):
             body = "self.__repr__().unwrap_or_default()"
@@ -308,7 +319,7 @@ class _ClassesMixin:
                 val_core = self._py_to_core(fld.ty, fname)
 
             if fld.is_boxed:
-                field_inits.append(f"{fname}: ({val_core}).map(Box::new)")
+                field_inits.append(f"{fname}: core_impl::{self._boxed(fld.ty)}::new({val_core})")
             elif val_core == fname:
                 field_inits.append(fname)
             else:
@@ -339,7 +350,7 @@ class _ClassesMixin:
             fname = _rust_ident(fld.name)
             py_ty = self._py_rust_type(fld.ty)
             if fld.is_boxed:
-                core_val = f"self.inner.{fname}.as_deref().cloned()"
+                core_val = f"(*self.inner.{fname}).clone()"
             elif fld.ty.is_copy:
                 core_val = f"self.inner.{fname}"
             else:
@@ -351,7 +362,9 @@ class _ClassesMixin:
             lines.append("        }")
             if not cls.frozen:
                 conv_in = self._py_to_core(fld.ty, "value")
-                assign_val = f"({conv_in}).map(Box::new)" if fld.is_boxed else conv_in
+                assign_val = (
+                    f"core_impl::{self._boxed(fld.ty)}::new({conv_in})" if fld.is_boxed else conv_in
+                )
                 lines.append(f"        #[setter({fld.name})]")
                 lines.append(f"        fn set_{fld.name}(&mut self, value: {py_ty}) {{")
                 lines.append(f"            self.inner.{fname} = {assign_val};")
@@ -368,7 +381,20 @@ class _ClassesMixin:
         for m in cls.methods:
             mname = _rust_ident(m.name)
             ret_rust = self._py_rust_type(m.return_ty)
-            if m.name == "__eq__":
+            if m.name in _COMPILED_ONLY:
+                continue
+            if m.name.startswith(SETTER_PREFIX):
+                field = m.name.removeprefix(SETTER_PREFIX)
+                value = m.params[0]
+                core = self._py_to_core(value.ty, "value")
+                lines += [
+                    f"        #[setter({field})]",
+                    f"        fn set_{field}(&mut self, __py: Python<'_>, "
+                    f"value: {self._py_rust_type(value.ty)}) -> PyResult<()> {{",
+                    f"            let value = {core};",
+                    f"            __py.detach(|| self.inner.{mname}(value)).map_err(map_err)",
+                    "        }",
+                ]
                 continue
             if m.name == "__len__":
                 lines.append("        fn __len__(&self) -> PyResult<usize> {")
@@ -399,6 +425,9 @@ class _ClassesMixin:
                 )
                 c_args = ", ".join(self._py_to_core(p.ty, _rust_ident(p.name)) for p in m.params)
                 lines.append(f"        fn {mname}({p_sig}) -> PyResult<{ret_rust}> {{")
+                if refuses := self._changed_arguments(m, f"{cls.name}.{m.name}"):
+                    lines += [*refuses, "        }"]
+                    continue
                 call = f"__py.detach(|| core_impl::{cname}::{mname}({c_args})).map_err(map_err)"
                 if self._contains_class(m.return_ty):
                     wrapped = self._core_to_py(m.return_ty, "__res")
@@ -415,6 +444,9 @@ class _ClassesMixin:
                 ]
                 c_args = ", ".join(self._py_to_core(p.ty, _rust_ident(p.name)) for p in m.params)
                 lines.append(f"        fn {mname}({', '.join(p_list)}) -> PyResult<{ret_rust}> {{")
+                if refuses := self._changed_arguments(m, f"{cls.name}.{m.name}"):
+                    lines += [*refuses, "        }"]
+                    continue
                 call = f"__py.detach(|| self.inner.{mname}({c_args})).map_err(map_err)"
                 if self._contains_class(m.return_ty):
                     wrapped = self._core_to_py(m.return_ty, "__res")

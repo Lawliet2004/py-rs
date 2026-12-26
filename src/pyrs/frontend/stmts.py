@@ -49,13 +49,13 @@ from pyrs.ir import (
     RaiseStmt,
     ReturnStmt,
     SetType,
-    SomeExpr,
     Stmt,
     TryStmt,
     TupleType,
     TupleUnpackStmt,
     Type,
     UnionType,
+    UnwrapOptExpr,
     VarExpr,
     WhileStmt,
     find_mutations,
@@ -128,6 +128,28 @@ class _StmtsMixin:
             if def_returns:
                 continue
 
+            if isinstance(node, ast.With):
+                expanded = self._with_block(node, cur_init)
+                with_stmts, cur_init, with_returns = self._lower_block(
+                    expanded,
+                    init_vars=cur_init,
+                    declared_in_scope=cur_declared,
+                    in_nested_branch=in_nested_branch,
+                )
+                stmts.extend(with_stmts)
+                cur_declared |= self._declared_by(with_stmts)
+                def_returns |= with_returns
+                continue
+            if isinstance(node, ast.AugAssign):
+                spelled = self._changed_by_method(node, cur_init)
+                if spelled is not None:
+                    node = spelled[0]
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                stored = self._stored_by_method(node.targets[0], node.value, cur_init)
+                if stored is not None:
+                    stmts.append(ExprStmt(stored))
+                    self._learn_assigned(node)
+                    continue
             if isinstance(node, ast.Assign) and len(node.targets) > 1:
                 if not all(isinstance(t, ast.Name) for t in node.targets):
                     raise self._err(
@@ -192,7 +214,7 @@ class _StmtsMixin:
                 if while_stmt.test == ConstExpr(True, Type.BOOL) and not has_own_break(node.body):
                     def_returns = True
             elif isinstance(node, ast.For):
-                self._forget_narrowing(node.body)
+                self._forget_narrowing([node])
                 kept = dict(self.narrowed)
                 for_stmt = self._lower_for(node, cur_init, cur_declared)
                 self.narrowed = kept
@@ -213,7 +235,7 @@ class _StmtsMixin:
                 def_returns = True
             elif isinstance(node, ast.Assert):
                 test = self._lower_bool_condition(node.test, cur_init)
-                self._narrow_non_none(self._none_facts(node.test)[0])
+                self._learn(self._facts(node.test)[0])
                 msg_ir = self._lower_expr(node.msg, cur_init) if node.msg is not None else None
                 if msg_ir is not None and msg_ir.ty != Type.STR:
                     msg_ir = CallExpr("str", (msg_ir,), Type.STR, is_builtin=True)
@@ -234,6 +256,10 @@ class _StmtsMixin:
                     def_returns = True
             elif isinstance(node, ast.Delete):
                 for tgt in node.targets:
+                    deleted = self._stored_by_method(tgt, None, cur_init)
+                    if deleted is not None:
+                        stmts.append(ExprStmt(deleted))
+                        continue
                     if isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Slice):
                         empty = ast.Assign(targets=[tgt], value=ast.List(elts=[], ctx=ast.Load()))
                         ast.fix_missing_locations(ast.copy_location(empty, tgt))
@@ -285,8 +311,23 @@ class _StmtsMixin:
                         "if/elif/else, while, for, return, break, continue"
                     ),
                 )
+            if not isinstance(node, (ast.If, ast.While, ast.For, ast.Try)):
+                self._learn_assigned(node)
 
         return stmts, cur_init, def_returns
+
+    @staticmethod
+    def _declared_by(stmts: list[Stmt]) -> set[str]:
+        """Variables that `stmts` declare in the scope they are placed in."""
+        names: set[str] = set()
+        for s in stmts:
+            if isinstance(s, DeclLocalStmt):
+                names.add(s.name)
+            elif isinstance(s, AssignStmt):
+                names.add(s.target)
+            elif isinstance(s, TupleUnpackStmt):
+                names.update(s.targets)
+        return names
 
     def _lower_assign(
         self,
@@ -357,6 +398,8 @@ class _StmtsMixin:
                     target_node.value, f"Variable '{var_name}' referenced before assignment"
                 )
             recv_ty = self.var_types[var_name]
+            if isinstance(recv_ty, (OptionalType, UnionType)):
+                return self._lower_place_assign(target_node, node, cur_init)
             if not isinstance(recv_ty, ClassType) or recv_ty.name not in self.module_classes:
                 raise self._err(target_node, f"Type '{recv_ty}' does not support field assignment")
             cls_meta = self.module_classes[recv_ty.name]
@@ -512,9 +555,10 @@ class _StmtsMixin:
             existing_ty = self.var_types[target]
             self._widen_to_float(target, val.ty)
             self._refine(target_node, val.ty)
+            known = not isinstance(val.ty, OptionalType) and val.ty != Type.VOID
             val = self._coerce_assign(val, existing_ty, node)
             if isinstance(existing_ty, OptionalType):
-                if isinstance(val, SomeExpr):
+                if known:
                     self.narrowed[target] = existing_ty.inner
                 else:
                     self.narrowed.pop(target, None)
@@ -604,6 +648,8 @@ class _StmtsMixin:
         owner = self._lower_place(target.value, cur_init)
         place: IndexExpr | FieldAccessExpr
         if isinstance(target, ast.Attribute):
+            if isinstance(owner.ty, OptionalType):
+                owner = UnwrapOptExpr(value=owner, ty=owner.ty.inner, attr=target.attr)
             if not isinstance(owner.ty, ClassType):
                 raise self._err(target, f"Type '{owner.ty}' does not support field assignment")
             cls_meta = self.module_classes[owner.ty.name]
@@ -845,6 +891,15 @@ class _StmtsMixin:
                 field_ty=fld.ty,
                 is_boxed=fld.is_boxed,
             )
+        if isinstance(node.target, ast.Attribute) and (
+            isinstance(self._declared_type(node.target), OptionalType)
+            or isinstance(self._declared_type(node.target.value), (OptionalType, UnionType))
+        ):
+            now = ast.Attribute(value=node.target.value, attr=node.target.attr, ctx=ast.Load())
+            changed = ast.BinOp(left=now, op=node.op, right=node.value)
+            assign = ast.Assign(targets=[node.target], value=changed)
+            ast.fix_missing_locations(ast.copy_location(assign, node))
+            return self._lower_place_assign(node.target, assign, cur_init)
         if isinstance(node.target, ast.Attribute) and isinstance(node.target.value, ast.Name):
             var_name = node.target.value.id
             if var_name not in cur_init or var_name not in self.var_types:
@@ -928,23 +983,21 @@ class _StmtsMixin:
         in_nested_branch: bool,
     ) -> tuple[list[Stmt], set[str], bool]:
         test = self._lower_bool_condition(node.test, cur_init)
-        when_true, when_false = self._none_facts(node.test)
-        inst_narrow = self._extract_isinstance_narrowing(node.test)
+        self._forget_fields(node.test)
+        when_true, when_false = self._facts(node.test)
+        if isinstance(test, ConstExpr):  # only one branch can ever run
+            self._learn(when_true if test.value else when_false)
+            return self._lower_block(
+                node.body if test.value else node.orelse,
+                init_vars=cur_init,
+                declared_in_scope=cur_declared,
+                in_nested_branch=in_nested_branch,
+            )
         saved_narrow = dict(self.narrowed)
 
         # Narrow inside `if` body
         self.narrowed = dict(saved_narrow)
-        self._narrow_non_none(when_true)
-        if inst_narrow is not None:
-            vname, target_tys, is_pos = inst_narrow
-            cur_u = saved_narrow.get(vname, self.var_types[vname])
-            assert isinstance(cur_u, UnionType)
-            if is_pos and len(target_tys) == 1 and target_tys[0] in cur_u.variants:
-                self.narrowed[vname] = target_tys[0]
-            elif not is_pos:
-                rem = tuple(v for v in cur_u.variants if v not in target_tys)
-                if len(rem) == 1:
-                    self.narrowed[vname] = rem[0]
+        self._learn(when_true)
         body_stmts, body_init, body_returns = self._lower_block(
             node.body,
             init_vars=cur_init,
@@ -956,17 +1009,7 @@ class _StmtsMixin:
 
         # Narrow inside `else` body
         self.narrowed = dict(saved_narrow)
-        self._narrow_non_none(when_false)
-        if inst_narrow is not None:
-            vname, target_tys, is_pos = inst_narrow
-            cur_u = saved_narrow.get(vname, self.var_types[vname])
-            assert isinstance(cur_u, UnionType)
-            if is_pos:
-                rem = tuple(v for v in cur_u.variants if v not in target_tys)
-                if len(rem) == 1:
-                    self.narrowed[vname] = rem[0]
-            elif len(target_tys) == 1 and target_tys[0] in cur_u.variants:
-                self.narrowed[vname] = target_tys[0]
+        self._learn(when_false)
         else_stmts, else_init, else_returns = self._lower_block(
             node.orelse,
             init_vars=cur_init,
@@ -982,18 +1025,6 @@ class _StmtsMixin:
             self.narrowed = body_narrow
         else:
             self.narrowed = {k: v for k, v in body_narrow.items() if else_narrow.get(k) == v}
-        if inst_narrow is not None:
-            vname, target_tys, is_pos = inst_narrow
-            cur_u = saved_narrow.get(vname, self.var_types[vname])
-            assert isinstance(cur_u, UnionType)
-            if is_pos and body_returns and not else_returns:
-                rem = tuple(v for v in cur_u.variants if v not in target_tys)
-                if len(rem) == 1:
-                    self.narrowed[vname] = rem[0]
-            elif not is_pos and body_returns and not else_returns:
-                if len(target_tys) == 1 and target_tys[0] in cur_u.variants:
-                    self.narrowed[vname] = target_tys[0]
-
         if body_returns and else_returns:
             post_init = set(cur_init)
             both_return = True
@@ -1022,13 +1053,13 @@ class _StmtsMixin:
         cur_init: set[str],
         cur_declared: set[str],
     ) -> WhileStmt:
-        self._forget_narrowing(node.body)
+        self._forget_narrowing([node])
         saved_narrow = dict(self.narrowed)
         if isinstance(node.test, ast.Constant) and node.test.value:
             test: Expr = ConstExpr(True, Type.BOOL)
         else:
             test = self._lower_bool_condition(node.test, cur_init)
-        self._narrow_non_none(self._none_facts(node.test)[0])
+        self._learn(self._facts(node.test)[0])
 
         self._loop_depth += 1
         try:

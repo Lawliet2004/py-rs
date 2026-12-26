@@ -99,6 +99,10 @@ def has_own_break(body: list[ast.stmt]) -> bool:
     return False
 
 
+# Builtin types whose class pattern `int(n)` captures the subject itself.
+_SELF_MATCHING = frozenset({"int", "float", "bool", "str", "list", "dict", "set", "tuple"})
+
+
 class _Substitute(ast.NodeTransformer):
     """Replace loads of names by expressions, respecting comprehension and lambda scopes."""
 
@@ -670,6 +674,13 @@ class Desugarer:
             node.finalbody = self.block(node.finalbody)
             for h in node.handlers:
                 h.body = self.block(h.body)
+        elif isinstance(node, ast.With):
+            node.body = self.block(node.body)
+            for item in reversed(node.items[1:]):
+                inner = ast.With(items=[item], body=node.body)
+                node.body = [ast.copy_location(inner, node)]
+            node.items = node.items[:1]
+            node.items[0].context_expr = self.exprs.visit(node.items[0].context_expr)
         elif isinstance(node, ast.Assign):
             return [*pre, *self._assign(node)]
         elif isinstance(node, ast.AugAssign):
@@ -1103,24 +1114,69 @@ class Desugarer:
                     tests[0] if len(tests) == 1 else ast.BoolOp(op=ast.And(), values=tests)
                 )
             return [ast.BoolOp(op=ast.Or(), values=options)]
-        if (
-            isinstance(pat, ast.MatchSequence)
-            and subjects
-            and not any(isinstance(p, ast.MatchStar) for p in pat.patterns)
-        ):
-            if len(pat.patterns) != len(subjects):
-                return [ast.Constant(False)]
-            return [
-                t
-                for p, s in zip(pat.patterns, subjects, strict=True)
-                for t in self._pattern(p, s, [], binds)
-            ]
-        raise self.err(
-            pat,
-            f"Unsupported match pattern '{type(pat).__name__}'",
-            hint="Supported: literals, None, '|', captures, '_', guards, and tuples matched "
-            "against a tuple literal such as 'match (a, b):'",
-        )
+        if isinstance(pat, ast.MatchSequence) and subjects:
+            if not any(isinstance(p, ast.MatchStar) for p in pat.patterns):
+                if len(pat.patterns) != len(subjects):
+                    return [ast.Constant(False)]
+                return [
+                    t
+                    for p, s in zip(pat.patterns, subjects, strict=True)
+                    for t in self._pattern(p, s, [], binds)
+                ]
+        if isinstance(pat, ast.MatchSequence):
+            return self._sequence_pattern(pat, subject, binds)
+        if isinstance(pat, ast.MatchMapping):
+            if pat.rest is not None:
+                raise self.err(pat, "'**' in a mapping pattern is not supported")
+            tests = [_call("__is_mapping", copy.deepcopy(subject))]
+            for key, p in zip(pat.keys, pat.patterns, strict=True):
+                tests.append(
+                    ast.Compare(left=key, ops=[ast.In()], comparators=[copy.deepcopy(subject)])
+                )
+                item = ast.Subscript(value=copy.deepcopy(subject), slice=key, ctx=ast.Load())
+                tests += self._pattern(p, item, [], binds)
+            return tests
+        if isinstance(pat, ast.MatchClass):
+            tests = [_call("isinstance", copy.deepcopy(subject), pat.cls)]
+            plain = isinstance(pat.cls, ast.Name) and pat.cls.id in _SELF_MATCHING
+            if plain and pat.patterns:
+                return tests + self._pattern(pat.patterns[0], subject, [], binds)
+            fields = [f"__match_arg_{i}" for i in range(len(pat.patterns))] + pat.kwd_attrs
+            for attr, p in zip(fields, [*pat.patterns, *pat.kwd_patterns], strict=True):
+                part = ast.Attribute(value=copy.deepcopy(subject), attr=attr, ctx=ast.Load())
+                tests += self._pattern(p, ast.copy_location(part, p), [], binds)
+            return tests
+        raise self.err(pat, f"Unsupported match pattern '{type(pat).__name__}'")
+
+    def _sequence_pattern(
+        self, pat: ast.MatchSequence, subject: ast.expr, binds: dict[str, ast.expr]
+    ) -> list[ast.expr]:
+        """`[x, y]`, `(0, y)` or `[first, *rest]` against a list or tuple."""
+
+        def seq() -> ast.expr:
+            return copy.deepcopy(subject)
+
+        star = next((i for i, p in enumerate(pat.patterns) if isinstance(p, ast.MatchStar)), None)
+        fixed = len(pat.patterns) - (star is not None)
+        size = _call("__has_length", seq(), ast.Constant(fixed), ast.Constant(star is None))
+        tests: list[ast.expr] = [_call("__is_sequence", seq()), size]
+        for i, p in enumerate(pat.patterns):
+            if isinstance(p, ast.MatchStar):
+                if p.name is not None:
+                    after = fixed - i
+                    stop = (
+                        ast.BinOp(left=_call("len", seq()), op=ast.Sub(), right=ast.Constant(after))
+                        if after
+                        else None
+                    )
+                    part = ast.Slice(lower=ast.Constant(i), upper=stop, step=None)
+                    rest = ast.Subscript(value=seq(), slice=part, ctx=ast.Load())
+                    binds[p.name] = _call("list", rest)
+                continue
+            index = i if star is None or i < star else i - len(pat.patterns)
+            item = ast.Subscript(value=seq(), slice=ast.Constant(index), ctx=ast.Load())
+            tests += self._pattern(p, item, [], binds)
+        return tests
 
 
 def desugar_function(

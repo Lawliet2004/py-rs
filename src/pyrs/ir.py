@@ -567,10 +567,14 @@ class NoneExpr:
 
 @dataclass(frozen=True)
 class UnwrapOptExpr:
-    """Unwrap an `Option<T>` proven non-None by flow-sensitive narrowing."""
+    """Unwrap an `Option<T>`, proven non-None by narrowing or checked when it runs.
+
+    `attr` is the attribute being read, which CPython's error message for None names.
+    """
 
     value: Expr
     ty: PyrsType
+    attr: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1016,9 +1020,17 @@ class FunctionIR:
     checked_overflow: bool = False
     is_private: bool = False
     clones: frozenset[str] = frozenset()  # variables copied, not moved, when stored elsewhere
+    cursors: frozenset[str] = frozenset()  # variables that only refer into others, see cursors.py
     unshared: frozenset[str] = frozenset()  # parameters Python code may not pass, see moves.py
     cached: bool = False  # results are kept, up to `cache_limit` of them
     cache_limit: int | None = None
+    method: str | None = None  # "Class.name" if this is a method, see lift.py
+    from_python: bool = False  # a method that Python code can call
+
+    @property
+    def title(self) -> str:
+        """Name to show in messages."""
+        return self.method or self.name
 
 
 @dataclass(frozen=True)
@@ -1054,7 +1066,7 @@ class MethodIR:
     kind: str = "instance"  # "instance" | "staticmethod" | "property"
     self_mut: bool = False
     checked_overflow: bool = False
-    clones: frozenset[str] = frozenset()
+    function: str = ""  # the function that holds the body, see lift.py
 
 
 @dataclass(frozen=True)
@@ -1091,9 +1103,9 @@ class ModuleIR:
 
 def place_root(expr: Expr) -> str | None:
     """Variable at the base of an index/field chain such as `g[i].xs[j]`, if there is one."""
-    while isinstance(expr, (IndexExpr, FieldAccessExpr)):
+    while isinstance(expr, (IndexExpr, FieldAccessExpr, UnwrapOptExpr, UnionUnwrapExpr)):
         if isinstance(expr, FieldAccessExpr):
-            if expr.is_property or expr.is_boxed:
+            if expr.is_property:
                 return None
             expr = expr.receiver
         else:
@@ -1242,6 +1254,8 @@ def iteration_changes(
     self_mut: Callable[[str, str], bool],
 ) -> IterationChanges:
     root = place_root(place)
+    while isinstance(place, (UnwrapOptExpr, UnionUnwrapExpr)):
+        place = place.value
     replaced = in_place = False
     if root is None:
         return IterationChanges(False, False)

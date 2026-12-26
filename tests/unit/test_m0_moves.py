@@ -40,7 +40,7 @@ def test_explicit_copy_allows_reuse():
     assert len(mod.functions) == 1
 
 
-def test_shared_value_is_copied_when_nothing_changes_it():
+def test_shared_value_is_borrowed_or_copied_when_nothing_changes_it():
     src = """
     def f() -> int:
         a: list[int] = [1, 2]
@@ -49,6 +49,13 @@ def test_shared_value_is_copied_when_nothing_changes_it():
             b = a
             total += len(b)
         return total + len(a)
+    """
+    assert _lower(src).functions[0].cursors == frozenset({"b"})
+
+    src = """
+    def f() -> list[list[int]]:
+        a: list[int] = [1, 2]
+        return [a, a]
     """
     assert _lower(src).functions[0].clones == frozenset({"a"})
 

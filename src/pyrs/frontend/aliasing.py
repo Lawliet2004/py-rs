@@ -223,6 +223,9 @@ class _Change:
     lost: str = ""  # the called function, if it changes a copy instead of the object itself
 
 
+_RETURNED = "(returned)"
+
+
 class _Checker:
     def __init__(
         self,
@@ -251,6 +254,8 @@ class _Checker:
         self.self_mut = self_mut
         self.loops: list[_Loop] = []
         self.observers: list[_State] = []
+        # Values returned inside each enclosing `try`, whose `finally` still has to run.
+        self.finals: list[list[tuple[_State, Expr]]] = []
         self.result: set[int] = set()
         self.whole_result: set[int] = set()
         self.pairs: set[frozenset[int]] = set()
@@ -877,6 +882,10 @@ class _Checker:
                     if _caller(name) in whole:
                         self.whole_result.add(i)
                 self.doubled_result |= self.doubles(stmt.value)
+                if self.finals and is_mutable(stmt.value.ty):
+                    kept = state.copy()
+                    self.bind(_RETURNED, stmt.value.ty, stmt.value, kept)
+                    self.finals[-1].append((kept, stmt.value))
             self.leave(state)
             return None
         elif isinstance(stmt, RaiseStmt):
@@ -886,6 +895,7 @@ class _Checker:
     def try_stmt(self, stmt: TryStmt, state: _State) -> _State | None:
         # An exception may leave the body after any of its statements.
         raised = state.copy()
+        self.finals.append([])
         self.observers.append(raised)
         out = self.block(stmt.orelse, self.block(stmt.body, state))
         self.observers.pop()
@@ -898,9 +908,20 @@ class _Checker:
                     out = end
                 else:
                     out.merge(end)
+        returning = self.finals.pop()
         if stmt.finalbody:
             self.block(stmt.finalbody, failed)
             out = self.block(stmt.finalbody, out)
+            for kept, value in list(returning):
+                end = self.block(stmt.finalbody, kept)
+                if end is not None and _RETURNED in end.stale:
+                    raise self.fail(
+                        value,
+                        "The 'finally' block changes the value that is being returned",
+                        "Return a copy, or change it before the 'return'",
+                    )
+        if self.finals:
+            self.finals[-1] += returning
         return out
 
     def loop(self, stmt: Stmt, state: _State) -> _State | None:
@@ -1037,16 +1058,6 @@ def check_aliasing(
     """
     units: list[tuple[str, FunctionIR]] = [(f.name, f) for f in module.functions]
     params = {f.name: [(p.name, p.ty) for p in f.params] for f in module.functions}
-    for cls in module.classes:
-        for m in cls.methods:
-            key = f"{cls.name}.{m.name}"
-            own = [(p.name, p.ty) for p in m.params if p.name != "self"]
-            if m.kind != "staticmethod":
-                own.insert(0, ("self", ClassType(cls.name, cls.frozen)))
-            params[key] = own
-            private = not cls.exported
-            units.append((key, FunctionIR(key, m.params, m.return_ty, m.body, is_private=private)))
-
     fields = {c.name: tuple(f.ty for f in c.fields) for c in module.classes}
     constructors = {c.init: c.name for c in module.classes if c.init is not None}
 
@@ -1066,7 +1077,7 @@ def check_aliasing(
                 parsed,
                 params[key],
                 fn.body,
-                is_public=not fn.is_private,
+                is_public=not fn.is_private or fn.from_python,
                 summaries=summaries,
                 call_modes=call_modes,
                 self_mut=self_mut,

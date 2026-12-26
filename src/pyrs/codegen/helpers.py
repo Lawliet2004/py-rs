@@ -61,6 +61,8 @@ RUST_KEYWORDS = frozenset(
 
 
 def _rust_ident(name: str) -> str:
+    if name == "self":
+        return "__self"
     if name in RUST_TYPE_NAMES:
         return f"{name}_"
     return f"r#{name}" if name in RUST_KEYWORDS else name
@@ -410,6 +412,8 @@ EXC_TO_VARIANT: dict[str, str] = {
     "Exception": "Exception",
     "LookupError": "Lookup",
     "ArithmeticError": "Arithmetic",
+    "AttributeError": "Attribute",
+    "StopIteration": "StopIteration",
 }
 
 EXC_TO_PYO3: dict[str, str] = {
@@ -426,6 +430,8 @@ EXC_TO_PYO3: dict[str, str] = {
     "NotImplementedError": "pyo3::exceptions::PyNotImplementedError",
     "LookupError": "pyo3::exceptions::PyLookupError",
     "ArithmeticError": "pyo3::exceptions::PyArithmeticError",
+    "AttributeError": "pyo3::exceptions::PyAttributeError",
+    "StopIteration": "pyo3::exceptions::PyStopIteration",
 }
 
 # An exception whose class lives in a Python module, looked up there as `raise` would.

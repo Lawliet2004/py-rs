@@ -26,6 +26,8 @@ pub enum CoreError {
     Exception(String),
     Lookup(String),
     Arithmetic(String),
+    Attribute(String),
+    StopIteration(String),
     /// An exception raised by Python code that compiled code called, such as `print`. The
     /// original exception object is kept aside and raised again at the boundary.
     Python(String),
@@ -51,6 +53,8 @@ impl CoreError {
             | CoreError::Exception(m)
             | CoreError::Lookup(m)
             | CoreError::Arithmetic(m)
+            | CoreError::Attribute(m)
+            | CoreError::StopIteration(m)
             | CoreError::Python(m)
             | CoreError::Custom(_, m) => m.clone(),
         }
@@ -4230,6 +4234,216 @@ pub fn py_check_recursion() -> Result<(), CoreError> {
 }
 
 // ---------------------------------------------------------------------------
+// Fields that hold another instance of their own class
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Where the outermost operation on nested objects started, and the stack it may use.
+    static PYRS_NESTING: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Run `f`, on a new and larger stack once nested calls of this function have used a lot of it.
+#[inline]
+fn on_deep_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    const FIRST: usize = 128 * 1024;
+    let marker = 0_u8;
+    let here = std::ptr::from_ref(&marker) as usize;
+    let (start, room) = PYRS_NESTING.get();
+    if start == 0 || here > start {
+        PYRS_NESTING.set((here, FIRST));
+        let result = f();
+        PYRS_NESTING.set((0, 0));
+        return result;
+    }
+    if start - here <= room {
+        return f();
+    }
+    on_new_stack(f)
+}
+
+#[cold]
+#[inline(never)]
+fn on_new_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    const SIZE: usize = 64 * 1024 * 1024;
+    let work = || {
+        let marker = 0_u8;
+        PYRS_NESTING.set((std::ptr::from_ref(&marker) as usize, SIZE - SIZE / 8));
+        f()
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(SIZE)
+            .spawn_scoped(scope, work)
+            .expect("cannot start a thread for deeply nested objects")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// `Node | None` inside a `Node`. Chains of any length can be copied, compared and dropped.
+pub struct Link<T: Send + Sync + 'static>(Option<Box<Option<T>>>);
+
+impl<T: Send + Sync + 'static> Link<T> {
+    #[inline]
+    pub fn new(value: Option<T>) -> Self {
+        Link(value.map(|v| Box::new(Some(v))))
+    }
+
+    /// Move the value out, leaving `None`.
+    #[inline]
+    pub fn take(&mut self) -> Option<T> {
+        self.0.take().and_then(|b| *b)
+    }
+}
+
+impl<T: Send + Sync + 'static> std::ops::Deref for Link<T> {
+    type Target = Option<T>;
+    #[inline]
+    fn deref(&self) -> &Option<T> {
+        match &self.0 {
+            Some(b) => b,
+            None => &None,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> std::ops::DerefMut for Link<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Option<T> {
+        self.0.get_or_insert_with(|| Box::new(None))
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for Link<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            on_deep_stack(move || drop(b));
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Clone for Link<T> {
+    fn clone(&self) -> Self {
+        match &self.0 {
+            Some(b) => on_deep_stack(|| Link(Some(b.clone()))),
+            None => Link(None),
+        }
+    }
+}
+
+impl<T: std::fmt::Debug + Send + Sync + 'static> std::fmt::Debug for Link<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&on_deep_stack(|| format!("{:?}", **self)))
+    }
+}
+
+impl<T: PartialEq + Send + Sync + 'static> PartialEq for Link<T> {
+    fn eq(&self, other: &Self) -> bool {
+        on_deep_stack(|| **self == **other)
+    }
+}
+
+impl<T: Eq + Send + Sync + 'static> Eq for Link<T> {}
+
+impl<T: PartialOrd + Send + Sync + 'static> PartialOrd for Link<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        on_deep_stack(|| (**self).partial_cmp(&**other))
+    }
+}
+
+impl<T: Ord + Send + Sync + 'static> Ord for Link<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        on_deep_stack(|| (**self).cmp(&**other))
+    }
+}
+
+impl<T: std::hash::Hash + Send + Sync + 'static> std::hash::Hash for Link<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+/// A field that contains its own class in another way, such as `Num | Add` inside an `Add`.
+///
+/// Always holds a value; it is an `Option` only so that `drop` can take the box out.
+pub struct Boxed<T: Send + Sync + 'static>(Option<Box<T>>);
+
+impl<T: Send + Sync + 'static> Boxed<T> {
+    #[inline]
+    pub fn new(value: T) -> Self {
+        Boxed(Some(Box::new(value)))
+    }
+}
+
+impl<T: Send + Sync + 'static> std::ops::Deref for Boxed<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("a boxed field is never empty")
+    }
+}
+
+impl<T: Send + Sync + 'static> std::ops::DerefMut for Boxed<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("a boxed field is never empty")
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for Boxed<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            on_deep_stack(move || drop(b));
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Clone for Boxed<T> {
+    fn clone(&self) -> Self {
+        on_deep_stack(|| Boxed::new((**self).clone()))
+    }
+}
+
+impl<T: std::fmt::Debug + Send + Sync + 'static> std::fmt::Debug for Boxed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&on_deep_stack(|| format!("{:?}", **self)))
+    }
+}
+
+impl<T: PartialEq + Send + Sync + 'static> PartialEq for Boxed<T> {
+    fn eq(&self, other: &Self) -> bool {
+        on_deep_stack(|| **self == **other)
+    }
+}
+
+impl<T: Eq + Send + Sync + 'static> Eq for Boxed<T> {}
+
+impl<T: PartialOrd + Send + Sync + 'static> PartialOrd for Boxed<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        on_deep_stack(|| (**self).partial_cmp(&**other))
+    }
+}
+
+impl<T: Ord + Send + Sync + 'static> Ord for Boxed<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        on_deep_stack(|| (**self).cmp(&**other))
+    }
+}
+
+impl<T: std::hash::Hash + Send + Sync + 'static> std::hash::Hash for Boxed<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+/// `repr()` of a boxed or linked value.
+pub fn py_boxed_repr<T: PyRepr + Sync>(value: &T) -> String {
+    on_deep_stack(|| value.py_repr())
+}
+
+// ---------------------------------------------------------------------------
 // functools.lru_cache
 // ---------------------------------------------------------------------------
 
@@ -4281,6 +4495,33 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> LruCache<K, V> {
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone, PartialEq)]
+    struct Item {
+        value: i64,
+        next: Link<Item>,
+    }
+
+    #[test]
+    fn long_chains_do_not_overflow_the_stack() {
+        let mut head: Option<Item> = None;
+        for value in 0..1_000_000 {
+            head = Some(Item {
+                value,
+                next: Link::new(head),
+            });
+        }
+        let copy = head.clone();
+        assert!(copy == head);
+        let mut count = 0;
+        while let Some(mut item) = head {
+            assert_eq!(item.value, 999_999 - count);
+            count += 1;
+            head = item.next.take();
+        }
+        assert_eq!(count, 1_000_000);
+        assert!(copy != head);
+    }
+
     use super::*;
 
     #[test]

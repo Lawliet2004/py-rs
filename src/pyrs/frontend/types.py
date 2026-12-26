@@ -67,6 +67,8 @@ BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "LookupError",
         "ArithmeticError",
         "RecursionError",
+        "AttributeError",
+        "StopIteration",
     }
 )
 
@@ -85,6 +87,8 @@ RAISABLE_BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "Exception",
         "LookupError",
         "ArithmeticError",
+        "AttributeError",
+        "StopIteration",
     }
 )
 
@@ -180,6 +184,7 @@ class MethodSig:
     kind: str  # "instance" | "staticmethod" | "property"
     self_mut: bool = False
     defaults: dict[str, Expr] = field(default_factory=dict)
+    returns_self: bool = False
 
 
 @dataclass(frozen=True)

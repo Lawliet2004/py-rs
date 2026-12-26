@@ -15,8 +15,12 @@ from pyrs.frontend.types import (
 from pyrs.ir import (
     ArrayAllocExpr,
     ArrayType,
+    BoolOpExpr,
+    BoolOpKind,
     CallExpr,
     ClassType,
+    CmpOpKind,
+    CompareExpr,
     ConstExpr,
     ConstructExpr,
     DictLitExpr,
@@ -38,6 +42,7 @@ from pyrs.ir import (
     TupleType,
     Type,
     UnionType,
+    UnwrapOptExpr,
     is_orderable,
 )
 
@@ -117,6 +122,9 @@ class _BuiltinsMixin:
                 )
             return self._lower_method_call(node, cur_init)
 
+        called = self._called_object(node, cur_init)
+        if called is not None:
+            return called
         if not isinstance(node.func, ast.Name):
             raise self._err(
                 node,
@@ -182,6 +190,24 @@ class _BuiltinsMixin:
             return self._lower_math_call(direct_math, node.args, node, cur_init)
 
         # `isinstance(x, T)` / `isinstance(x, (A, B))`
+        if name in ("__is_sequence", "__is_mapping"):  # patterns, see desugar.py
+            found = self._lower_expr(node.args[0], cur_init).ty
+            if isinstance(found, (OptionalType, UnionType)):
+                raise self._err(node, f"Cannot match this pattern against '{found}'")
+            kinds = (ListType, TupleType) if name == "__is_sequence" else DictType
+            return ConstExpr(isinstance(found, kinds), Type.BOOL)
+        if name == "__has_length":
+            value, size, exact = node.args
+            assert isinstance(size, ast.Constant) and isinstance(exact, ast.Constant)
+            found = self._lower_expr(value, cur_init).ty
+            if isinstance(found, TupleType):
+                have, want = len(found.elems), size.value
+                return ConstExpr(have == want if exact.value else have >= want, Type.BOOL)
+            length = ast.Call(func=ast.Name(id="len", ctx=ast.Load()), args=[value], keywords=[])
+            op = ast.Eq() if exact.value else ast.GtE()
+            compare = ast.Compare(left=length, ops=[op], comparators=[size])
+            ast.fix_missing_locations(ast.copy_location(compare, node))
+            return self._lower_expr(compare, cur_init)
         if name == "isinstance":
             if len(node.args) != 2:
                 raise self._err(node, "isinstance() expects 2 arguments: isinstance(x, T)")
@@ -207,6 +233,17 @@ class _BuiltinsMixin:
                     raise self._err(tn, "isinstance() type argument must be a type name or tuple")
             if Type.INT in target_tys:
                 target_tys.append(Type.BOOL)  # bool is a subclass of int
+            if isinstance(val_ir.ty, OptionalType):
+                # None is an instance of none of these.
+                known = UnwrapOptExpr(value=val_ir, ty=val_ir.ty.inner)
+                there = CompareExpr(
+                    left=val_ir,
+                    ops=(CmpOpKind.IS_NOT,),
+                    comparators=(ConstExpr(None, Type.VOID),),
+                    ty=Type.BOOL,
+                )
+                fits = IsInstanceExpr(value=known, target_tys=tuple(target_tys), ty=Type.BOOL)
+                return BoolOpExpr(op=BoolOpKind.AND, values=(there, fits), ty=Type.BOOL)
             return IsInstanceExpr(value=val_ir, target_tys=tuple(target_tys), ty=Type.BOOL)
 
         # `set()` empty set constructor
@@ -394,6 +431,8 @@ class _BuiltinsMixin:
                 return CallExpr("bool", (), Type.BOOL, is_builtin=True)
             if len(args) != 1 or args[0].ty == Type.VOID:
                 raise self._err(node, "bool() expects 1 non-None argument")
+            if isinstance(args[0].ty, ClassType):
+                return self._lower_bool_condition(node.args[0], cur_init)
             return CallExpr("bool", args, Type.BOOL, is_builtin=True)
         if name == "list":
             if len(args) == 0:
@@ -447,6 +486,8 @@ class _BuiltinsMixin:
             if shown is not args[0]:
                 return shown
             return CallExpr("repr", args, Type.STR, is_builtin=True)
+        if name in ("abs", "int", "float") and len(args) == 1 and isinstance(args[0].ty, ClassType):
+            return self._call_special(args[0], f"__{name}__", (), node)
         if name == "abs":
             if len(args) != 1 or not args[0].ty.is_numeric:
                 raise self._err(node, "abs() expects 1 numeric argument (int or float)")

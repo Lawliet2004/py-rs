@@ -25,8 +25,20 @@ from pyrs.ir import (
 ALLOWED_DUNDERS = frozenset(
     "__eq__ __lt__ __le__ __gt__ __ge__ __repr__ __str__ __len__ __bool__ __contains__ "
     "__getitem__ __setitem__ __add__ __radd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ "
-    "__floordiv__ __mod__ __and__ __or__ __xor__ __neg__ __hash__ __call__ __post_init__".split()
+    "__floordiv__ __mod__ __and__ __or__ __xor__ __neg__ __hash__ __call__ __post_init__ "
+    "__rtruediv__ __rfloordiv__ __rmod__ __rand__ __ror__ __rxor__ __pow__ __rpow__ __matmul__ "
+    "__rmatmul__ __pos__ __invert__ __abs__ __int__ __float__ __delitem__ __iter__ __enter__ "
+    "__exit__ __iadd__ __isub__ __imul__ __itruediv__ __ne__".split()
 )
+SETTER_PREFIX = "__set_"  # the method behind `obj.name = value` for a property `name`
+
+
+def returns_self(func: ast.FunctionDef) -> bool:
+    """Whether the only thing `func` ever returns is `self`."""
+    returns = [n for n in ast.walk(func) if isinstance(n, ast.Return)]
+    return bool(returns) and all(
+        isinstance(r.value, ast.Name) and r.value.id == "self" for r in returns
+    )
 
 
 def _parse_dataclass_decorator(

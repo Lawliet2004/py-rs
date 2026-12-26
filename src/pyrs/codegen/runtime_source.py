@@ -18,7 +18,7 @@ RUNTIME_DIR = Path(__file__).resolve().parents[1] / "_runtime"
 _NAME_RE = re.compile(
     r"^(?:pub )?(?:fn|struct|enum|trait|const) (\w+)|^\s+static (\w+)|^macro_rules! (\w+)", re.M
 )
-_IMPL_RE = re.compile(r"^impl(?:<.*?>)? (?:(\w+)(?:<.*?>)? for )?(\w+)", re.M)
+_IMPL_RE = re.compile(r"^impl(?:<.*?>)? (?:([\w:]+)(?:<.*?>)? for )?(\w+)", re.M)
 _WORD_RE = re.compile(r"\w+")
 _VARIANT_RE = re.compile(r"CoreError::(\w+)")
 

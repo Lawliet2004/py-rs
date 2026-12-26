@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from pyrs.codegen.builtins import _BuiltinsMixin
-from pyrs.codegen.classes import _ClassesMixin
+from pyrs.codegen.classes import _ClassesMixin, _opaque_repr
 from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
     ARRAY_HELPER_DEFS,
@@ -50,11 +50,15 @@ from pyrs.ir import (
     PyrsType,
     ReturnStmt,
     SetType,
+    SomeExpr,
     Stmt,
     TupleLitExpr,
     TupleType,
     Type,
     UnionType,
+    UnionUnwrapExpr,
+    UnionWrapExpr,
+    UnwrapOptExpr,
     VarExpr,
     called_functions,
     contains_float,
@@ -82,6 +86,8 @@ _VARIANT_TO_PYEXC = {
     "Exception": "PyException",
     "Lookup": "PyLookupError",
     "Arithmetic": "PyArithmeticError",
+    "Attribute": "PyAttributeError",
+    "StopIteration": "PyStopIteration",
     "Python": "PyRuntimeError",
 }
 
@@ -123,6 +129,7 @@ class _RustEmitter(
         self._recursive_fns: set[str] = set()
         self._writes_back = False
         self._clones: frozenset[str] = frozenset()
+        self._cursors: frozenset[str] = frozenset()
         self._calls_python = any(
             isinstance(n, CallExpr) and n.func_name == "__print"
             for n in walk((module.functions, module.classes))
@@ -268,9 +275,23 @@ class _RustEmitter(
         """Rust expression of type `&mut T` for a variable, element or field."""
         if isinstance(expr, VarExpr):
             return self._emit_mut_ref_var(expr.name)
-        if isinstance(expr, FieldAccessExpr) and not expr.is_property and not expr.is_boxed:
+        if isinstance(expr, FieldAccessExpr) and not expr.is_property:
             owner = self._emit_place_mut(expr.receiver, checked=checked)
-            return f"&mut ({owner}).{_rust_ident(expr.field_name)}"
+            deref = "*" if expr.is_boxed else ""
+            return f"&mut {deref}({owner}).{_rust_ident(expr.field_name)}"
+        if isinstance(expr, UnwrapOptExpr):
+            owner = self._emit_place_mut(expr.value, checked=checked)
+            err = self._none_error(expr)
+            return f"({self._prop(f'({owner}).as_mut().ok_or_else(|| {err})')})"
+        if isinstance(expr, UnionUnwrapExpr):
+            assert isinstance(expr.value.ty, UnionType)
+            self._register_type(expr.value.ty)
+            owner = self._emit_place_mut(expr.value, checked=checked)
+            bail = self._bail('CoreError::Type("unexpected union member".to_string())')
+            return (
+                f"(match {owner} {{ {expr.value.ty.enum_name}::{expr.variant_name}(__v) => __v, "
+                f"_ => {bail} }})"
+            )
         if isinstance(expr, IndexExpr) and isinstance(expr.value.ty, ListType):
             owner = self._emit_place_mut(expr.value, checked=checked)
             pre, idx = self._hoist(expr.index, checked=checked)
@@ -286,6 +307,12 @@ class _RustEmitter(
             found = self._prop(f"({owner}).get_mut(&{tmp}).ok_or_else(|| {err})")
             return f"{{ {pre}let {tmp} = {key}; {found} }}"
         return f"&mut ({self._emit_expr(expr, checked=checked)})"
+
+    def _none_error(self, expr: UnwrapOptExpr) -> str:
+        if expr.attr is None:
+            return 'CoreError::Type("unexpected None value".to_string())'
+        text = f"'NoneType' object has no attribute '{expr.attr}'"
+        return f'CoreError::Attribute("{text}".to_string())'
 
     def _key_error(self, key: Expr, *, checked: bool) -> str:
         """`CoreError` carrying the missing dict/set key."""
@@ -367,6 +394,17 @@ class _RustEmitter(
         for v in uty.variants:
             lines.append(f"        {uty.variant_name(v)}({v.rust_type()}),")
         lines.append("    }")
+        self._use_helper("PyRepr")
+        lines += [
+            "",
+            f"    impl PyRepr for {uty.enum_name} {{",
+            "        fn py_repr(&self) -> String {",
+            "            match self {",
+        ]
+        for v in uty.variants:
+            shown = 'format!("{:?}", __v)' if _opaque_repr(v) else "__v.py_repr()"
+            lines.append(f"                Self::{uty.variant_name(v)}(__v) => {shown},")
+        lines += ["            }", "        }", "    }"]
         return "\n".join(lines)
 
     def _emit_py_union(self, uty: UnionType) -> str:
@@ -803,7 +841,9 @@ class _RustEmitter(
 
     def _emit_core_function(self, fn: FunctionIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in fn.params}
+        self._cur_param_modes |= dict.fromkeys(fn.cursors, ParamMode.BORROW)
         self._clones = fn.clones
+        self._cursors = fn.cursors
         self._start_body(fn.body)
         param_parts: list[str] = []
         for p in fn.params:
@@ -829,6 +869,9 @@ class _RustEmitter(
         ret_rust = fn.return_ty.rust_type()
         fname = _rust_ident(fn.name)
         body_lines: list[str] = []
+        for p in fn.params:
+            if p.name in fn.cursors:
+                body_lines.append(f"        let mut {_rust_ident(p.name)} = {_rust_ident(p.name)};")
         if fn.name in self._recursive_fns:
             body_lines.append(f"        {self._use_helper('py_check_recursion')}()?;")
         for idx, stmt in enumerate(fn.body):
@@ -846,7 +889,8 @@ class _RustEmitter(
 
         if fn.cached:
             body_lines = self._cached_body(fn, params_sig, body_lines)
-        header = f"    pub fn {fname}({params_sig}) -> Result<{ret_rust}, CoreError> {{"
+        allow = "" if fname == fname.lower() else "    #[allow(non_snake_case)]\n"
+        header = f"{allow}    pub fn {fname}({params_sig}) -> Result<{ret_rust}, CoreError> {{"
         if not body_lines:
             return f"{header}\n        Ok(())\n    }}"
         return f"{header}\n" + "\n".join(body_lines) + "\n    }"
@@ -907,6 +951,8 @@ class _RustEmitter(
             return f"&*{_rust_ident(expr.name)}"
         if not expr.ty.is_copy and self._can_borrow(expr):
             return self._emit_borrow(expr, checked=checked)
+        if isinstance(expr, (SomeExpr, UnionWrapExpr)) and expr.ty.is_move_type:
+            return f"&({self._emit_copied(expr, checked=checked)})"
         if isinstance(expr, IfExpExpr) and expr.ty.is_move_type:
             if self._is_place(expr.body) and self._is_place(expr.orelse):
                 test = _strip_outer_parens(self._emit_expr(expr.test, checked=checked))
@@ -925,6 +971,12 @@ class _RustEmitter(
         """An owned value that leaves the variables it is read from usable."""
         if isinstance(expr, VarExpr) and expr.ty.is_move_type:
             return f"(*({self._emit_ref_expr(expr, checked=checked)})).clone()"
+        if isinstance(expr, SomeExpr):
+            return f"Some({self._emit_copied(expr.value, checked=checked)})"
+        if isinstance(expr, UnionWrapExpr):
+            self._register_type(expr.ty)
+            value = self._emit_copied(expr.value, checked=checked)
+            return f"{expr.ty.enum_name}::{expr.variant_name}({value})"
         if isinstance(expr, IfExpExpr) and expr.ty.is_move_type:
             test = _strip_outer_parens(self._emit_expr(expr.test, checked=checked))
             body = self._emit_copied(expr.body, checked=checked)
@@ -947,6 +999,8 @@ class _RustEmitter(
                 node = node.value
                 if not isinstance(node.ty, (ListType, DictType, TupleType)):
                     return False
+            elif isinstance(node, (UnwrapOptExpr, UnionUnwrapExpr)):
+                node = node.value
             else:
                 assert isinstance(node, FieldAccessExpr)
                 node = node.receiver
@@ -955,7 +1009,21 @@ class _RustEmitter(
     def _emit_borrow(self, expr: Expr, *, checked: bool) -> str:
         if isinstance(expr, FieldAccessExpr):
             owner = self._emit_ref_expr(expr.receiver, checked=checked)
-            return f"&({owner}).{_rust_ident(expr.field_name)}"
+            deref = "*" if expr.is_boxed else ""
+            return f"&{deref}({owner}).{_rust_ident(expr.field_name)}"
+        if isinstance(expr, UnwrapOptExpr):
+            ref = self._emit_ref_expr(expr.value, checked=checked)
+            err = self._none_error(expr)
+            return f"({self._prop(f'({ref}).as_ref().ok_or_else(|| {err})')})"
+        if isinstance(expr, UnionUnwrapExpr):
+            assert isinstance(expr.value.ty, UnionType)
+            self._register_type(expr.value.ty)
+            ref = self._emit_ref_expr(expr.value, checked=checked)
+            bail = self._bail('CoreError::Type("unexpected union member".to_string())')
+            return (
+                f"(match {ref} {{ {expr.value.ty.enum_name}::{expr.variant_name}(__v) => __v, "
+                f"_ => {bail} }})"
+            )
         assert isinstance(expr, IndexExpr)
         owner = self._emit_ref_expr(expr.value, checked=checked)
         if isinstance(expr.value.ty, TupleType):

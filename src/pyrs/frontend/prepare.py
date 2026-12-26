@@ -208,6 +208,11 @@ def _rewrite_classes(body: list[ast.stmt], fail: Fail) -> list[ast.stmt]:
     return out
 
 
+_REWRITTEN_METHODS = frozenset(
+    "__post_init__ __eq__ __enter__ __exit__ __iadd__ __isub__ __imul__ __itruediv__".split()
+)
+
+
 def _needs_rewriting(node: ast.ClassDef) -> bool:
     """Dataclasses with nothing but fields and ordinary methods are understood as they are."""
     if not node.decorator_list or node.bases:
@@ -218,7 +223,9 @@ def _needs_rewriting(node: ast.ClassDef) -> bool:
     for item in node.body:
         if isinstance(item, ast.FunctionDef):
             marks = {ast.unparse(d) for d in item.decorator_list}
-            if item.name in ("__post_init__", "__eq__") or marks & {"classmethod", "override"}:
+            if item.name in _REWRITTEN_METHODS:
+                return True
+            if marks & {"classmethod", "override"} or any(m.endswith(".setter") for m in marks):
                 return True
             if any(isinstance(n, ast.Constant) and n.value == node.name for n in ast.walk(item)):
                 return True
