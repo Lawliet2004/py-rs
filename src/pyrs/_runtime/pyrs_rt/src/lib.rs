@@ -1611,7 +1611,7 @@ pub fn py_format_f64(x: f64, spec: &str) -> Result<String, CoreError> {
     if f.ty == Some('%') {
         body.push('%');
     }
-    if matches!(f.ty, Some('E' | 'F' | 'G')) {
+    if matches!(f.ty, Some('E'..='G')) {
         body = body.to_ascii_uppercase();
     }
     let negative = x.is_sign_negative() && !x.is_nan();
