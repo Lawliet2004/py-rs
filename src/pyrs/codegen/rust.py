@@ -72,6 +72,10 @@ _VARIANT_TO_PYEXC = {
     "Recursion": "PyRecursionError",
     "Assertion": "PyAssertionError",
     "NotImplemented": "PyNotImplementedError",
+    "Exception": "PyException",
+    "Lookup": "PyLookupError",
+    "Arithmetic": "PyArithmeticError",
+    "Python": "PyRuntimeError",
 }
 
 
@@ -110,8 +114,14 @@ class _RustEmitter(
         self._helper_set: set[str] = set()
         self._tmp_counter = 0
         self._recursive_fns: set[str] = set()
+        self._calls_python = any(
+            isinstance(n, CallExpr) and n.func_name == "__print"
+            for n in walk((module.functions, module.classes))
+        )
         # CPython 3.12 switched float sum() to compensated summation.
         self._compensated_sum = sys.version_info >= (3, 12)
+        # CPython 3.14 stopped naming the value in the error of list.index().
+        self._index_error_names_value = sys.version_info < (3, 14)
 
     def _use_helper(self, name: str) -> str:
         if name not in self._helper_set:
@@ -477,7 +487,12 @@ class _RustEmitter(
             if v == "Custom":
                 continue
             exc = _VARIANT_TO_PYEXC[v]
-            if v == "KeyRepr":
+            if v == "Python" and self._calls_python:
+                arms.append(
+                    "            CoreError::Python(msg) => core_impl::take_python_error()\n"
+                    f"                .unwrap_or_else(|| {exc}::new_err(msg)),"
+                )
+            elif v == "KeyRepr":
                 # Rebuild integer keys so that `exc.args[0]` equals the missing key.
                 arms.append(
                     "            CoreError::KeyRepr(msg) => match msg.parse::<i64>() {\n"
@@ -502,9 +517,15 @@ class _RustEmitter(
     def _emit_constant(self, c: ConstDeclIR) -> str:
         cname = _rust_ident(c.name)
         if c.ty == Type.STR:
-            assert isinstance(c.value.value, str)
+            assert isinstance(c.value, ConstExpr) and isinstance(c.value.value, str)
             return f"    pub const {cname}: &str = {_rust_str(c.value.value)};"
         lit = self._emit_expr(c.value, checked=False)
+        if not isinstance(c.ty, Type):
+            lazy = "std::sync::LazyLock"
+            return (
+                f"    pub static {cname}: {lazy}<{c.ty.rust_type()}> =\n"
+                f"        {lazy}::new(|| {lit});"
+            )
         return f"    pub const {cname}: {c.ty.rust_type()} = {lit};"
 
     def emit(self) -> str:
@@ -578,7 +599,10 @@ class _RustEmitter(
                 "    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
             ]
             for c in self.module.constants:
-                lines.append(f'        m.add("{c.name}", core_impl::{_rust_ident(c.name)})?;')
+                value = f"core_impl::{_rust_ident(c.name)}"
+                if not isinstance(c.ty, Type):
+                    value = f"std::sync::LazyLock::force(&{value}).clone()"
+                lines.append(f'        m.add("{c.name}", {value})?;')
             lines += ["        Ok(())", "    }"]
         lines += [
             "",
@@ -768,6 +792,8 @@ class _RustEmitter(
             if mode in (ParamMode.BORROW, ParamMode.BORROW_MUT):
                 return ident
             return f"&{ident}"
+        if isinstance(expr, ConstRefExpr) and not isinstance(expr.ty, Type):
+            return f"&*{_rust_ident(expr.name)}"
         if not expr.ty.is_copy and self._can_borrow(expr):
             return self._emit_borrow(expr, checked=checked)
         return f"&({self._emit_expr(expr, checked=checked)})"
@@ -775,10 +801,14 @@ class _RustEmitter(
     def _can_borrow(self, expr: Expr) -> bool:
         """Whether an element can be borrowed in place instead of being cloned."""
         root = place_root(expr)
-        if root is None or root in self._expr_mutated:
+        node = expr
+        while isinstance(node, IndexExpr):
+            node = node.value
+        fixed = isinstance(node, ConstRefExpr) and node is not expr
+        if not fixed and (root is None or root in self._expr_mutated):
             return False
         node = expr
-        while not isinstance(node, VarExpr):
+        while not isinstance(node, (VarExpr, ConstRefExpr)):
             if isinstance(node, IndexExpr):
                 node = node.value
                 if not isinstance(node.ty, (ListType, DictType, TupleType)):

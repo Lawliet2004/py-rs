@@ -22,7 +22,7 @@ from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError, PyrsCompileError
 from pyrs.frontend.parser import ParsedSource, parse_file, parse_function, parse_source
 from pyrs.frontend.typecheck import lower_module
-from pyrs.hybrid import with_fallback
+from pyrs.hybrid import functions_with_output, with_fallback
 from pyrs.ir import ModuleIR
 
 _ARTIFACT_REGISTRY: dict[int, CompiledArtifact] = {}
@@ -135,7 +135,12 @@ def _compile_decorated(
         raise
     compiled_fn = getattr(mod, fn.__name__)
     if fallback and checked_overflow:
-        compiled_fn = with_fallback(compiled_fn, fn, module_ir.functions[0])
+        compiled_fn = with_fallback(
+            compiled_fn,
+            fn,
+            module_ir.functions[0],
+            has_output=module_ir.functions[0].name in functions_with_output(module_ir),
+        )
     _ARTIFACT_REGISTRY[id(compiled_fn)] = replace(artifact, py_func=fn)
     # Ids are only unique among live objects, so keep the registered function alive.
     _REGISTERED.append(compiled_fn)

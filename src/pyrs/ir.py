@@ -747,6 +747,8 @@ class DeclLocalStmt:
     name: str
     ty: PyrsType
     is_mut: bool
+    # Rust cannot see that a variable assigned inside `try` always has a value afterwards.
+    needs_value: bool = False
 
 
 @dataclass(frozen=True)
@@ -1004,7 +1006,7 @@ class FunctionIR:
 class ConstDeclIR:
     name: str
     ty: PyrsType
-    value: ConstExpr
+    value: Expr
 
 
 @dataclass(frozen=True)
@@ -1121,6 +1123,9 @@ MUTATING_METHODS = frozenset(
         "setdefault",
         "setdefault_append",
         "set_slice",
+        "difference_update",
+        "intersection_update",
+        "symmetric_difference_update",
         "__swap",
     }
 )

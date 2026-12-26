@@ -91,7 +91,7 @@ def _compiler_content_hash() -> str:
     """Hash the compiler itself: a codegen fix must never be masked by an old cached binary."""
     files = [PACKAGE_DIR / "ir.py", PACKAGE_DIR / "builder" / "cargo.py"]
     for sub in ("frontend", "codegen"):
-        files.extend((PACKAGE_DIR / sub).glob("*.py"))
+        files.extend((PACKAGE_DIR / sub).rglob("*.py"))
     return _hash_files(files)
 
 

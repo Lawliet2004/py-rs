@@ -28,6 +28,7 @@ from pyrs.ir import (
     ListType,
     MathCallExpr,
     MethodCallExpr,
+    OptionalType,
     PyrsType,
     SetLitExpr,
     SetType,
@@ -36,12 +37,34 @@ from pyrs.ir import (
     StaticMethodCallExpr,
     TupleType,
     Type,
+    UnionType,
     is_orderable,
 )
+
+_CONTAINERS: dict[str, type] = {
+    "list": ListType,
+    "dict": DictType,
+    "set": SetType,
+    "tuple": TupleType,
+}
 
 
 class _BuiltinsMixin:
     """Builtin, math, and numpy call lowering mixin."""
+
+    def _accepts_keywords(self, func: ast.expr) -> bool:
+        if isinstance(func, ast.Name):
+            return (
+                func.id in ("sorted", "min", "max")
+                or func.id in self.module_classes
+                or func.id in self.module_sigs
+            )
+        if not isinstance(func, ast.Attribute):
+            return False
+        if isinstance(func.value, ast.Name) and func.value.id not in self.var_types:
+            if func.value.id in self.numpy_aliases:
+                return True
+        return func.attr in ("sort", "split", "rsplit", "replace", "update")
 
     def _lower_call(
         self,
@@ -49,31 +72,12 @@ class _BuiltinsMixin:
         cur_init: set[str],
         *,
         expected_ty: PyrsType | None = None,
-    ) -> CallExpr | MethodCallExpr | MathCallExpr | SetLitExpr | SortedCallExpr | GenReduceExpr:
-        # Allow kwargs on sorted(), list.sort(), dataclass ctors, and np.zeros/ones/empty
-        if node.keywords:
-            is_sorted = isinstance(node.func, ast.Name) and node.func.id == "sorted"
-            is_list_sort = isinstance(node.func, ast.Attribute) and node.func.attr == "sort"
-            is_ctor = isinstance(node.func, ast.Name) and node.func.id in self.module_classes
-            is_np_alloc = (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in self.numpy_aliases
-                and node.func.attr in ("zeros", "ones", "empty", "array")
-            )
-            is_minmax = isinstance(node.func, ast.Name) and node.func.id in ("min", "max")
-            is_split = isinstance(node.func, ast.Attribute) and node.func.attr == "split"
-            is_sibling = isinstance(node.func, ast.Name) and node.func.id in self.module_sigs
-            if not (
-                is_sorted
-                or is_list_sort
-                or is_ctor
-                or is_np_alloc
-                or is_minmax
-                or is_split
-                or is_sibling
-            ):
-                raise self._err(node, "Keyword arguments are not supported on this call")
+    ) -> Expr:
+        special = self._lower_special_call(node, cur_init, expected_ty)
+        if special is not None:
+            return special
+        if node.keywords and not self._accepts_keywords(node.func):
+            raise self._err(node, "Keyword arguments are not supported on this call")
 
         # Attribute calls: math.fn(), np.zeros(), ClassName.static_method(), or recv.method()
         if isinstance(node.func, ast.Attribute):
@@ -196,10 +200,18 @@ class _BuiltinsMixin:
                         target_tys.append(TYPE_MAP[tn.id])
                     elif tn.id in self.known_class_types:
                         target_tys.append(self.known_class_types[tn.id])
+                    elif tn.id in _CONTAINERS and not isinstance(
+                        val_ir.ty, (UnionType, OptionalType)
+                    ):
+                        # The static type already answers the question.
+                        if isinstance(val_ir.ty, _CONTAINERS[tn.id]):
+                            target_tys.append(val_ir.ty)
                     else:
                         raise self._err(tn, f"Unsupported isinstance() type '{tn.id}'")
                 else:
                     raise self._err(tn, "isinstance() type argument must be a type name or tuple")
+            if Type.INT in target_tys:
+                target_tys.append(Type.BOOL)  # bool is a subclass of int
             return IsInstanceExpr(value=val_ir, target_tys=tuple(target_tys), ty=Type.BOOL)
 
         # `set()` empty set constructor
@@ -495,9 +507,16 @@ class _BuiltinsMixin:
                 and args[0].ty.elem == Type.BOOL
             ):
                 return CallExpr(name, args, Type.BOOL, is_builtin=True)
-            raise self._err(
-                node, f"{name}() expects a list[bool], set[bool], or generator expression"
-            )
+            if len(args) == 1:
+                # any(xs) is any(x for x in xs), which tests the truth of each element.
+                var = ast.Name(id="__pyrs_any", ctx=ast.Load())
+                store = ast.Name(id="__pyrs_any", ctx=ast.Store())
+                gen = ast.comprehension(target=store, iter=node.args[0], ifs=[], is_async=0)
+                each = ast.GeneratorExp(elt=var, generators=[gen])
+                call = ast.Call(func=node.func, args=[each], keywords=[])
+                ast.fix_missing_locations(ast.copy_location(call, node))
+                return self._lower_call(call, cur_init)
+            raise self._err(node, f"{name}() expects 1 iterable argument")
         if name in ("min", "max"):
             if (
                 len(args) == 1
@@ -659,6 +678,12 @@ class _BuiltinsMixin:
     def _lower_min_max(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
         """`min(xs)`, `min(xs, default=d)` and `min(xs, key=f)`."""
         options = {kw.arg: kw.value for kw in node.keywords}
+        if len(node.args) > 1 and "key" in options:
+            # min(a, b, key=f) compares the same values as min([a, b], key=f).
+            values = ast.copy_location(ast.List(elts=node.args, ctx=ast.Load()), node)
+            node = ast.copy_location(
+                ast.Call(func=node.func, args=[values], keywords=node.keywords), node
+            )
         if len(node.args) != 1 or not set(options) <= {"key", "default"} or len(options) > 1:
             raise self._err(
                 node,
@@ -742,6 +767,8 @@ class _BuiltinsMixin:
             if p in given:
                 raw = given[p]
                 val = self._lower_expr(raw, cur_init, expected_ty=types[p])
+                if p in callee.iterables and not isinstance(val.ty, ListType):
+                    val = self._lower_iterable(raw, cur_init)
                 out.append(self._coerce_assign(val, types[p], raw))
             elif p in callee.defaults:
                 out.append(callee.defaults[p])

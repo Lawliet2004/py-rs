@@ -95,6 +95,15 @@ def _merge_unknown(known: PyrsType, found: PyrsType) -> PyrsType:
     return known
 
 
+class OuterRetype(Exception):
+    """A nested function learned the element type of a container it captured."""
+
+    def __init__(self, name: str, ty: PyrsType) -> None:
+        super().__init__(f"{name}: {ty}")
+        self.name = name
+        self.ty = ty
+
+
 class _StmtsMixin:
     """Statement lowering mixin for _FunctionLowerer."""
 
@@ -155,6 +164,10 @@ class _StmtsMixin:
                     for t in stmt.targets:
                         cur_init.add(t)
                         cur_declared.add(t)
+            elif isinstance(node, ast.AnnAssign) and node.value is None:
+                declared = self._lower_bare_annotation(node, cur_declared)
+                stmts.extend(declared)
+                cur_declared |= {d.name for d in declared}
             elif isinstance(node, ast.AnnAssign):
                 stmt = self._lower_ann_assign(node, cur_init, cur_declared)
                 stmts.append(stmt)
@@ -254,6 +267,8 @@ class _StmtsMixin:
                         raise self._err(tgt, f"del does not support subscripting '{cty}'")
                     self.mutated_vars.add(vname)
                     stmts.append(DelSubscriptStmt(target=vname, index=idx_ir, container_ty=cty))
+            elif isinstance(node, ast.FunctionDef):
+                self._define_nested(node, in_branch=in_nested_branch)
             elif isinstance(node, ast.Pass):
                 stmts.append(PassStmt())
             elif isinstance(node, ast.Expr):
@@ -537,7 +552,10 @@ class _StmtsMixin:
         if not isinstance(node, ast.Name):
             return
         current = self.var_types.get(node.id)
-        if current is None or node.id in self.param_names or not has_unknown(current):
+        captured = node.id in self.captured_names
+        if current is None or not has_unknown(current):
+            return
+        if node.id in self.param_names and not captured:
             return
         path: list[PyrsType] = []
         ty = current
@@ -557,7 +575,7 @@ class _StmtsMixin:
                 assert isinstance(outer, DictType)
                 learned = DictType(outer.key, learned)
         if learned != current:
-            raise Retype(node.id, learned)
+            raise (OuterRetype if captured else Retype)(node.id, learned)
 
     def _lower_place(self, node: ast.expr, cur_init: set[str]) -> Expr:
         """Lower a container or dataclass that is about to be changed in place."""
@@ -1405,10 +1423,34 @@ class _StmtsMixin:
             orelse=lower_orelse(),
         )
 
+    def _lower_bare_annotation(
+        self, node: ast.AnnAssign, cur_declared: set[str]
+    ) -> list[DeclLocalStmt]:
+        """`x: int` fixes the type of `x`; the value follows in a later assignment."""
+        if not isinstance(node.target, ast.Name):
+            raise self._err(node, "Annotated assignment target must be a simple variable name")
+        name = node.target.id
+        self._validate_ident(name, node.target)
+        ty = self._parse_annotation(node.annotation, allow_none=False)
+        if self.var_types.setdefault(name, ty) != ty:
+            raise self._err(
+                node,
+                f"Cannot redeclare variable '{name}' with type '{ty}' "
+                f"(previously '{self.var_types[name]}')",
+            )
+        return [] if name in cur_declared else [DeclLocalStmt(name=name, ty=ty, is_mut=False)]
+
     def _lower_raise(self, node: ast.Raise, cur_init: set[str]) -> RaiseStmt:
         key_repr = False
-        if node.cause is not None:
-            raise self._err(node.cause, "'raise ... from ...' is not supported")
+        cause = node.cause
+        if cause is not None and not (
+            isinstance(cause, ast.Name)
+            and cause.id in cur_init
+            or isinstance(cause, ast.Constant)
+            and cause.value is None
+        ):
+            # The cause only appears in tracebacks, so a caught exception or None may be dropped.
+            raise self._err(cause, "'raise ... from' accepts a caught exception or None")
         if node.exc is None:
             if self._except_depth == 0:
                 raise self._err(node, "Bare 'raise' is only allowed inside an 'except' block")
@@ -1689,11 +1731,16 @@ class _StmtsMixin:
                 if stmt.name in declared:
                     continue
                 declared.add(stmt.name)
+                needs_value = any(
+                    isinstance(t, TryStmt) and stmt.name in self._assigned_targets([t])
+                    for t in walk(tuple(rest))
+                )
                 result.append(
                     DeclLocalStmt(
                         name=stmt.name,
                         ty=stmt.ty,
-                        is_mut=(stmt.name in self.mutated_vars),
+                        is_mut=needs_value or stmt.name in self.mutated_vars,
+                        needs_value=needs_value,
                     )
                 )
             elif isinstance(stmt, AssignStmt):

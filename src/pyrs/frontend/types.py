@@ -81,6 +81,9 @@ RAISABLE_BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "AssertionError",
         "NotImplementedError",
         "RecursionError",
+        "Exception",
+        "LookupError",
+        "ArithmeticError",
     }
 )
 
@@ -165,6 +168,7 @@ class FuncSig:
     return_ty: PyrsType
     defaults: dict[str, Expr] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)  # only "posonly" and "kwonly" entries
+    iterables: frozenset[str] = frozenset()  # list parameters annotated Iterable[...] or similar
 
 
 @dataclass(frozen=True)
@@ -201,6 +205,21 @@ class MathImports:
         if self.direct_symbols is None:
             return None
         return self.direct_symbols.get(name)
+
+
+# Read-only views from `collections.abc` and `typing`, compiled as the concrete container.
+LIST_LIKE = frozenset({"Sequence", "MutableSequence", "Iterable", "Collection"})
+DICT_LIKE = frozenset({"Mapping", "MutableMapping"})
+
+
+def _generic_name(node: ast.expr) -> str | None:
+    """`List` for `List[int]`, `typing.List[int]` and `collections.abc.Sequence[int]` alike."""
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    if isinstance(node, ast.Attribute):
+        owner = ast.unparse(node.value)
+        return node.attr if owner in ("typing", "t", "collections.abc", "abc") else None
+    return node.id if isinstance(node, ast.Name) else None
 
 
 def _source_line_for(parsed: ParsedSource, lineno: int | None) -> str | None:
@@ -387,8 +406,24 @@ def _parse_type_annotation(
             dtype = _parse_numpy_dtype(node.slice, parsed)
             return ArrayType(dtype=dtype, ndim=ndim)
 
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-        container = node.value.id
+    if isinstance(node, ast.Subscript) and _generic_name(node) is not None:
+        container = _generic_name(node)
+        if container in ("Annotated", "Final"):
+            first = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) else node.slice
+            return _parse_type_annotation(
+                first,
+                parsed=parsed,
+                fallback_node=node,
+                allow_none=allow_none,
+                known_classes=known_classes,
+            )
+        if container == "Literal":
+            values = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            kinds = {type(v.value) for v in values if isinstance(v, ast.Constant)}
+            if len(kinds) == 1 and all(isinstance(v, ast.Constant) for v in values):
+                literal = {int: Type.INT, str: Type.STR, bool: Type.BOOL}.get(kinds.pop())
+                if literal is not None:
+                    return literal
         if container == "Union":
             if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) < 2:
                 raise _make_compile_error(parsed, node, "Union[...] requires at least 2 types")
@@ -412,7 +447,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return _build_union_type([inner, Type.VOID])
-        if container in ("list", "List"):
+        if container in ("list", "List") or container in LIST_LIKE:
             elem_ty = _parse_type_annotation(
                 node.slice,
                 parsed=parsed,
@@ -462,7 +497,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return TupleType((single,))
-        if container in ("dict", "Dict"):
+        if container in ("dict", "Dict") or container in DICT_LIKE:
             if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) != 2:
                 raise _make_compile_error(
                     parsed,
@@ -539,10 +574,13 @@ def _is_ignored_top_level(stmt: ast.stmt) -> bool:
             "pyrs",
             "pyrs.types",
             "typing",
+            "typing_extensions",
+            "collections.abc",
             "dataclasses",
             "numpy",
             "numpy.typing",
         )
     if isinstance(stmt, ast.Import):
-        return all(alias.name in ("pyrs", "typing", "dataclasses", "numpy") for alias in stmt.names)
+        ignored = ("pyrs", "typing", "dataclasses", "numpy", "collections.abc")
+        return all(alias.name in ignored for alias in stmt.names)
     return False

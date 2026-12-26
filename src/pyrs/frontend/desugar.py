@@ -15,6 +15,7 @@ from collections.abc import Iterable
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.scopes import box_nonlocals
 from pyrs.frontend.types import _make_compile_error
 
 RESERVED_PREFIX = "__pyrs_"
@@ -50,6 +51,27 @@ def _as_load(target: ast.expr) -> ast.expr:
 
 def _has_call(node: ast.AST) -> bool:
     return any(isinstance(n, (ast.Call, ast.NamedExpr)) for n in ast.walk(node))
+
+
+_PURE_CALLS = frozenset(
+    {"int", "float", "str", "bool", "len", "abs", "ord", "chr", "round", "repr", "min", "max"}
+    | {"sum", "sorted", "list", "set", "dict", "range", "divmod", "pow", "hex", "bin", "oct"}
+)
+_PURE_METHODS = frozenset(
+    {"strip", "lstrip", "rstrip", "lower", "upper", "split", "get", "isdigit", "isalpha", "join"}
+    | {"startswith", "endswith", "replace", "items", "keys", "values", "copy", "title", "count"}
+)
+
+
+def _is_pure(node: ast.AST) -> bool:
+    """Whether evaluating `node` early can only change when an exception is raised."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call):
+            f = n.func
+            known = isinstance(f, ast.Name) and f.id in _PURE_CALLS
+            if not known and not (isinstance(f, ast.Attribute) and f.attr in _PURE_METHODS):
+                return False
+    return True
 
 
 def _target_names(target: ast.AST) -> list[str]:
@@ -114,6 +136,7 @@ class _ExprRewriter(ast.NodeTransformer):
 
     def __init__(self, owner: Desugarer) -> None:
         self.owner = owner
+        self._key_param = ""
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.expr:
         self.generic_visit(node)
@@ -156,6 +179,7 @@ class _ExprRewriter(ast.NodeTransformer):
             flat: ast.expr = _call("__flatten", self._simplify_nested(outer))
             return _call("set", flat) if isinstance(node, ast.SetComp) else flat
         gen = gens[0]
+        self._materialise(gen)
         node.elt = self._bind_target(gen, node.elt)[0]  # type: ignore[assignment]
         if len(gen.ifs) > 1:
             gen.ifs = [ast.copy_location(ast.BoolOp(op=ast.And(), values=gen.ifs), node)]
@@ -182,9 +206,16 @@ class _ExprRewriter(ast.NodeTransformer):
             return self._simplify(node)
         return node  # `visit_Call` handles the remaining shapes
 
+    def _materialise(self, gen: ast.comprehension) -> None:
+        """`for x in map(int, words)` inside a comprehension may compute the values up front."""
+        lazy = self._lazy_map(gen.iter)
+        if isinstance(lazy, ast.GeneratorExp) and _is_pure(lazy):
+            gen.iter = self._simplify(self._as_list_comp(lazy))
+
     def visit_DictComp(self, node: ast.DictComp) -> ast.expr:
         self.generic_visit(node)
         gen = node.generators[0]
+        self._materialise(gen)
         if len(node.generators) == 1:
             if len(gen.ifs) > 1:
                 gen.ifs = [ast.copy_location(ast.BoolOp(op=ast.And(), values=gen.ifs), node)]
@@ -213,6 +244,7 @@ class _ExprRewriter(ast.NodeTransformer):
                 kw.value = ast.copy_location(self._key_lambda(kw.value), kw.value)
         self.generic_visit(node)
         func = node.func
+        node.args = [self._lazy_map(a) for a in node.args]
         if isinstance(func, ast.Name) and node.args:
             gen = node.args[0]
             if isinstance(gen, ast.GeneratorExp):
@@ -227,6 +259,13 @@ class _ExprRewriter(ast.NodeTransformer):
                     func.id == "sum" and len(node.args) == 1 and len(gen.generators) == 1
                 ):
                     node.args[0] = self._simplify(self._as_list_comp(gen))
+            if func.id in ("enumerate", "zip", "reversed"):
+                node.args = [
+                    self._simplify(self._as_list_comp(a))
+                    if isinstance(a, ast.GeneratorExp) and _is_pure(a)
+                    else a
+                    for a in node.args
+                ]
             if func.id == "enumerate":
                 for kw in list(node.keywords):
                     if kw.arg == "start" and len(node.args) == 1:
@@ -242,6 +281,15 @@ class _ExprRewriter(ast.NodeTransformer):
                         and k.value.value is False
                     )
                 ]
+            elif func.id == "format" and len(node.args) in (1, 2) and not node.keywords:
+                spec = node.args[1] if len(node.args) == 2 else None
+                value = ast.FormattedValue(node.args[0], -1, None)
+                if spec is not None:
+                    value.format_spec = ast.JoinedStr([ast.FormattedValue(spec, -1, None)])
+                    if isinstance(spec, ast.Constant):
+                        value.format_spec = ast.JoinedStr([spec])
+                text = ast.copy_location(ast.JoinedStr([value]), node)
+                return ast.fix_missing_locations(text)
             elif func.id == "reversed" and len(node.args) == 1:
                 return self._reversed(node)
         elif isinstance(func, ast.Attribute):
@@ -256,12 +304,102 @@ class _ExprRewriter(ast.NodeTransformer):
                 return self._format_call(node, func.value.value)
         return node
 
+    def _unpacked(
+        self, node: ast.List | ast.Set, whole: str, make: type, op: ast.operator
+    ) -> ast.expr:
+        """`[*xs, y]` as `list(xs) + [y]`, and `{*a, b}` as `set(a) | {b}`."""
+        self.generic_visit(node)
+        if not any(isinstance(e, ast.Starred) for e in node.elts):
+            return node
+        parts: list[ast.expr] = []
+        group: list[ast.expr] = []
+
+        def flush() -> None:
+            if group:
+                parts.append(
+                    ast.List(elts=[*group], ctx=ast.Load())
+                    if make is ast.List
+                    else ast.Set(elts=[*group])
+                )
+                group.clear()
+
+        for e in node.elts:
+            if isinstance(e, ast.Starred):
+                flush()
+                parts.append(_call(whole, e.value))
+            else:
+                group.append(e)
+        flush()
+        out = parts[0]
+        for p in parts[1:]:
+            out = ast.BinOp(left=out, op=op, right=p)
+        return ast.fix_missing_locations(ast.copy_location(out, node))
+
+    def visit_List(self, node: ast.List) -> ast.expr:
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        return self._unpacked(node, "list", ast.List, ast.Add())
+
+    def visit_Set(self, node: ast.Set) -> ast.expr:
+        return self._unpacked(node, "set", ast.Set, ast.BitOr())
+
+    def visit_Dict(self, node: ast.Dict) -> ast.expr:
+        """`{**a, "k": v}` as `dict(a) | {"k": v}`."""
+        self.generic_visit(node)
+        if None not in node.keys:
+            return node
+        parts: list[ast.expr] = []
+        for k, v in zip(node.keys, node.values, strict=True):
+            if k is None:
+                parts.append(_call("dict", v))
+            elif parts and isinstance(parts[-1], ast.Dict):
+                parts[-1].keys.append(k)
+                parts[-1].values.append(v)
+            else:
+                parts.append(ast.Dict(keys=[k], values=[v]))
+        out = parts[0]
+        for p in parts[1:]:
+            out = ast.BinOp(left=out, op=ast.BitOr(), right=p)
+        return ast.fix_missing_locations(ast.copy_location(out, node))
+
+    def _lazy_map(self, node: ast.expr) -> ast.expr:
+        """`map(f, xs)` and `filter(f, xs)` as the generator expressions they stand for."""
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("map", "filter")
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            return node
+        func, source = node.args
+        var = self.owner.fresh("m")
+        value: ast.expr
+        if isinstance(func, ast.Lambda) and len(func.args.args) == 1 and not func.args.defaults:
+            value = _Substitute({func.args.args[0].arg: _name(var)}).visit(copy.deepcopy(func.body))
+        elif isinstance(func, ast.Constant) and func.value is None and node.func.id == "filter":
+            value = _name(var)
+        elif isinstance(func, (ast.Name, ast.Attribute)):
+            value = self._key_lambda(func).body
+            value = _Substitute({self._key_param: _name(var)}).visit(value)
+        else:
+            return node
+        gen = ast.comprehension(target=_name(var, store=True), iter=source, ifs=[], is_async=0)
+        elt = value
+        if node.func.id == "filter":
+            gen.ifs, elt = [value], _name(var)
+        out = ast.copy_location(ast.GeneratorExp(elt=elt, generators=[gen]), node)
+        for n in ast.walk(out):
+            if isinstance(n, (ast.expr, ast.stmt)) and not hasattr(n, "lineno"):
+                ast.copy_location(n, node)
+        return out
+
     @staticmethod
     def _as_list_comp(gen: ast.GeneratorExp) -> ast.ListComp:
         return ast.copy_location(ast.ListComp(elt=gen.elt, generators=gen.generators), gen)
 
     def _key_lambda(self, func: ast.Name | ast.Attribute) -> ast.Lambda:
-        param = self.owner.fresh("k")
+        param = self._key_param = self.owner.fresh("k")
         body: ast.expr
         if (
             isinstance(func, ast.Attribute)
@@ -424,6 +562,14 @@ class Desugarer:
 
     def function(self, func: ast.FunctionDef) -> ast.FunctionDef:
         func = copy.deepcopy(func)
+        boxed = box_nonlocals(func)
+        if isinstance(boxed, str):
+            raise self.err(
+                func,
+                f"'{boxed}' is rebound with 'nonlocal' but has no plain first assignment",
+                hint=f"Assign '{boxed}' at the start of '{func.name}', before it is used",
+            )
+        func = boxed
         for n in ast.walk(func):
             ident = getattr(n, "id", None) or getattr(n, "arg", None)
             if isinstance(ident, str) and ident.startswith(RESERVED_PREFIX):
@@ -501,6 +647,7 @@ class Desugarer:
         elif isinstance(node, ast.While):
             node.body, node.orelse = self.block(node.body), self.block(node.orelse)
         elif isinstance(node, ast.For):
+            self._for_generator(node)
             self._for_target(node)
             node.body, node.orelse = self.block(node.body), self.block(node.orelse)
         elif isinstance(node, ast.Try):
@@ -660,6 +807,9 @@ class Desugarer:
         target = node.targets[0]
         if not isinstance(target, (ast.Tuple, ast.List)):
             return [node]
+        lazy = self.exprs._lazy_map(node.value)
+        if isinstance(lazy, ast.GeneratorExp):
+            node.value = self.exprs._simplify(self.exprs._as_list_comp(lazy))
         if all(isinstance(e, ast.Name) for e in target.elts):
             return [node]
         return self._swap(target, node.value) or self._unpack(target, node.value, node)
@@ -787,6 +937,40 @@ class Desugarer:
             return [*out, node]
         value = ast.BinOp(left=_as_load(target), op=node.op, right=node.value)
         return [*out, ast.Assign(targets=[target], value=value)]
+
+    # --- for loops over generator expressions ---
+
+    def _for_generator(self, node: ast.For) -> None:
+        """`for x in (f(y) for y in ys if c): body` computes each `x` as the loop reaches it."""
+        gen = self.exprs._lazy_map(node.iter)
+        if not isinstance(gen, ast.GeneratorExp) or len(gen.generators) != 1:
+            return
+        source = gen.generators[0]
+        tmp = self.fresh("g")
+        mapping: dict[str, ast.expr] = {}
+        prefix: list[ast.stmt] = []
+        if isinstance(source.target, ast.Name):
+            mapping[source.target.id] = _name(tmp)
+        else:
+            fresh = {n: self.fresh("g") for n in _target_names(source.target)}
+            target = copy.deepcopy(source.target)
+            for n in ast.walk(target):
+                if isinstance(n, ast.Name):
+                    n.id = fresh[n.id]
+            prefix.append(ast.Assign(targets=[target], value=_name(tmp)))
+            mapping = {n: _name(f) for n, f in fresh.items()}
+        sub = _Substitute(mapping)
+        for cond in source.ifs:
+            test = ast.UnaryOp(op=ast.Not(), operand=sub.visit(cond))
+            prefix.append(ast.If(test=test, body=[ast.Continue()], orelse=[]))
+        prefix.append(ast.Assign(targets=[node.target], value=sub.visit(gen.elt)))
+        for p in prefix:
+            for n in ast.walk(p):
+                if isinstance(n, (ast.expr, ast.stmt)) and not hasattr(n, "lineno"):
+                    ast.copy_location(n, node)
+        node.iter = source.iter
+        node.target = ast.copy_location(_name(tmp, store=True), node)
+        node.body = [*prefix, *node.body]
 
     # --- for targets ---
 

@@ -3,34 +3,44 @@
 from __future__ import annotations
 
 import ast
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.builtins import _BuiltinsMixin
+from pyrs.frontend.calls import Instances, Nested, _CallsMixin
 from pyrs.frontend.classes import (
     ALLOWED_DUNDERS,
     _parse_dataclass_decorator,
     _parse_field_default,
     _self_mutating_methods,
 )
+from pyrs.frontend.constants import infer_type, literal, unsafe_use
 from pyrs.frontend.desugar import desugar_function
 from pyrs.frontend.exprs import _ExprsMixin
+from pyrs.frontend.library import Generic, exported_names, library_modules
 from pyrs.frontend.methods import NotAList, _MethodsMixin
+from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
 from pyrs.frontend.narrowing import _NarrowingMixin
 from pyrs.frontend.parser import ParsedSource
-from pyrs.frontend.stmts import Retype, _StmtsMixin
+from pyrs.frontend.prepare import ConstantValue, prepare
+from pyrs.frontend.scopes import captures, local_names
+from pyrs.frontend.stmts import OuterRetype, Retype, _StmtsMixin
 from pyrs.frontend.types import (
     BUILTIN_EXCEPTIONS,
     FORBIDDEN_IDENTS,
+    LIST_LIKE,
     MATH_CONSTANTS,
     MATH_FUNCTIONS,
     ClassMeta,
     FuncSig,
     MathImports,
     MethodSig,
+    _generic_name,
     _is_docstring_stmt,
     _is_ignored_top_level,
     _make_compile_error,
@@ -54,6 +64,7 @@ from pyrs.ir import (
     PyrsType,
     ReturnStmt,
     Type,
+    called_functions,
     has_unknown,
 )
 
@@ -64,6 +75,8 @@ class _FunctionLowerer(
     _ExprsMixin,
     _BuiltinsMixin,
     _MethodsMixin,
+    _MoreMethodsMixin,
+    _CallsMixin,
 ):
     """Type-checks and lowers a single Python function into FunctionIR."""
 
@@ -82,6 +95,15 @@ class _FunctionLowerer(
         allow_self_param: bool = False,
         hints: dict[str, PyrsType] | None = None,
         infer_empty: bool = True,
+        instances: Instances | None = None,
+        generics: dict[str, Generic] | None = None,
+        library_names: dict[str, tuple[str, str]] | None = None,
+        library_modules: dict[str, str] | None = None,
+        type_env: dict[str, PyrsType] | None = None,
+        nested: dict[str, Nested] | None = None,
+        captured_names: frozenset[str] = frozenset(),
+        lower_other: Callable[..., FunctionIR] | None = None,
+        extract_signature: Callable[..., FuncSig] | None = None,
     ) -> None:
         self.func = func
         self.sig = sig
@@ -99,6 +121,17 @@ class _FunctionLowerer(
         self.known_class_types: dict[str, ClassType] = {
             name: cm.ty for name, cm in self.module_classes.items()
         }
+        self.known_class_types.update(type_env or {})  # type: ignore[arg-type]
+        self.instances = instances or Instances()
+        self.generics = generics or {}
+        self.library_names = library_names or {}
+        self.library_modules = library_modules or {}
+        self.nested: dict[str, Nested] = dict(nested or {})
+        self.captured_names = captured_names
+        self.captures = captures(func, captured_names)
+        self.defined: set[str] = set()  # functions nested here whose `def` has been executed
+        self.lower_other = partial(lower_other, nested=self.nested) if lower_other else None
+        self.extract_signature = extract_signature
         self.allow_self_param = allow_self_param
 
         # Function-wide symbol table: name -> PyrsType
@@ -171,7 +204,7 @@ class _FunctionLowerer(
         # Rewrite declaration/mutability flags cleanly now that full mutation info is known.
         final_stmts = self._finalize_stmts(stmts, declared_so_far=set(self.param_names))
 
-        if any(has_unknown(ty) for ty in self.var_types.values()):
+        if any(has_unknown(t) for n, t in self.var_types.items() if n not in self.captured_names):
             raise _UnresolvedEmpty
         params = tuple(
             ParamIR(
@@ -200,6 +233,7 @@ class _UnresolvedEmpty(Exception):
 def _lower_function(func: ast.FunctionDef, sig: FuncSig, **options: Any) -> _LoweredFunction:
     """Desugar and lower one function, retrying as variable types become known."""
     parsed: ParsedSource = options["parsed"]
+    captured: frozenset[str] = options.get("captured_names", frozenset())
     core = desugar_function(func, parsed)
     not_lists: frozenset[str] = frozenset()
     hints: dict[str, PyrsType] = {}
@@ -218,6 +252,10 @@ def _lower_function(func: ast.FunctionDef, sig: FuncSig, **options: Any) -> _Low
                 raise _make_compile_error(
                     parsed, func, f"Cannot infer one type for variable '{found.name}'"
                 ) from None
+            hints[found.name] = found.ty
+        except OuterRetype as found:
+            if found.name in captured or hints.get(found.name) == found.ty:
+                raise
             hints[found.name] = found.ty
         except _UnresolvedEmpty:
             # Lower once more without inference to report the literal that needs an annotation.
@@ -239,7 +277,11 @@ def _extract_signature(
     parsed: ParsedSource,
     known_classes: dict[str, ClassType] | None = None,
     module_consts: dict[str, ConstDeclIR] | None = None,
+    type_env: dict[str, PyrsType] | None = None,
 ) -> FuncSig:
+    if type_env:
+        known_classes = {**(known_classes or {}), **type_env}  # type: ignore[dict-item]
+
     def err(node: ast.AST, msg: str, hint: str | None = None) -> PyrsCompileError:
         return _make_compile_error(parsed, node, msg, hint=hint)
 
@@ -269,6 +311,7 @@ def _extract_signature(
 
     params: list[tuple[str, PyrsType]] = []
     defaults: dict[str, Expr] = {}
+    iterables: set[str] = set()
     for arg in [*positional, *args.kwonlyargs]:
         if arg.arg in FORBIDDEN_IDENTS:
             raise err(arg, f"Parameter name '{arg.arg}' is reserved in Rust")
@@ -286,10 +329,14 @@ def _extract_signature(
             known_classes=known_classes,
         )
         params.append((arg.arg, ty))
+        if _generic_name(arg.annotation) in LIST_LIKE:
+            iterables.add(arg.arg)
         if arg.arg in raw_defaults:
             raw = raw_defaults[arg.arg]
             if isinstance(raw, ast.Name) and module_consts and raw.id in module_consts:
-                raw = ast.copy_location(ast.Constant(module_consts[raw.id].value.value), raw)
+                known = module_consts[raw.id].value
+                if isinstance(known, ConstExpr):
+                    raw = ast.copy_location(ast.Constant(known.value), raw)
             default, factory = _parse_field_default(raw, ty, parsed)
             if default is None or factory is not None:
                 raise err(raw, "Default values must be immutable literals")
@@ -314,6 +361,7 @@ def _extract_signature(
         return_ty=ret_ty,
         defaults=defaults,
         kinds=kinds,
+        iterables=frozenset(iterables),
     )
 
 
@@ -348,6 +396,128 @@ def _implicit_final(module: ast.Module) -> Callable[[ast.stmt], ast.stmt]:
     return convert
 
 
+_IMPORTS = (ast.Import, ast.ImportFrom)
+
+
+def _hoist_imports(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Treat an import inside a function like one at module level, unless the names clash."""
+
+    def bound(node: ast.stmt) -> dict[str, str]:
+        if isinstance(node, ast.ImportFrom):
+            return {a.asname or a.name: f"{node.module}.{a.name}" for a in node.names}
+        assert isinstance(node, ast.Import)
+        return {a.asname or a.name: a.name for a in node.names}
+
+    known: dict[str, str] = {}
+    for node in body:
+        if isinstance(node, _IMPORTS):
+            known.update(bound(node))
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            known[node.name] = "defined here"
+    hoisted: list[ast.stmt] = []
+    out: list[ast.stmt] = []
+    for node in body:
+        local = (
+            [s for s in node.body if isinstance(s, _IMPORTS)]
+            if isinstance(node, ast.FunctionDef)
+            else []
+        )
+        movable = [
+            s
+            for s in local
+            if all(known.get(n, what) == what for n, what in bound(s).items())
+            and (
+                getattr(s, "module", None) in library_modules() | {"math", "typing"}
+                or isinstance(s, ast.Import)
+                and all(a.name in library_modules() | {"math"} for a in s.names)
+            )
+        ]
+        if movable:
+            assert isinstance(node, ast.FunctionDef)
+            for s in movable:
+                known.update(bound(s))
+            hoisted += movable
+            node = copy.copy(node)
+            node.body = [s for s in node.body if s not in movable] or [ast.Pass()]
+        out.append(node)
+    return [*hoisted, *out]
+
+
+def _lower_constants(
+    constants: dict[str, ConstantValue], users: list[ast.stmt], parsed: ParsedSource
+) -> dict[str, ConstDeclIR]:
+    """Typed declarations of the constants that compiled code can use."""
+    out: dict[str, ConstDeclIR] = {}
+    read = {n.id for u in users for n in ast.walk(u) if isinstance(n, ast.Name)}
+    for name, const in constants.items():
+        try:
+            if name in FORBIDDEN_IDENTS:
+                raise _make_compile_error(parsed, const.node, f"Constant name '{name}' is reserved")
+            out[name] = _lower_constant(name, const, parsed)
+        except PyrsCompileError:
+            # A constant that no function reads may have any value.
+            if name in read:
+                raise
+            continue
+
+        def hides(node: ast.AST, name: str = name) -> bool:
+            return isinstance(node, ast.FunctionDef) and name in local_names(node)
+
+        for user in users:
+            bad = None if hides(user) else unsafe_use(user, name, out[name].ty, hides)
+            if bad is not None:
+                raise _make_compile_error(
+                    parsed,
+                    bad,
+                    f"Module constant '{name}' is a mutable container, and this use could change "
+                    "it or keep a reference to it",
+                    hint=f"Work on a copy, for example list({name}), or pass it as a parameter",
+                )
+    return out
+
+
+def _lower_constant(name: str, const: ConstantValue, parsed: ParsedSource) -> ConstDeclIR:
+    ann = const.annotation
+    if isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name):
+        if ann.value.id in ("Final", "ClassVar"):
+            ann = ann.slice
+    if isinstance(ann, ast.Name) and ann.id == "Final":
+        ann = None
+    if ann is None:
+        ty = infer_type(const.value)
+        if ty is None:
+            raise _make_compile_error(
+                parsed,
+                const.node,
+                f"Cannot infer the type of constant '{name}'",
+                hint="Annotate it, for example: TABLE: Final[dict[str, int]] = {}",
+            )
+    else:
+        ty = _parse_type_annotation(ann, parsed=parsed, fallback_node=const.node, allow_none=False)
+    value = literal(const.value, ty)
+    if value is None:
+        found = infer_type(const.value) or type(const.value).__name__
+        message = f"Final constant '{name}' declared '{ty}' but got '{found}'"
+        if found == ty == Type.INT:
+            message = f"Constant '{name}' does not fit in a 64-bit integer"
+        raise _make_compile_error(parsed, const.node, message)
+    return ConstDeclIR(name=name, ty=ty, value=value)
+
+
+def _reachable_instances(
+    instances: Instances, functions: list[FunctionIR], classes: list[ClassIR]
+) -> list[FunctionIR]:
+    """Generated functions that are really called; earlier inference attempts may leave others."""
+    todo: list[Any] = [*functions, *classes]
+    used: dict[str, FunctionIR] = {}
+    while todo:
+        for name in called_functions(todo.pop()):
+            if name in instances.functions and name not in used:
+                used[name] = instances.functions[name]
+                todo.append(used[name])
+    return list(used.values())
+
+
 def lower_module(
     parsed: ParsedSource,
     *,
@@ -360,6 +530,9 @@ def lower_module(
     `exports` names the functions callable from Python; by default, those without a leading `_`.
     """
     func_nodes: list[ast.FunctionDef] = []
+    generics: dict[str, Generic] = {}
+    library_names: dict[str, tuple[str, str]] = {}
+    library_aliases: dict[str, str] = {}
     dataclass_nodes: list[tuple[ast.ClassDef, bool, bool]] = []
     module_consts: dict[str, ConstDeclIR] = {}
     module_exceptions: dict[str, CustomExceptionIR] = {}
@@ -367,9 +540,26 @@ def lower_module(
     math_direct: dict[str, str] = {}
     numpy_aliases: set[str] = {"np", "numpy"}
 
-    for node in map(_implicit_final(parsed.module), parsed.module.body):
+    prepared = prepare(_hoist_imports(parsed.module.body))
+    for node in map(_implicit_final(parsed.module), prepared.body):
         if isinstance(node, ast.FunctionDef):
-            func_nodes.append(node)
+            if node.type_params:
+                generics[node.name] = Generic(node, parsed, "")
+            else:
+                func_nodes.append(node)
+        elif isinstance(node, ast.Import) and all(a.name in library_modules() for a in node.names):
+            for alias in node.names:
+                library_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module in library_modules():
+            for alias in node.names:
+                if alias.name not in exported_names(node.module):
+                    raise _make_compile_error(
+                        parsed,
+                        node,
+                        f"Unsupported import '{alias.name}' from '{node.module}'",
+                        hint="Supported: " + ", ".join(sorted(exported_names(node.module))),
+                    )
+                library_names[alias.asname or alias.name] = (node.module, alias.name)
         elif isinstance(node, ast.Import) and all(
             a.name in ("math", "numpy", "pyrs", "typing", "dataclasses") for a in node.names
         ):
@@ -527,6 +717,10 @@ def lower_module(
             )
         known_classes[cls_node.name] = ClassType(name=cls_node.name, frozen=frozen)
 
+    defined: list[ast.stmt] = [*func_nodes, *(c for c, _, _ in dataclass_nodes)]
+    defined += [g.node for g in generics.values()]
+    module_consts.update(_lower_constants(prepared.constants, defined, parsed))
+
     # Pass 2: parse dataclass fields and method signatures
     module_classes: dict[str, ClassMeta] = {}
     cls_method_nodes: dict[str, list[tuple[ast.FunctionDef, MethodSig]]] = {}
@@ -675,6 +869,60 @@ def lower_module(
         direct_symbols=math_direct or None,
     )
 
+    instances = Instances()
+    instances.sigs.update(sigs)  # keeps generated names apart from the user's
+
+    def extract(
+        node: ast.FunctionDef,
+        *,
+        parsed: ParsedSource = parsed,
+        type_env: dict[str, PyrsType] | None = None,
+    ) -> FuncSig:
+        return _extract_signature(
+            node,
+            parsed,
+            known_classes=known_classes,
+            module_consts=module_consts,
+            type_env=type_env,
+        )
+
+    def lower_other(
+        node: ast.FunctionDef,
+        sig: FuncSig,
+        *,
+        nested: dict[str, Nested],
+        parsed: ParsedSource = parsed,
+        library: dict[str, Generic] | None = None,
+        **options: Any,
+    ) -> FunctionIR:
+        context = dict(shared)
+        if library is not None:
+            context.update(module_sigs={}, module_consts={}, generics=library, library_names={})
+        elif options.get("captured_names") is None:
+            nested = {}
+        lowered = _lower_function(
+            node, sig, **{**context, "parsed": parsed, "nested": nested, **options}
+        )
+        instances.uses_numpy |= lowered.lowerer.uses_numpy
+        return lowered.ir
+
+    shared: dict[str, Any] = dict(
+        module_sigs=sigs,
+        parsed=parsed,
+        checked_overflow=checked_overflow,
+        math_imports=math_imports,
+        module_consts=module_consts,
+        module_exceptions=module_exceptions,
+        module_classes=module_classes,
+        numpy_aliases=frozenset(numpy_aliases),
+        instances=instances,
+        generics=generics,
+        library_names=library_names,
+        library_modules=library_aliases,
+        lower_other=lower_other,
+        extract_signature=extract,
+    )
+
     # Pass 3: lower dataclass methods
     lowered_classes: list[ClassIR] = []
     for cls_node, frozen, order in dataclass_nodes:
@@ -692,14 +940,8 @@ def lower_module(
             lowered = _lower_function(
                 m_node,
                 full_sig,
-                module_sigs=sigs,
-                parsed=parsed,
-                checked_overflow=checked_overflow,
-                math_imports=math_imports,
-                module_consts=module_consts,
-                module_exceptions=module_exceptions,
-                module_classes=module_classes,
                 allow_self_param=(msig.kind in ("instance", "property")),
+                **shared,
             )
             fn_ir = lowered.ir
             actual_self_mut = "self" in lowered.lowerer.mutated_vars
@@ -736,24 +978,15 @@ def lower_module(
     lowered_func_list: list[FunctionIR] = []
     module_uses_numpy = False
     for func in func_nodes:
-        lowered_fn = _lower_function(
-            func,
-            sigs[func.name],
-            module_sigs=sigs,
-            parsed=parsed,
-            checked_overflow=checked_overflow,
-            math_imports=math_imports,
-            module_consts=module_consts,
-            module_exceptions=module_exceptions,
-            module_classes=module_classes,
-            numpy_aliases=frozenset(numpy_aliases),
-        )
+        lowered_fn = _lower_function(func, sigs[func.name], **shared)
         fn_ir = lowered_fn.ir
         if exports is not None:
             fn_ir = replace(fn_ir, is_private=fn_ir.name not in exports)
         lowered_func_list.append(fn_ir)
         if lowered_fn.lowerer.uses_numpy:
             module_uses_numpy = True
+    lowered_func_list += _reachable_instances(instances, lowered_func_list, lowered_classes)
+    module_uses_numpy |= instances.uses_numpy
     module_ir = ModuleIR(
         name=module_name,
         functions=tuple(lowered_func_list),

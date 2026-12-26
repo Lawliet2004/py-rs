@@ -60,6 +60,9 @@ class _MethodsMixin:
                 if i.ty != Type.INT:
                     raise self._err(a, f"List index must be 'int', got '{i.ty}'")
             return MethodCallExpr(receiver, "__swap", idx, Type.VOID)
+        special = self._lower_optional_method(receiver, node, cur_init)
+        if special is not None:
+            return special
 
         # list[T] methods
         if isinstance(receiver.ty, ListType):

@@ -269,6 +269,15 @@ class _ExprsMixin:
             direct_math = self.math_imports.resolve_direct(name)
             if direct_math in MATH_CONSTANTS:
                 return MathConstExpr(name=direct_math, ty=Type.FLOAT)
+            const = self._library_constant(node)
+            if const is not None:
+                return const
+            if name in self.nested or name in self.module_sigs or name in self.generics:
+                raise self._err(
+                    node,
+                    f"Function '{name}' can only be called, not used as a value",
+                    hint="Call it directly, or pass it as key= to sorted(), min() or max()",
+                )
             raise self._err(node, f"Undefined variable '{name}'")
 
         if isinstance(node, ast.Attribute):
@@ -284,6 +293,9 @@ class _ExprsMixin:
                     f"Unsupported math attribute 'math.{node.attr}'",
                     hint=f"Supported math constants: {', '.join(sorted(MATH_CONSTANTS))}",
                 )
+            const = self._library_constant(node)
+            if const is not None:
+                return const
             recv = self._lower_expr(node.value, cur_init)
             if isinstance(recv.ty, ArrayType):
                 self.uses_numpy = True

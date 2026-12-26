@@ -127,6 +127,33 @@ def _rust_float_literal(value: float) -> str:
 # NumPy helpers depend on `ndarray`, which only array modules link against, so they are emitted
 # inline instead of living in the runtime crate.
 ARRAY_HELPER_DEFS: dict[str, str] = {
+    "py_print": """\
+    thread_local! {
+        static PYTHON_ERROR: std::cell::RefCell<Option<pyo3::PyErr>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The exception behind the most recent `CoreError::Python` on this thread.
+    pub fn take_python_error() -> Option<pyo3::PyErr> {
+        PYTHON_ERROR.with_borrow_mut(Option::take)
+    }
+
+    /// Write text through Python's own `print`, so that redirecting `sys.stdout` works.
+    fn py_print(text: &str, flush: bool) -> Result<(), CoreError> {
+        use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+        pyo3::Python::attach(|py| {
+            let options = PyDict::new(py);
+            options.set_item("end", "")?;
+            options.set_item("flush", flush)?;
+            let print = pyo3::types::PyModule::import(py, "builtins")?.getattr("print")?;
+            print.call((text,), Some(&options)).map(|_| ())
+        })
+        .map_err(|err: pyo3::PyErr| {
+            let message = err.to_string();
+            PYTHON_ERROR.set(Some(err));
+            CoreError::Python(message)
+        })
+    }""",
     "py_arr1_get": """\
     #[inline]
     fn py_arr1_get<T: Copy>(a: ndarray::ArrayView1<'_, T>, idx: i64) -> Result<T, CoreError> {
@@ -207,6 +234,9 @@ EXC_TO_VARIANT: dict[str, str] = {
     "RecursionError": "Recursion",
     "AssertionError": "Assertion",
     "NotImplementedError": "NotImplemented",
+    "Exception": "Exception",
+    "LookupError": "Lookup",
+    "ArithmeticError": "Arithmetic",
 }
 
 EXC_TO_PYO3: dict[str, str] = {

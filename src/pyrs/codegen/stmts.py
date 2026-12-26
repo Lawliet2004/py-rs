@@ -16,6 +16,7 @@ from pyrs.ir import (
     BinOpExpr,
     BinOpKind,
     BreakStmt,
+    ClassType,
     ConstExpr,
     ContinueStmt,
     DeclLocalStmt,
@@ -36,17 +37,21 @@ from pyrs.ir import (
     IndexFieldAssignStmt,
     ListType,
     MethodCallExpr,
+    OptionalType,
     ParamMode,
     PassStmt,
     PlaceAssignStmt,
+    PyrsType,
     RaiseStmt,
     ReturnStmt,
     SetType,
     Stmt,
     TryStmt,
     TupleLitExpr,
+    TupleType,
     TupleUnpackStmt,
     Type,
+    UnionType,
     VarExpr,
     WhileStmt,
     walk,
@@ -63,12 +68,38 @@ def _is_cheap_key(key: Expr) -> bool:
 class _StmtsMixin:
     """Statement and control-flow code emission mixin."""
 
+    def _placeholder(self, ty: PyrsType) -> str:
+        """Some value of type `ty`, for a variable that is always assigned before it is read."""
+        simple = {Type.INT: "0_i64", Type.FLOAT: "0.0_f64", Type.BOOL: "false"}
+        if isinstance(ty, Type) and ty in simple:
+            return simple[ty]
+        if ty == Type.STR:
+            return "String::new()"
+        if isinstance(ty, OptionalType):
+            return "None"
+        if isinstance(ty, TupleType):
+            return "(" + "".join(f"{self._placeholder(e)}, " for e in ty.elems) + ")"
+        if isinstance(ty, UnionType):
+            first = ty.variants[0]
+            return f"{ty.enum_name}::{ty.variant_name(first)}({self._placeholder(first)})"
+        if isinstance(ty, ClassType):
+            fields = ", ".join(
+                f"{_rust_ident(f.name)}: {self._placeholder(f.ty)}"
+                for f in self._class_map[ty.name].fields
+            )
+            return f"{_rust_ident(ty.name)} {{ {fields} }}"
+        return "Default::default()"
+
     def _emit_stmt(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
         pad = " " * indent
 
         if isinstance(stmt, DeclLocalStmt):
             mut_kw = "mut " if stmt.is_mut else ""
-            return [f"{pad}let {mut_kw}{_rust_ident(stmt.name)}: {stmt.ty.rust_type()};"]
+            decl = f"{pad}let {mut_kw}{_rust_ident(stmt.name)}: {stmt.ty.rust_type()}"
+            if stmt.needs_value:
+                allow = f"{pad}#[allow(unused_assignments)]"
+                return [allow, f"{decl} = {self._placeholder(stmt.ty)};"]
+            return [f"{decl};"]
 
         if isinstance(stmt, AssignStmt):
             val_code = self._emit_expr(stmt.value, checked=checked)
@@ -814,7 +845,9 @@ class _StmtsMixin:
                     # A 64-bit limit is not an error CPython would raise, so `except Exception`
                     # must not turn it into a wrong answer.
                     limit = self._next_tmp("limit")
-                    lines.append(f"{ipad}    Err({limit} @ CoreError::Limit(_)) => {{")
+                    also = " | CoreError::Python(_)" if self._calls_python else ""
+                    pattern = f"(CoreError::Limit(_){also})" if also else "CoreError::Limit(_)"
+                    lines.append(f"{ipad}    Err({limit} @ {pattern}) => {{")
                     lines.extend(
                         self._raise_err_expr(
                             limit, pad=ipad + "        ", indent=inner_indent + 8, checked=checked

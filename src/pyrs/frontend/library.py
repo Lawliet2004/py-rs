@@ -1,0 +1,135 @@
+"""Library functions that are themselves written in typed Python and compiled on demand.
+
+`stdlib/<module>.py` holds generic functions such as `def heappush[T](heap: list[T], item: T)`.
+A call instantiates the function for the argument types, so it costs nothing when unused. The
+files are ordinary Python, which lets the tests compare them with the real standard library.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+
+from pyrs.frontend.parser import ParsedSource, parse_file
+from pyrs.ir import (
+    DictType,
+    ListType,
+    OptionalType,
+    PyrsType,
+    SetType,
+    TupleType,
+    Type,
+    has_unknown,
+)
+
+STDLIB_DIR = Path(__file__).parent / "stdlib"
+
+
+@dataclass(frozen=True)
+class TypeVarType:
+    """Placeholder for a type parameter while a generic call is being matched."""
+
+    name: str
+    is_numeric: bool = False
+    is_copy: bool = False
+    is_hashable: bool = True
+    is_move_type: bool = True
+
+    def rust_type(self) -> str:
+        raise AssertionError(f"Type parameter '{self.name}' was not replaced")
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class Generic:
+    """A function whose signature mentions type parameters."""
+
+    node: ast.FunctionDef
+    parsed: ParsedSource
+    module: str  # "" for functions defined by the user
+
+    @property
+    def type_params(self) -> tuple[str, ...]:
+        return tuple(p.name for p in self.node.type_params if isinstance(p, ast.TypeVar))
+
+
+@cache
+def load_library(module: str) -> dict[str, Generic]:
+    """Functions available from the compiled version of a standard library module."""
+    path = STDLIB_DIR / f"{module.replace('.', '_')}.py"
+    if not path.is_file():
+        return {}
+    parsed = parse_file(path)
+    return {
+        n.name: Generic(n, parsed, module)
+        for n in parsed.module.body
+        if isinstance(n, ast.FunctionDef)
+    }
+
+
+# Constants of otherwise unsupported modules.
+LIBRARY_CONSTANTS: dict[str, dict[str, int | float | str]] = {
+    "string": {
+        "ascii_lowercase": "abcdefghijklmnopqrstuvwxyz",
+        "ascii_uppercase": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "ascii_letters": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "digits": "0123456789",
+        "hexdigits": "0123456789abcdefABCDEF",
+        "octdigits": "01234567",
+        "punctuation": "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+        "whitespace": " \t\n\r\x0b\x0c",
+        "printable": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
+    },
+    "sys": {"maxsize": 2**63 - 1},
+}
+
+# Modules whose supported names come from the compiler itself.
+SPECIAL_NAMES: dict[str, frozenset[str]] = {
+    "collections": frozenset({"deque", "defaultdict", "Counter"}),
+    "copy": frozenset({"copy", "deepcopy"}),
+}
+
+
+def library_modules() -> frozenset[str]:
+    files = {p.stem for p in STDLIB_DIR.glob("*.py")}
+    return frozenset(files | LIBRARY_CONSTANTS.keys() | SPECIAL_NAMES.keys())
+
+
+def exported_names(module: str) -> set[str]:
+    names = {n for n in load_library(module) if not n.startswith("_")}
+    names |= LIBRARY_CONSTANTS.get(module, {}).keys()
+    return names | SPECIAL_NAMES.get(module, frozenset())
+
+
+def unify(pattern: PyrsType, actual: PyrsType, env: dict[str, PyrsType]) -> None:
+    """Learn type parameters by matching a parameter type against an argument type."""
+    if isinstance(pattern, TypeVarType):
+        known = env.get(pattern.name)
+        if actual == Type.UNKNOWN:
+            return
+        if known is None or (has_unknown(known) and not has_unknown(actual)):
+            env[pattern.name] = actual
+        elif {known, actual} == {Type.INT, Type.FLOAT}:
+            env[pattern.name] = Type.FLOAT
+        return
+    if isinstance(pattern, ListType) and isinstance(actual, (ListType, SetType)):
+        unify(pattern.elem, actual.elem, env)
+    elif isinstance(pattern, SetType) and isinstance(actual, SetType):
+        unify(pattern.elem, actual.elem, env)
+    elif isinstance(pattern, DictType) and isinstance(actual, DictType):
+        unify(pattern.key, actual.key, env)
+        unify(pattern.value, actual.value, env)
+    elif isinstance(pattern, OptionalType):
+        unify(pattern.inner, actual.inner if isinstance(actual, OptionalType) else actual, env)
+    elif isinstance(pattern, TupleType) and isinstance(actual, TupleType):
+        for p, a in zip(pattern.elems, actual.elems, strict=False):
+            unify(p, a, env)
+    elif isinstance(pattern, ListType) and isinstance(actual, DictType):
+        unify(pattern.elem, actual.key, env)
+    elif isinstance(pattern, ListType) and actual == Type.STR:
+        unify(pattern.elem, Type.STR, env)

@@ -87,6 +87,43 @@ class _MethodsMixin:
             )
         raise AssertionError(f"Unhandled list method: {expr!r}")
 
+    def _emit_str_search(self, method: str, ref_s: str, expr: MethodCallExpr, checked: bool) -> str:
+        """`find`, `count`, `startswith` and friends restricted to `[start, stop)`."""
+        sub = self._emit_str_view(expr.args[0], checked=checked)
+        start = self._emit_expr(expr.args[1], checked=checked)
+        stop = (
+            f"Some({self._emit_expr(expr.args[2], checked=checked)})"
+            if len(expr.args) == 3
+            else "None"
+        )
+        name = {"index": "find", "rindex": "rfind"}.get(method, method)
+        call = f"{self._use_helper(f'py_str_{name}_in')}({ref_s}, {sub}, {start}, {stop})"
+        if method in ("index", "rindex"):
+            return self._prop(f"{self._use_helper('py_str_found')}({call})")
+        return call
+
+    def _emit_list_index(self, expr: MethodCallExpr, *, checked: bool) -> str:
+        assert isinstance(expr.receiver.ty, ListType)
+        ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
+        tmp = self._next_tmp("wanted")
+        val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+        start = self._emit_expr(expr.args[1], checked=checked) if len(expr.args) > 1 else "0_i64"
+        stop = "None"
+        if len(expr.args) == 3:
+            stop = f"Some({self._emit_expr(expr.args[2], checked=checked)})"
+        if expr.method == "tuple_index":
+            message = '"tuple.index(x): x not in tuple".to_string()'
+        elif self._index_error_names_value:
+            self._use_helper("PyRepr")
+            message = f'format!("{{}} is not in list", PyRepr::py_repr({tmp}))'
+        else:
+            message = '"list.index(x): x not in list".to_string()'
+        call = (
+            f"{self._use_helper('py_list_index')}({ref_xs}, {tmp}, {start}, {stop})"
+            f".ok_or_else(|| CoreError::Value({message}))"
+        )
+        return self._prop(f"(match {val_ref} {{ {tmp} => {call} }})")
+
     def _hoist_bound(self, expr: Expr, *, checked: bool) -> tuple[str, str]:
         if isinstance(expr, NoneExpr):
             return "", "None"
@@ -99,11 +136,8 @@ class _MethodsMixin:
             if method == "copy":
                 ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"(*({ref_xs})).clone()"
-            if method == "index":
-                helper = self._use_helper("py_list_index")
-                ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
-                val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return self._prop(f"{helper}({ref_xs}, {val_ref})")
+            if method in ("index", "index_in", "tuple_index"):
+                return self._emit_list_index(expr, checked=checked)
             if method == "count":
                 ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
                 val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
@@ -141,6 +175,18 @@ class _MethodsMixin:
             if method == "update":
                 pre, other = self._hoist_other(expr, checked=checked)
                 return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
+            if method in ("difference_update", "intersection_update"):
+                pre, other = self._hoist_other(expr, checked=checked)
+                keep = "" if method == "intersection_update" else "!"
+                return self._block(pre, f"({place}).retain(|__x| {keep}({other}).contains(__x))")
+            if method == "symmetric_difference_update":
+                pre, other = self._hoist_other(expr, checked=checked)
+                tmp = self._next_tmp("set")
+                return self._block(
+                    pre,
+                    f"let {tmp} = ({place}).symmetric_difference({other}).cloned()"
+                    f".collect::<std::collections::HashSet<_>>(); *({place}) = {tmp};",
+                )
             if method == "add":
                 pre, arg = self._hoist(expr.args[0], checked=checked)
                 return self._block(pre, f"let _ = ({place}).insert({arg});")
@@ -224,8 +270,28 @@ class _MethodsMixin:
                 helper = self._use_helper("py_str_rsplit")
                 arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
                 return self._prop(f"{helper}({ref_s}, {arg_ref})")
-            if method == "isalpha":
-                return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all(|c| c.is_alphabetic()))"
+            if method in ("isalpha", "isdecimal", "isnumeric"):
+                return f"{self._use_helper(f'py_str_{method}')}({ref_s})"
+            if method == "isascii":
+                return f"({ref_s}).is_ascii()"
+            if method.endswith("__in"):
+                return self._emit_str_search(method.removesuffix("__in"), ref_s, expr, checked)
+            if method == "replacen":
+                old, new = (self._emit_str_view(a, checked=checked) for a in expr.args[:2])
+                count = self._emit_expr(expr.args[2], checked=checked)
+                return f"{self._use_helper('py_str_replacen')}({ref_s}, {old}, {new}, {count})"
+            if method.startswith("pad"):
+                width = self._emit_expr(expr.args[0], checked=checked)
+                fill = self._emit_str_view(expr.args[1], checked=checked)
+                helper = self._use_helper("py_str_pad")
+                return self._prop(f"{helper}({ref_s}, {width}, {fill}, '{method[3:]}')")
+            if method == "rsplitn":
+                sep = self._emit_str_view(expr.args[0], checked=checked)
+                limit = self._emit_expr(expr.args[1], checked=checked)
+                return self._prop(f"{self._use_helper('py_str_rsplitn')}({ref_s}, {sep}, {limit})")
+            if method in ("splitn_ws", "expandtabs"):
+                n = self._emit_expr(expr.args[0], checked=checked)
+                return f"{self._use_helper(f'py_str_{method}')}({ref_s}, {n})"
             if method == "isspace":
                 helper = self._use_helper("py_is_space")
                 return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all({helper}))"

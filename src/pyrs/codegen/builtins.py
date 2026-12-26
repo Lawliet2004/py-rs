@@ -213,6 +213,18 @@ class _BuiltinsMixin:
             return self._block(setup, self._prop(f"{_rust_ident(expr.func_name)}({args_code})"))
 
         name = expr.func_name
+        if name == "__print":
+            text = self._emit_ref_expr(expr.args[0], checked=checked)
+            flush = self._emit_expr(expr.args[1], checked=checked)
+            return self._prop(f"{self._use_helper('py_print')}({text}, {flush})")
+        if name == "__join_str":
+            src = self._emit_comp_iter_source(expr.args[0], checked=checked)
+            sep = self._emit_str_view(expr.args[1], checked=checked)
+            assert isinstance(expr.args[0].ty, ListType)
+            tmp = self._next_tmp("item")
+            with self._shadowing(tmp):
+                shown = self._emit_str_of(VarExpr(tmp, expr.args[0].ty.elem), checked=checked)
+            return f"({src}).map(|{tmp}| {shown}).collect::<Vec<String>>().join({sep})"
         if name == "__range":
             return f"({self._emit_comp_iter_source(expr, checked=checked)}).collect::<Vec<i64>>()"
         if name == "__flatten":

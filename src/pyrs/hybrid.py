@@ -9,19 +9,23 @@ function behind each one for inputs that compiled code cannot represent.
 from __future__ import annotations
 
 import ast
+import copy
 import functools
 import sys
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FunctionType, ModuleType
 from typing import Any
 
 from pyrs.errors import PyrsBuildError, PyrsCompileError
+from pyrs.frontend.constants import unsafe_use
 from pyrs.frontend.parser import ParsedSource, parse_file
+from pyrs.frontend.prepare import ConstantValue, prepare
+from pyrs.frontend.scopes import local_names
 from pyrs.frontend.typecheck import lower_module
-from pyrs.ir import ArrayType, FunctionIR, ParamMode
+from pyrs.ir import ArrayType, CallExpr, FunctionIR, ModuleIR, ParamMode, walk
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,7 @@ class _Plan:
     report: AccelerationReport
     shared: list[ast.stmt]
     functions: dict[str, ast.FunctionDef]
+    constants: dict[str, Any] = field(default_factory=dict)
 
     def closure(self, name: str) -> list[ast.stmt]:
         """`name` with every compiled function it needs, plus shared constants and imports."""
@@ -111,11 +116,22 @@ class _Plan:
             if cur not in needed:
                 needed.add(cur)
                 todo += _reads(self.functions[cur]) & self.functions.keys()
-        return [*self.shared, *(f for n, f in self.functions.items() if n in needed)]
+        # Constants and generic functions are only worth analysing where they are used.
+        reads = {name for f in needed for name in _reads(self.functions[f])}
+        for node in reversed(self.shared):
+            if isinstance(node, ast.FunctionDef) and node.name in reads:
+                reads |= _reads(node)
+        shared = [
+            node
+            for node in self.shared
+            if isinstance(node, (ast.Import, ast.ImportFrom)) or _bound_names(node) & reads
+        ]
+        return [*shared, *(f for n, f in self.functions.items() if n in needed)]
 
 
-def _plan(parsed: ParsedSource) -> _Plan:
-    body = [part for node in parsed.module.body for part in _split_import(node)]
+def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
+    prepared = prepare(parsed.module.body)
+    body = [part for node in prepared.body for part in _split_import(node)]
     times_bound: dict[str, int] = {}
     for node in body:
         for name in _bound_names(node):
@@ -126,10 +142,20 @@ def _plan(parsed: ParsedSource) -> _Plan:
     # A module needs at least one function to be compiled.
     probe = ast.parse("def pyrs_probe() -> None:\n    pass").body[0]
     shared: list[ast.stmt] = []
+    constants: dict[str, Any] = {}
     opaque: set[str] = set(rebound)
+    for name, const in prepared.constants.items():
+        node = _as_literal(const)
+        if name not in stale and _constant_is_safe(parsed, name, node, probe):
+            shared.append(node)
+            constants[name] = const.value
+        else:
+            opaque.add(name)
     all_functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.FunctionDef) and node.type_params and node.name not in rebound:
+                shared.append(node)
             all_functions.append(node)
             continue
         names = _bound_names(node)
@@ -153,16 +179,19 @@ def _plan(parsed: ParsedSource) -> _Plan:
             reasons[fn.name] = "Async functions are not supported"
         elif "*" in times_bound:
             reasons[fn.name] = "A star import may redefine any name in this module"
+        elif fn.type_params:
+            reasons[fn.name] = "Generic: compiled into the functions that call it"
         elif fn.decorator_list:
             reasons[fn.name] = "Decorated functions are left unchanged"
         else:
             candidates[fn.name] = fn
 
+    generic = {n.name for n in shared if isinstance(n, ast.FunctionDef)}
     plan = _Plan(AccelerationReport(parsed.filename, ()), shared, candidates)
     changed = True
     while changed:
         changed = False
-        unavailable = opaque | reasons.keys()
+        unavailable = opaque | (reasons.keys() - generic)
         for name, fn in list(candidates.items()):
             blocked = sorted((_reads(fn) - _locals(fn)) & unavailable)
             reason = (
@@ -180,7 +209,49 @@ def _plan(parsed: ParsedSource) -> _Plan:
         FunctionReport(f.name, f.lineno, f.name in candidates, reasons.get(f.name))
         for f in all_functions
     )
-    return _Plan(AccelerationReport(parsed.filename, functions), shared, candidates)
+    report = AccelerationReport(parsed.filename, functions)
+    return _Plan(report, shared, candidates, constants)
+
+
+def _as_literal(const: ConstantValue) -> ast.stmt:
+    """The constant with its value written out, so that it does not depend on other constants."""
+    try:
+        value = ast.parse(repr(const.value), mode="eval").body
+    except (SyntaxError, RecursionError):
+        return const.node
+    if any(isinstance(n, ast.Name) and n.id in ("inf", "nan") for n in ast.walk(value)):
+        return const.node
+    for n in ast.walk(value):
+        if isinstance(n, ast.expr):
+            ast.copy_location(n, const.node)
+    node = copy.copy(const.node)
+    assert isinstance(node, (ast.Assign, ast.AnnAssign))
+    node.value = value
+    return node
+
+
+def _constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: ast.stmt) -> bool:
+    """Whether compiled code may keep its own copy of a module-level constant."""
+    module = ast.Module(body=[node, probe], type_ignores=[])
+    try:
+        ir = lower_module(replace(parsed, module=module), module_name="pyrs_probe")
+    except PyrsCompileError:
+        return False
+    found = next((c for c in ir.constants if c.name == name), None)
+    if found is None:
+        return False
+
+    def hides(fn: ast.AST) -> bool:
+        return isinstance(fn, ast.FunctionDef) and name in local_names(fn)
+
+    # The defining statement binds the name; every other statement may only read it.
+    rest = [n for n in parsed.module.body if name not in _bound_names(n) or _is_function(n)]
+    body = ast.Module(body=rest, type_ignores=[])
+    return unsafe_use(body, name, found.ty, hides) is None
+
+
+def _is_function(node: ast.stmt) -> bool:
+    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
 
 
 def _locals(fn: ast.FunctionDef) -> set[str]:
@@ -197,14 +268,18 @@ def analyze_file(path: str | Path) -> AccelerationReport:
 
 
 def with_fallback(
-    compiled: Callable[..., Any], original: Callable[..., Any], fn_ir: FunctionIR
+    compiled: Callable[..., Any],
+    original: Callable[..., Any],
+    fn_ir: FunctionIR,
+    *,
+    has_output: bool = False,
 ) -> Callable[..., Any]:
     """Call `compiled`, repeating the call in Python for inputs that Rust cannot represent.
 
-    Compiled functions have no side effects other than writing to NumPy arguments, so a call that
-    failed can be repeated safely unless it writes to one.
+    Compiled functions have no side effects other than writing to NumPy arguments and printing
+    (`has_output`), so a call that failed can be repeated safely unless it does one of these.
     """
-    writes = any(
+    writes = has_output or any(
         isinstance(p.ty, ArrayType) and p.mode == ParamMode.BORROW_MUT for p in fn_ir.params
     )
     if writes:
@@ -227,6 +302,33 @@ def with_fallback(
         result = guarded
     result.__pyrs_compiled__ = compiled
     return result  # type: ignore[no-any-return]
+
+
+def functions_with_output(module_ir: ModuleIR) -> set[str]:
+    """Functions that may print, directly or through the functions they call."""
+    calls = {
+        f.name: {n.func_name for n in walk(f) if isinstance(n, CallExpr)}
+        for f in module_ir.functions
+    }
+    if any(isinstance(n, CallExpr) and n.func_name == "__print" for n in walk(module_ir.classes)):
+        return set(calls)
+    found = {name for name, used in calls.items() if "__print" in used}
+    while more := {n for n, used in calls.items() if used & found} - found:
+        found |= more
+    return found
+
+
+def _same(live: object, value: object) -> bool:
+    """Equality that also tells 1 from 1.0 and True, at any depth."""
+    if type(live) is not type(value):
+        return False
+    if isinstance(live, dict) and isinstance(value, dict):
+        return _same(list(live.items()), list(value.items()))
+    if isinstance(live, (list, tuple)) and isinstance(value, (list, tuple)):
+        return len(live) == len(value) and all(map(_same, live, value))
+    if isinstance(live, set):
+        return live == value and {type(x) for x in live} == {type(x) for x in value}  # type: ignore[attr-defined]
+    return repr(live) == repr(value)
 
 
 def accelerate(
@@ -252,6 +354,10 @@ def accelerate(
 
     parsed = parse_file(filename)
     plan = _plan(parsed)
+    stale = {n for n, v in plan.constants.items() if not _same(getattr(module, n, None), v)}
+    if stale:
+        # Something changed these constants after they were defined.
+        plan = _plan(parsed, frozenset(stale))
     live = {}
     for name in plan.functions:
         fn = getattr(module, name, None)
@@ -284,8 +390,12 @@ def accelerate(
             )
             continue
         by_name = {f.name: f for f in module_ir.functions}
+        printing = functions_with_output(module_ir)
         for name in names:
-            setattr(module, name, with_fallback(getattr(native, name), live[name], by_name[name]))
+            wrapped = with_fallback(
+                getattr(native, name), live[name], by_name[name], has_output=name in printing
+            )
+            setattr(module, name, wrapped)
 
     functions = []
     for f in plan.report.functions:

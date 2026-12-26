@@ -117,6 +117,8 @@ class _ExprsMixin:
             cname = _rust_ident(expr.name)
             if expr.ty == Type.STR:
                 return f"{cname}.to_string()"
+            if not isinstance(expr.ty, Type):
+                return f"(*{cname})" if expr.ty.is_copy else f"(*{cname}).clone()"
             return cname
 
         if isinstance(expr, SomeExpr):
