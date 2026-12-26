@@ -735,6 +735,8 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         })
         .map_err(python_error)
     }""",
+    # The accessors below leave the check of the bounds to ndarray, and ask this one only for the
+    # error: a second check before each access makes kernels such as convolutions 3 times slower.
     "py_arr_at": """\
     #[inline]
     fn py_arr_at(idx: i64, len: usize, axis: usize) -> Result<usize, CoreError> {
@@ -749,7 +751,14 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
     "py_arr1_get": """\
     #[inline]
     fn py_arr1_get<T: Copy>(a: ndarray::ArrayView1<'_, T>, idx: i64) -> Result<T, CoreError> {
-        Ok(a[py_arr_at(idx, a.len(), 0)?])
+        let at = if idx < 0 { idx + a.len() as i64 } else { idx };
+        match a.get(usize::try_from(at).unwrap_or(usize::MAX)) {
+            Some(found) => Ok(*found),
+            None => {
+                py_arr_at(idx, a.len(), 0)?;
+                Err(CoreError::Index(String::new()))
+            }
+        }
     }""",
     "py_arr1_set": """\
     #[inline]
@@ -758,9 +767,18 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         idx: i64,
         val: T,
     ) -> Result<(), CoreError> {
-        let at = py_arr_at(idx, a.len(), 0)?;
-        a[at] = val;
-        Ok(())
+        let len = a.len();
+        let at = if idx < 0 { idx + len as i64 } else { idx };
+        match a.get_mut(usize::try_from(at).unwrap_or(usize::MAX)) {
+            Some(slot) => {
+                *slot = val;
+                Ok(())
+            }
+            None => {
+                py_arr_at(idx, len, 0)?;
+                Err(CoreError::Index(String::new()))
+            }
+        }
     }""",
     "py_arr2_get": """\
     #[inline]
@@ -769,7 +787,18 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         i: i64,
         j: i64,
     ) -> Result<T, CoreError> {
-        Ok(a[[py_arr_at(i, a.nrows(), 0)?, py_arr_at(j, a.ncols(), 1)?]])
+        let (rows, cols) = (a.nrows(), a.ncols());
+        let ri = if i < 0 { i + rows as i64 } else { i };
+        let cj = if j < 0 { j + cols as i64 } else { j };
+        let [ri, cj] = [ri, cj].map(|at| usize::try_from(at).unwrap_or(usize::MAX));
+        match a.get([ri, cj]) {
+            Some(found) => Ok(*found),
+            None => {
+                py_arr_at(i, rows, 0)?;
+                py_arr_at(j, cols, 1)?;
+                Err(CoreError::Index(String::new()))
+            }
+        }
     }""",
     "py_arr2_set": """\
     #[inline]
@@ -779,9 +808,21 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         j: i64,
         val: T,
     ) -> Result<(), CoreError> {
-        let at = [py_arr_at(i, a.nrows(), 0)?, py_arr_at(j, a.ncols(), 1)?];
-        a[at] = val;
-        Ok(())
+        let (rows, cols) = (a.nrows(), a.ncols());
+        let ri = if i < 0 { i + rows as i64 } else { i };
+        let cj = if j < 0 { j + cols as i64 } else { j };
+        let [ri, cj] = [ri, cj].map(|at| usize::try_from(at).unwrap_or(usize::MAX));
+        match a.get_mut([ri, cj]) {
+            Some(slot) => {
+                *slot = val;
+                Ok(())
+            }
+            None => {
+                py_arr_at(i, rows, 0)?;
+                py_arr_at(j, cols, 1)?;
+                Err(CoreError::Index(String::new()))
+            }
+        }
     }""",
 }
 

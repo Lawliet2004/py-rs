@@ -1,4 +1,4 @@
-"""Benchmark suite comparing CPython vs py-rs v1.0 across all workloads."""
+"""Benchmark suite comparing CPython vs py-rs across all workloads."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from pyrs import build_file
+from pyrs import __version__, build_file
 from pyrs.builder.loader import load_extension
 
 SUITE_DIR = Path(__file__).resolve().parent
@@ -148,7 +148,7 @@ def main() -> None:
         rows.append(("conv3x3(200x200 vs py)", t_conv_py, t_conv_rs))
         rows.append(("conv3x3(200x200 vs np)", t_conv_vec, t_conv_rs))
 
-    print("\n=== py-rs v1.0 Benchmark Suite ===")
+    print(f"\n=== py-rs v{__version__} Benchmark Suite ===")
     print(f"{'Benchmark':<26} | {'Baseline (ms)':>13} | {'py-rs (ms)':>10} | {'Speedup':>9}")
     print("-" * 68)
     for name, base_ms, rs_ms in rows:

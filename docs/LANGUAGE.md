@@ -8,6 +8,10 @@ refused while compiling, with the place in the source and usually a hint. `pyrs.
 the Python function when an argument does not fit exactly: an `int` for a `float`, a `defaultdict`
 for a `dict`, a number beyond 64 bits.
 
+`pyrs.accelerate()` does not replace your classes. A function that takes or returns their objects stays
+on CPython, unless only compiled functions call it. `pyrs build FILE` compiles the classes of the file
+as well; objects of classes from other files cannot cross between Python and compiled code.
+
 ---
 
 ## 1. Types

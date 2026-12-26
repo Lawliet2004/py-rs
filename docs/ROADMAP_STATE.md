@@ -1,6 +1,6 @@
 # Roadmap state
 
-Updated 2026-12-26, version 1.2.0. "Done" means compiled, tested against CPython on Python 3.12 to
+Updated 2026-12-27, version 1.2.0. "Done" means compiled, tested against CPython on Python 3.12 to
 3.14, and documented in [LANGUAGE.md](LANGUAGE.md).
 
 | Wave | Scope | State | What is missing |
@@ -19,7 +19,8 @@ Updated 2026-12-26, version 1.2.0. "Done" means compiled, tested against CPython
 
 ## Next, by use in real code
 
-1. Values of any type at the boundary of a function, so that fewer functions stay on CPython.
+1. Objects of your own classes, and values of any type, at the boundary of a function with
+   `accelerate()`, also from other files. Today such functions stay on CPython.
 2. `re` with literal patterns and `json.dumps`.
 3. Module variables that change (`global`).
 4. Cheaper passing of large lists, bounds checks and text loops.

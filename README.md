@@ -34,21 +34,21 @@ Python is fast to write but slow on CPU-bound loops. Reaching for native speed u
 
 ---
 
-## Benchmarks (v1.1.0)
+## Benchmarks (v1.2.0)
 
-Measured on Linux x86_64 (Python 3.12, Rust 1.99, `--release`, checked overflow enabled by default) via `python benchmarks/suite/run.py`:
+Measured on Linux x86_64 (Python 3.12, Rust 1.99, `--release`, checked overflow enabled by default) via `python benchmarks/suite/run.py`; each row is the middle one of three runs:
 
 | Benchmark | Baseline (ms) | py-rs (ms) | Speedup |
 | :--- | ---: | ---: | ---: |
-| `count_primes(100_000)` | 55.09 | 2.09 | **26.3x** |
-| `nbody(@dataclass, 20k)` | 66.29 | 0.77 | **85.8x** |
-| `word_frequency(dict/str)` | 3.30 | 0.79 | **4.2x** |
-| `tokenizer(union/exc)` | 6.79 | 1.79 | **3.8x** |
-| `mandelbrot(160x160 np)` | 44.78 | 1.11 | **40.4x** |
-| `conv3x3(200x200 vs pure Python)` | 41.13 | 0.08 | **547.5x** |
-| `conv3x3(200x200 vs NumPy vectorized)` | 0.16 | 0.08 | **2.1x** |
+| `count_primes(100_000)` | 58.25 | 2.10 | **27.8x** |
+| `nbody(@dataclass, 20k)` | 66.74 | 0.84 | **79.0x** |
+| `word_frequency(dict/str)` | 3.29 | 0.83 | **4.0x** |
+| `tokenizer(union/exc)` | 7.12 | 1.49 | **4.8x** |
+| `mandelbrot(160x160 np)` | 46.03 | 1.12 | **41.2x** |
+| `conv3x3(200x200 vs pure Python)` | 41.56 | 0.04 | **1106x** |
+| `conv3x3(200x200 vs NumPy vectorized)` | 0.17 | 0.04 | **4.6x** |
 
-Speedups come from replacing interpreted Python loops. Numeric loops gain the most (25-100x, more for array kernels), dict and string code gains 2-6x, and tiny functions called in a loop get *slower*, because each call into native code costs about 0.1 µs.
+Speedups come from replacing interpreted Python loops. Numeric loops gain the most (25-100x, more for array kernels), dict and string code gains 2-6x, and tiny functions called in a loop get *slower*, because each call into native code costs about 0.1 µs. Lists, dicts and sets are copied on the way in and out (about 10 ns for each number of a list), NumPy arrays are not.
 
 ---
 
@@ -74,6 +74,7 @@ pyrs.accelerate()  # at the end of the module
 
 - `pyrs.accelerate()` compiles every function that can be compiled and leaves the rest alone. Inputs that Rust cannot represent, such as integers beyond 64 bits, are run again by the original Python function.
 - `pyrs report FILE` lists which functions compile and why the others do not.
+- `pyrs.accelerate()` leaves functions that take or return objects of your own classes in Python, because Python creates those objects. `pyrs build FILE` compiles the classes too, together with the functions of the same file.
 - `@rust(fallback=True)` gives a single function the same safety net.
 
 ---
