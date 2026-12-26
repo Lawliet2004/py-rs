@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import functools
 import inspect
+import random
 import sys
 import warnings
 from collections.abc import Callable
@@ -19,7 +20,7 @@ from pathlib import Path
 from types import FunctionType, ModuleType
 from typing import Any
 
-from pyrs.errors import PyrsBuildError, PyrsCompileError
+from pyrs.errors import ArgumentMismatch, PyrsBuildError, PyrsCompileError
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.function_values import callable_aliases
 from pyrs.frontend.import_names import imported_names
@@ -38,7 +39,24 @@ from pyrs.frontend.names import (
 from pyrs.frontend.parser import ParsedSource, parse_file
 from pyrs.frontend.prepare import prepare
 from pyrs.frontend.typecheck import lower_module
-from pyrs.ir import RUNS_PYTHON, ArrayType, CallExpr, FunctionIR, ModuleIR, ParamMode, walk
+from pyrs.ir import (
+    ArrayType,
+    CallExpr,
+    ConstExpr,
+    DictCompExpr,
+    ForDictItemsStmt,
+    ForEachStmt,
+    ForEnumerateStmt,
+    ForRangeStmt,
+    ForZipStmt,
+    FunctionIR,
+    ListCompExpr,
+    ModuleIR,
+    ParamMode,
+    SetCompExpr,
+    WhileStmt,
+    walk,
+)
 
 
 @dataclass(frozen=True)
@@ -95,7 +113,10 @@ def _lower(
         )
     try:
         return lower_module(
-            replace(parsed, module=module), module_name="pyrs_probe", exports=exports
+            replace(parsed, module=module),
+            module_name="pyrs_probe",
+            exports=exports,
+            exact_numbers=True,
         )
     except PyrsCompileError as exc:
         return exc.message
@@ -386,11 +407,13 @@ def with_fallback(
     fn_ir: FunctionIR,
     *,
     has_output: bool = False,
+    uses_random: bool = False,
 ) -> Callable[..., Any]:
     """Call `compiled`, repeating the call in Python for inputs that Rust cannot represent.
 
-    Compiled functions have no side effects other than writing to NumPy arguments and printing
-    (`has_output`), so a call that failed can be repeated safely unless it does one of these.
+    Compiled functions have no side effects other than writing to NumPy arguments, printing
+    (`has_output`) and drawing random numbers, so a call that failed can be repeated safely unless
+    it does one of the first two. Arguments that do not fit are found before anything runs.
     """
     writes = has_output or any(
         isinstance(p.ty, ArrayType) and p.mode == ParamMode.BORROW_MUT for p in fn_ir.params
@@ -399,9 +422,25 @@ def with_fallback(
 
         @functools.wraps(original)
         def direct(*args: Any, **kwargs: Any) -> Any:
-            return compiled(*args, **kwargs)
+            try:
+                return compiled(*args, **kwargs)
+            except ArgumentMismatch:
+                pass
+            return original(*args, **kwargs)
 
         result: Any = direct
+    elif uses_random:
+
+        @functools.wraps(original)
+        def replayed(*args: Any, **kwargs: Any) -> Any:
+            state = random.getstate()
+            try:
+                return compiled(*args, **kwargs)
+            except (OverflowError, TypeError):
+                random.setstate(state)
+            return original(*args, **kwargs)
+
+        result = replayed
     else:
 
         @functools.wraps(original)
@@ -417,18 +456,50 @@ def with_fallback(
     return result  # type: ignore[no-any-return]
 
 
-def functions_with_output(module_ir: ModuleIR) -> set[str]:
-    """Functions that print or change Python's state, directly or through functions they call."""
+def _functions_with(module_ir: ModuleIR, wanted: Callable[[object], bool]) -> set[str]:
+    """Functions that contain such a node, directly or through functions they call."""
+    if any(map(wanted, walk(module_ir.classes))):
+        return {f.name for f in module_ir.functions}
     calls = {
         f.name: {n.func_name for n in walk(f) if isinstance(n, CallExpr)}
         for f in module_ir.functions
     }
-    if any(isinstance(n, CallExpr) and n.func_name in RUNS_PYTHON for n in walk(module_ir.classes)):
-        return set(calls)
-    found = {name for name, used in calls.items() if RUNS_PYTHON & used}
-    while more := {n for n, used in calls.items() if used & found} - found:
+    found = {f.name for f in module_ir.functions if any(map(wanted, walk(f)))}
+    while more := {name for name, used in calls.items() if used & found} - found:
         found |= more
     return found
+
+
+def functions_with_output(module_ir: ModuleIR) -> set[str]:
+    """Functions that print, or wait: repeating them would show."""
+    return _functions_with(
+        module_ir,
+        lambda n: (
+            (isinstance(n, CallExpr) and n.func_name == "__print")
+            or _python_function(n) == "time.sleep"
+        ),
+    )
+
+
+def functions_with_random(module_ir: ModuleIR) -> set[str]:
+    """Functions that change the state of Python's random numbers."""
+    return _functions_with(module_ir, lambda n: _python_function(n).startswith("random."))
+
+
+_LOOPS = (WhileStmt, ForRangeStmt, ForEachStmt, ForEnumerateStmt, ForZipStmt, ForDictItemsStmt)
+_LOOPS += (ListCompExpr, SetCompExpr, DictCompExpr)  # type: ignore[assignment]
+
+
+def functions_with_loops(module_ir: ModuleIR) -> set[str]:
+    return _functions_with(module_ir, lambda n: isinstance(n, _LOOPS))
+
+
+def _python_function(node: object) -> str:
+    """The function that a `__python` node calls, such as `random.random`."""
+    if not isinstance(node, CallExpr) or node.func_name != "__python":
+        return ""
+    name = node.args[0]
+    return str(name.value) if isinstance(name, ConstExpr) else ""
 
 
 def _same(live: object, value: object) -> bool:
@@ -517,7 +588,12 @@ def accelerate(
             continue
         by_name = {f.name: f for f in module_ir.functions}
         printing = functions_with_output(module_ir)
+        drawing = functions_with_random(module_ir)
+        looping = functions_with_loops(module_ir)
         for name in names:
+            if name in drawing - looping:
+                failures[name] = "Random numbers come from Python, so compiling gains nothing here"
+                continue
             original = live[name]
             cached = isinstance(original, functools._lru_cache_wrapper)
             wrapped = with_fallback(
@@ -525,6 +601,7 @@ def accelerate(
                 original.__wrapped__ if cached else original,
                 by_name[name],
                 has_output=name in printing,
+                uses_random=name in drawing,
             )
             if cached:  # keeps cache_info() and the other attributes
                 wrapped = functools.lru_cache(**original.cache_parameters())(wrapped)

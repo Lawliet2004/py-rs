@@ -11,6 +11,7 @@ from pyrs.ir import (
     ArrayType,
     BoolOpExpr,
     BoolOpKind,
+    ByteArrayType,
     BytesType,
     CallExpr,
     ClassType,
@@ -121,7 +122,7 @@ class _MethodsMixin:
         method = node.func.attr
         inner = node.func.value
         if (
-            method == "append"
+            method in ("append", "add")
             and len(node.args) == 1
             and isinstance(inner, ast.Call)
             and isinstance(inner.func, ast.Attribute)
@@ -136,6 +137,9 @@ class _MethodsMixin:
             if made is None or node.keywords:
                 raise self._err(node, "str.maketrans() needs one dict or two or three strings")
             return self._lower_generic_call(made, node, cur_init)
+        changed = self._named_tuple_method(node, cur_init)
+        if changed is not None:
+            return changed
         number = self._int_conversion(node, cur_init)
         if number is not None:
             return number
@@ -143,7 +147,12 @@ class _MethodsMixin:
         if method == "translate" and receiver.ty == Type.STR and len(node.args) == 1:
             return self._translated(node, cur_init)
         if method == "__swap":
-            if not isinstance(receiver.ty, ListType):
+            if isinstance(receiver.ty, VarTupleType) and not isinstance(receiver.ty, ByteArrayType):
+                kind = "bytes" if isinstance(receiver.ty, BytesType) else "tuple"
+                raise self._err(node, f"'{kind}' object does not support item assignment")
+            if not isinstance(receiver.ty, ListType) or isinstance(
+                receiver.ty, (ByteArrayType, DequeType)
+            ):
                 raise NotAList(ast.dump(inner))
             self._lower_place(inner, cur_init)
             idx = tuple(self._lower_expr(a, cur_init) for a in node.args)
@@ -547,6 +556,15 @@ class _MethodsMixin:
                     raise self._err(node, "dict.pop() expects 1 or 2 arguments")
                 k = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty.key)
                 k = self._coerce_assign(k, receiver.ty.key, node.args[0])
+                value_ty = receiver.ty.value
+                if (
+                    len(node.args) == 2
+                    and ast.unparse(node.args[1]) == "None"
+                    and not isinstance(value_ty, OptionalType)
+                    and not has_unknown(value_ty)
+                ):
+                    self._lower_place(node.func.value, cur_init)
+                    return MethodCallExpr(receiver, "pop_opt", (k,), OptionalType(value_ty))
                 pop_d_args: tuple[Expr, ...] = (k,)
                 if len(node.args) == 2:
                     d = self._lower_expr(node.args[1], cur_init, expected_ty=receiver.ty.value)
@@ -642,18 +660,25 @@ class _MethodsMixin:
         node: ast.Call,
         cur_init: set[str],
     ) -> MethodCallExpr | None:
-        """`d.setdefault(k, []).append(v)` in one lookup; None when `d` is not a dict of lists."""
+        """`d.setdefault(k, []).append(v)`, or `add` for sets, in one lookup.
+
+        None if the values of `d` have another type, or `d` is no dict.
+        """
+        assert isinstance(node.func, ast.Attribute)
+        group = ListType if node.func.attr == "append" else SetType
         owner = self._lower_expr(dict_node, cur_init)
         if not isinstance(owner.ty, DictType):
             return None
         key = self._lower_expr(defaults[0], cur_init, expected_ty=owner.ty.key)
         value_ty = owner.ty.value
-        if value_ty != Type.UNKNOWN and not isinstance(value_ty, ListType):
+        if value_ty != Type.UNKNOWN and type(value_ty) is not group:
             return None
-        elem_ty = value_ty.elem if isinstance(value_ty, ListType) else None
+        elem_ty = value_ty.elem if isinstance(value_ty, (ListType, SetType)) else None
         val = self._lower_expr(node.args[0], cur_init, expected_ty=elem_ty)
-        self._refine(dict_node, DictType(key.ty, ListType(val.ty)))
-        assert isinstance(value_ty, ListType)
+        if group is SetType and not val.ty.is_hashable:
+            raise self._err(node.args[0], f"Set element type '{val.ty}' is not hashable")
+        self._refine(dict_node, DictType(key.ty, group(val.ty)))
+        assert isinstance(value_ty, (ListType, SetType))
         default = self._lower_expr(defaults[1], cur_init, expected_ty=value_ty)
         self._lower_place(dict_node, cur_init)
         return MethodCallExpr(

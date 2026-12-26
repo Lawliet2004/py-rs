@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from pyrs.codegen.helpers import (
+    _function_ident,
     _rust_ident,
 )
 from pyrs.frontend.classes import SETTER_PREFIX
@@ -106,6 +107,19 @@ class _ClassesMixin:
             return False
         return all(self._is_comparable(self._class_map[n], seen) for n in others)
 
+    def _compares_like_tuple(self, cls: ClassIR) -> bool:
+        """A NamedTuple is equal to a plain tuple, and has an order with it."""
+        own = any(m.name in ("__eq__", *_ORDER_METHODS) for m in cls.methods)
+        return cls.like_tuple and self._is_comparable(cls) and not own
+
+    def _is_hashed_by_fields(self, cls: ClassIR) -> bool:
+        """Whether CPython hashes an instance like the tuple of its fields."""
+        own = any(m.name in ("__eq__", "__hash__") for m in cls.methods)
+        hidden = any(isinstance(t, DequeType) for f in cls.fields for t in walk(f.ty))
+        if own or hidden or cls.members or cls.identity:
+            return False
+        return cls.frozen and self._is_comparable(cls)
+
     def _emit_constructor(self, cls: ClassIR) -> list[str]:
         """`#[new]` for a class whose instances are built by a compiled function."""
         fn = self._func_map[cls.init]
@@ -124,7 +138,7 @@ class _ClassesMixin:
             for p in fn.params
             if p.name in fn.unshared
         ]
-        call = f"core_impl::{_rust_ident(fn.name)}({', '.join(args)})"
+        call = f"core_impl::{_function_ident(fn.name)}({', '.join(args)})"
         return [
             "        #[new]",
             *signature,
@@ -160,7 +174,10 @@ class _ClassesMixin:
                 f"        fn __member_{name}() -> Self {{ Self {{ inner: {inner} }} }}",
             ]
         if cls.like_tuple:
-            values = [f'slf.getattr("{f.name}")?' for f in cls.fields]
+            names = [f.name for f in cls.fields]
+            values = [f'slf.getattr("{n}")?' for n in names]
+            shown_type = f"({', '.join(["&'static str"] * len(names))},)"
+            shown_names = "(" + " ".join(f'"{n}",' for n in names) + ")"
             lines += [
                 "        fn __pyrs_tuple<'py>(slf: &Bound<'py, Self>) "
                 "-> PyResult<Bound<'py, pyo3::types::PyTuple>> {",
@@ -175,6 +192,24 @@ class _ClassesMixin:
                 "-> PyResult<Bound<'py, PyAny>> {",
                 "            Self::__pyrs_tuple(slf)?.as_any().get_item(index)",
                 "        }",
+                "        fn _asdict<'py>(slf: &Bound<'py, Self>) "
+                "-> PyResult<Bound<'py, pyo3::types::PyDict>> {",
+                "            let made = pyo3::types::PyDict::new(slf.py());",
+                *(f'            made.set_item("{n}", slf.getattr("{n}")?)?;' for n in names),
+                "            Ok(made)",
+                "        }",
+                "        #[pyo3(signature = (**changes))]",
+                "        fn _replace<'py>(slf: &Bound<'py, Self>, "
+                "changes: Option<&Bound<'py, pyo3::types::PyDict>>) "
+                "-> PyResult<Bound<'py, PyAny>> {",
+                "            let fields = Self::_asdict(slf)?;",
+                "            if let Some(changes) = changes {",
+                "                fields.update(changes.as_mapping())?;",
+                "            }",
+                "            slf.get_type().call((), Some(&fields))",
+                "        }",
+                *attr,
+                f"        fn _fields() -> {shown_type} {{ {shown_names} }}",
             ]
         return lines
 
@@ -206,7 +241,7 @@ class _ClassesMixin:
         return (
             f"        pub fn {_rust_ident(m.name)}({', '.join(params)}) "
             f"-> Result<{m.return_ty.rust_type()}, CoreError> {{\n"
-            f"            {_rust_ident(fn.name)}({', '.join(args)})\n"
+            f"            {_function_ident(fn.name)}({', '.join(args)})\n"
             "        }"
         )
 
@@ -322,17 +357,19 @@ class _ClassesMixin:
         py_name = py_class_ident(cls.name)
         cname = _rust_ident(cls.name)
         # `eq` generates the whole comparison slot, so it cannot be combined with own methods.
-        own_order = any(m.name in _ORDER_METHODS for m in cls.methods)
+        own_order = cls.python_order or any(m.name in _ORDER_METHODS for m in cls.methods)
+        as_tuple = self._compares_like_tuple(cls)
         comparable = self._is_comparable(cls)
         pyclass_attrs = [f'name = "{cls.name}"']
-        if comparable and not own_order:
+        if comparable and not own_order and not as_tuple:
             pyclass_attrs.append("eq")
-        if cls.order:
+        if cls.order and not as_tuple:
             pyclass_attrs.append("ord")
         pyclass_attrs.append("from_py_object")
         py_derives = ["Clone", "PartialEq"] if comparable else ["Clone"]
+        hashed_by_fields = self._is_hashed_by_fields(cls)
         if cls.hashable:
-            pyclass_attrs += ["frozen", "hash"]
+            pyclass_attrs += ["frozen"] if hashed_by_fields else ["frozen", "hash"]
             py_derives += ["Eq", "Hash"]
         if cls.order:
             py_derives.append("PartialOrd")
@@ -343,6 +380,23 @@ class _ClassesMixin:
             f"        inner: core_impl::{cname},",
             "    }",
             "",
+        ]
+        if hashed_by_fields or cls.python_order:
+            made = [f"self.{_rust_ident(f.name)}().into_bound_py_any(py)?" for f in cls.fields]
+            kind = f"[Bound<'py, PyAny>; {len(made)}]"
+            lines += [
+                f"    impl {py_name} {{",
+                "        fn __pyrs_fields<'py>(&self, py: Python<'py>) "
+                "-> PyResult<Bound<'py, pyo3::types::PyTuple>> {",
+                "            #[allow(unused_imports)]",
+                "            use pyo3::IntoPyObjectExt;",
+                f"            let fields: {kind} = [{', '.join(made)}];",
+                "            pyo3::types::PyTuple::new(py, fields)",
+                "        }",
+                "    }",
+                "",
+            ]
+        lines += [
             "    #[pymethods]",
             f"    impl {py_name} {{",
         ]
@@ -373,7 +427,7 @@ class _ClassesMixin:
                     elif fld.default_factory == "dict":
                         def_code = "indexmap::IndexMap::new()"
                     elif fld.default_factory == "set":
-                        def_code = "std::collections::HashSet::new()"
+                        def_code = "core_impl::SetTable::new()"
                     else:
                         assert fld.default is not None
                         def_code = self._emit_expr(fld.default, checked=False)
@@ -402,10 +456,38 @@ class _ClassesMixin:
                 f"            Self {{ inner: core_impl::{cname} {{ {', '.join(field_inits)} }} }}"
             )
             lines.append("        }")
-        if comparable and own_order:
+        if as_tuple:
+            lines += [
+                "        fn __richcmp__<'py>(slf: &Bound<'py, Self>, other: &Bound<'py, PyAny>, "
+                "op: pyo3::pyclass::CompareOp) -> PyResult<Bound<'py, PyAny>> {",
+                "            let left = Self::__pyrs_tuple(slf)?;",
+                "            let right = match other.cast::<Self>() {",
+                "                Ok(same) => Self::__pyrs_tuple(same)?.into_any(),",
+                "                Err(_) => other.clone(),",
+                "            };",
+                "            if !right.is_instance_of::<pyo3::types::PyTuple>() {",
+                "                return Ok(slf.py().NotImplemented().into_bound(slf.py()));",
+                "            }",
+                "            left.rich_compare(right, op)",
+                "        }",
+            ]
+        elif comparable and own_order:
             lines.append("        fn __eq__(&self, other: &Self) -> bool {")
             lines.append("            self == other")
             lines.append("        }")
+
+        if hashed_by_fields:
+            lines += [
+                "        fn __hash__(&self, __py: Python<'_>) -> PyResult<isize> {",
+                "            self.__pyrs_fields(__py)?.hash()",
+                "        }",
+            ]
+        for op in ("lt", "le", "gt", "ge") if cls.python_order and not as_tuple else ():
+            lines += [
+                f"        fn __{op}__(&self, __py: Python<'_>, other: &Self) -> PyResult<bool> {{",
+                f"            self.__pyrs_fields(__py)?.{op}(other.__pyrs_fields(__py)?)",
+                "        }",
+            ]
 
         lines += self._emit_class_attributes(cls)
 

@@ -1,0 +1,59 @@
+# --- order=True with a field that may be None
+from dataclasses import dataclass
+
+
+@dataclass(order=True)
+class Rank:
+    level: int | None
+
+
+def f(a: Rank, b: Rank) -> bool:
+    return a < b
+
+# --- order=True with a set
+from dataclasses import dataclass
+
+
+@dataclass(order=True)
+class Rank:
+    tags: set[int]
+
+
+def f(xs: list[Rank]) -> Rank:
+    return min(xs)
+
+# --- object compared by identity as a key
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, eq=False)
+class Token:
+    text: str
+
+
+def f(xs: list[Token]) -> int:
+    return len({x for x in xs})
+
+# --- index of a NamedTuple that is not a number
+from typing import NamedTuple
+
+
+class Pair(NamedTuple):
+    a: int
+    b: str
+
+
+def f(p: Pair, i: int) -> int:
+    return p[i]
+
+# --- wrong number of names for a NamedTuple
+from typing import NamedTuple
+
+
+class Pair(NamedTuple):
+    a: int
+    b: str
+
+
+def f(ps: list[Pair]) -> list[int]:
+    return [a for a, b, c in ps]

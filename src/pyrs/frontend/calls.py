@@ -208,6 +208,9 @@ class _CallsMixin:
         env_vars["Callable"] = Type.VOID  # allows such parameters
         pattern = self.extract_signature(fn.node, parsed=fn.parsed, type_env=env_vars)
         where = f"{fn.module}.{fn.node.name}" if fn.module else fn.node.name
+        if self.exact_numbers and fn.module and fn.node.name == "prod" and node.args:
+            if self._lower_expr_or_none(node.args[0], cur_init) != ListType(Type.INT):
+                raise self._err(node, "math.prod() of no floats is an 'int' in Python")
         if any(isinstance(a, ast.Starred) for a in node.args) or any(
             k.arg is None for k in node.keywords
         ):

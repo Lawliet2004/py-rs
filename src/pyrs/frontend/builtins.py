@@ -23,12 +23,15 @@ from pyrs.ir import (
     ArrayType,
     BoolOpExpr,
     BoolOpKind,
+    ByteArrayType,
+    BytesType,
     CallExpr,
     ClassType,
     CmpOpKind,
     CompareExpr,
     ConstExpr,
     ConstructExpr,
+    DequeType,
     DictLitExpr,
     DictType,
     Expr,
@@ -53,16 +56,27 @@ from pyrs.ir import (
     UnionType,
     UnwrapOptExpr,
     VarTupleType,
+    has_unknown,
     is_orderable,
     walk,
 )
 
-_CONTAINERS: dict[str, type] = {
-    "list": ListType,
-    "dict": DictType,
-    "set": SetType,
-    "tuple": TupleType,
+# The class of a value, and those of its types here that belong to other classes in Python.
+_CONTAINERS: dict[str, tuple[tuple[type, ...], tuple[type, ...]]] = {
+    "list": ((ListType,), (VarTupleType, DequeType)),
+    "dict": ((DictType,), ()),
+    "set": ((SetType,), (FrozenSetType,)),
+    "frozenset": ((FrozenSetType,), ()),
+    "tuple": ((TupleType, VarTupleType), (BytesType,)),
+    "bytes": ((BytesType,), (ByteArrayType,)),
+    "bytearray": ((ByteArrayType,), ()),
+    "deque": ((DequeType,), ()),
 }
+
+
+def _is_a(ty: PyrsType, name: str) -> bool:
+    classes, others = _CONTAINERS[name]
+    return isinstance(ty, classes) and not isinstance(ty, others)
 
 
 # Builtins that go through the values of their arguments.
@@ -100,7 +114,7 @@ class _BuiltinsMixin:
         known = any(func.attr in m.methods for m in self.module_classes.values())
         return known or func.attr in (
             *("sort", "split", "rsplit", "replace", "update"),
-            *("from_bytes", "to_bytes"),
+            *("from_bytes", "to_bytes", "_replace"),
         )
 
     def _lower_call(
@@ -263,7 +277,8 @@ class _BuiltinsMixin:
                         val_ir.ty, (UnionType, OptionalType)
                     ):
                         # The static type already answers the question.
-                        if isinstance(val_ir.ty, _CONTAINERS[tn.id]):
+                        named = tn.id == "tuple" and self._named_tuple(val_ir.ty) is not None
+                        if named or _is_a(val_ir.ty, tn.id):
                             target_tys.append(val_ir.ty)
                     else:
                         raise self._err(tn, f"Unsupported isinstance() type '{tn.id}'")
@@ -272,6 +287,12 @@ class _BuiltinsMixin:
             if Type.INT in target_tys:
                 target_tys.append(Type.BOOL)  # bool is a subclass of int
             if isinstance(val_ir.ty, OptionalType):
+                if place_key(node.args[0]) is None:  # it is used twice below
+                    raise self._err(
+                        node.args[0],
+                        "isinstance() needs a variable for a value that may be None",
+                        hint="Store the value in a variable first",
+                    )
                 # None is an instance of none of these.
                 known = UnwrapOptExpr(value=val_ir, ty=val_ir.ty.inner)
                 there = CompareExpr(
@@ -311,6 +332,12 @@ class _BuiltinsMixin:
                     hint="Annotate the variable, e.g. 'seen: set[int] = set()'",
                 )
             if len(node.args) == 1:
+                kind = self._lower_expr_or_none(node.args[0], cur_init)
+                if isinstance(kind, (SetType, DictType)) and not has_unknown(kind):
+                    # CPython copies their tables, which decides the order of the new set.
+                    elem = kind.elem if isinstance(kind, SetType) else kind.key
+                    given = self._lower_expr(node.args[0], cur_init)
+                    return CallExpr("set", (given,), SetType(elem), is_builtin=True)
                 arg = self._lower_iterable(node.args[0], cur_init)
                 if isinstance(arg.ty, ListType) and arg.ty.elem.is_hashable:
                     return CallExpr("set", (arg,), SetType(arg.ty.elem), is_builtin=True)
@@ -341,7 +368,7 @@ class _BuiltinsMixin:
                 reverse=rev_ir,
                 key_param=key[0] if key else None,
                 key_body=key[1] if key else None,
-                ty=it.ty,
+                ty=ListType(it.ty.elem),
             )
 
         if name in ("min", "max") and (node.keywords or len(node.args) == 1):
@@ -480,6 +507,8 @@ class _BuiltinsMixin:
                 cls_meta = self.module_classes.get(args[0].ty.name)
                 if cls_meta is not None and "__len__" in cls_meta.methods:
                     return MethodCallExpr(receiver=args[0], method="__len__", args=(), ty=Type.INT)
+                if cls_meta is not None and cls_meta.like_tuple:
+                    return CallExpr("len", args, Type.INT, is_builtin=True)
             if len(args) != 1 or not (
                 args[0].ty == Type.STR
                 or isinstance(args[0].ty, (ListType, DictType, SetType, TupleType, ArrayType))
@@ -674,6 +703,9 @@ class _BuiltinsMixin:
                 return CallExpr(f"{name}_iter", args, args[0].ty.elem, is_builtin=True)
             if len(args) >= 2 and all(a.ty.is_numeric for a in args):
                 out_ty = Type.INT if all(a.ty == Type.INT for a in args) else Type.FLOAT
+                for a, raw in zip(args, node.args, strict=True):
+                    if a.ty != out_ty:
+                        self._require_same_number(a, raw)
                 return CallExpr(name, args, out_ty, is_builtin=True)
             if len(args) >= 2 and all(a.ty == Type.STR for a in args):
                 return CallExpr(name, args, Type.STR, is_builtin=True)

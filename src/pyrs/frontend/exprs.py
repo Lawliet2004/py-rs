@@ -89,6 +89,17 @@ def _is_simple_place(expr: Expr) -> bool:
     )
 
 
+def _with_none(types: list[PyrsType]) -> PyrsType | None:
+    """`T | None` for the types of values of which some are `None` and the others `T`."""
+    others = [t for t in types if t != Type.VOID]
+    if len(others) == len(types) or not others:
+        return None
+    found = others[0]
+    if all(t.is_numeric for t in others) and Type.FLOAT in others:
+        found = Type.FLOAT
+    return found if isinstance(found, OptionalType) else OptionalType(found)
+
+
 class _ExprsMixin:
     """Expression and coercion lowering mixin for _FunctionLowerer."""
 
@@ -456,7 +467,7 @@ class _ExprsMixin:
             elem_expected = expected_ty.elem if isinstance(expected_ty, ListType) else None
             elems = [self._lower_expr(e, cur_init, expected_ty=elem_expected) for e in node.elts]
             elem_ty = elems[0].ty
-            if elem_ty == Type.VOID:
+            if all(e.ty == Type.VOID for e in elems):
                 raise self._err(node, "List elements cannot have type None")
             coerced: list[Expr] = []
             # Allow int + float -> float widening inside numeric list literals.
@@ -466,6 +477,8 @@ class _ExprsMixin:
                 elem_ty = Type.FLOAT
             if isinstance(elem_expected, UnionType):
                 elem_ty = elem_expected
+            elif (either := _with_none([e.ty for e in elems])) is not None:
+                elem_ty = either
             elif any(e.ty != elem_ty for e in elems):
                 elem_ty = self._shared_union([e.ty for e in elems]) or elem_ty
             for raw_e, e in zip(node.elts, elems, strict=True):
@@ -542,6 +555,8 @@ class _ExprsMixin:
             val_ty = exp_v or vals[0].ty
             if all(v.ty.is_numeric for v in vals) and any(v.ty == Type.FLOAT for v in vals):
                 val_ty = Type.FLOAT
+            elif exp_v is None:
+                val_ty = _with_none([v.ty for v in vals]) or val_ty
             coerced_keys = tuple(
                 self._coerce_assign(k, key_ty, rk) for rk, k in zip(raw_keys, keys, strict=True)
             )
@@ -770,6 +785,9 @@ class _ExprsMixin:
                 orelse = self._coerce_assign(orelse, either, node.orelse)
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=either)
             if body.ty.is_numeric and orelse.ty.is_numeric:
+                self._require_same_number(
+                    *((body, node.body) if body.ty == Type.INT else (orelse, node.orelse))
+                )
                 return IfExpExpr(test=test, body=body, orelse=orelse, ty=Type.FLOAT)
             raise self._err(
                 node,
@@ -825,7 +843,7 @@ class _ExprsMixin:
         inner: tuple[PyrsType, ...] | None = None
         if isinstance(ty, UnionType):
             inner = ty.variants
-        elif isinstance(ty, (ListType, OptionalType, DictType)):
+        elif isinstance(ty, (ListType, OptionalType, DictType, SetType)):
             inner = element_types(ty)
         elif isinstance(ty, TupleType) and len(ty.elems) <= 8:
             inner = ty.elems
@@ -847,11 +865,14 @@ class _ExprsMixin:
         raise self._err(
             node,
             f"Converting '{ty}' to text is not supported",
-            hint="Format int, float, bool, str, or lists, tuples and dicts of them",
+            hint="Format int, float, bool, str, or lists, tuples, sets and dicts of them",
         )
 
     def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> Expr:
         container = self._lower_expr(node.value, cur_init)
+        part = self._named_tuple_part(node, container, cur_init)
+        if part is not None:
+            return part
         if isinstance(container.ty, ClassType) and not isinstance(node.slice, ast.Slice):
             index = self._lower_expr(node.slice, cur_init)
             return self._call_special(container, "__getitem__", ((index, node.slice),), node)
@@ -1141,6 +1162,17 @@ class _ExprsMixin:
             return ConstExpr(self._shown_name(shown.ty.name), Type.STR)
         return self._dispatch_class_name(shown, node)
 
+    def _require_same_number(self, val: Expr, node: ast.AST) -> None:
+        """Refuse to turn an `int` into a `float` where the caller expects what CPython returns."""
+        if not self.exact_numbers:
+            return
+        written = val.value if isinstance(val, ConstExpr) else None
+        raise self._err(
+            node,
+            "This 'int' becomes a 'float' in compiled code, but stays an 'int' in Python",
+            hint=f"Write '{written}.0'" if written is not None else "Convert it with float()",
+        )
+
     def _coerce_assign(self, val: Expr, target_ty: PyrsType, node: ast.AST) -> Expr:
         if val.ty == target_ty:
             return val
@@ -1163,6 +1195,7 @@ class _ExprsMixin:
             if isinstance(val, SetLitExpr) and type(target_ty) is SetType:
                 return replace(val, ty=target_ty)
         if target_ty == Type.FLOAT and val.ty == Type.INT:
+            self._require_same_number(val, node)
             return CallExpr("float", (val,), Type.FLOAT, is_builtin=True)
         if isinstance(target_ty, UnionType):
             wide = self._converted_union(val, target_ty, node)
@@ -1191,6 +1224,7 @@ class _ExprsMixin:
                 )
                 return SomeExpr(value=wrapped, ty=target_ty)
             if target_ty.inner == Type.FLOAT and val.ty == Type.INT:
+                self._require_same_number(val, node)
                 return SomeExpr(
                     value=CallExpr("float", (val,), Type.FLOAT, is_builtin=True), ty=target_ty
                 )
@@ -1388,6 +1422,7 @@ class _ExprsMixin:
             raise self._err(
                 node,
                 f"Ordered comparison '{op.value}' on '{left}' requires @dataclass(order=True)",
+                hint="Its fields must have an order too: None, sets, dicts and unions have none",
             )
         if left == right and isinstance(
             left, (ListType, TupleType, DictType, SetType, OptionalType, UnionType)

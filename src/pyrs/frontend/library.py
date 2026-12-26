@@ -81,6 +81,7 @@ LIBRARY_CONSTANTS: dict[str, dict[str, int | float | str]] = {
 # Modules whose supported names come from the compiler itself.
 SPECIAL_NAMES: dict[str, frozenset[str]] = {
     "copy": frozenset({"copy", "deepcopy"}),
+    "random": frozenset({"randrange"}),
     "dataclasses": frozenset({"asdict", "astuple", "replace"}),
     "functools": frozenset({"cache", "lru_cache"}),
     "collections": frozenset({"deque", "defaultdict", "Counter"}),

@@ -16,9 +16,10 @@ from pathlib import Path
 RUNTIME_DIR = Path(__file__).resolve().parents[1] / "_runtime"
 
 _NAME_RE = re.compile(
-    r"^(?:pub )?(?:fn|struct|enum|trait|const) (\w+)|^\s*static (\w+)|^macro_rules! (\w+)", re.M
+    r"^(?:pub )?(?:fn|struct|enum|trait|const|type) (\w+)|^\s*static (\w+)|^macro_rules! (\w+)",
+    re.M,
 )
-_IMPL_RE = re.compile(r"^impl(?:<.*?>)? (?:([\w:]+)(?:<.*?>)? for )?(\w+)", re.M)
+_IMPL_RE = re.compile(r"^impl(?:<.*?>)? (?:([\w:]+)(?:<.*?>)? for )?(?:&'a )?(\w+)", re.M)
 _WORD_RE = re.compile(r"\w+")
 _VARIANT_RE = re.compile(r"CoreError::(\w+)")
 
@@ -38,7 +39,7 @@ def _item_name(text: str) -> str:
     impl = _IMPL_RE.search(text)
     if impl is not None:
         # `impl PyRepr for X` belongs to the trait; `impl Iterator for PyRange` to the type.
-        own = impl.group(2) in ("VarTuple", "FrozenSet")
+        own = impl.group(2) in ("VarTuple", "FrozenSet", "SetTable")
         return "PyRepr" if impl.group(1) == "PyRepr" and not own else impl.group(2)
     match = _NAME_RE.search(text)
     if match is None:
@@ -56,7 +57,8 @@ def _runtime_items() -> tuple[_Item, ...]:
         if not current and (not line.strip() or line.startswith(("//!", "// ", "#![", "// -"))):
             continue
         current.append(line)
-        if line.startswith("}") or (line.endswith(";") and not line.startswith(" ")):
+        alias = any(ln.startswith("pub type ") for ln in current)
+        if line.startswith("}") or (line.endswith(";") and (alias or not line.startswith(" "))):
             text = "\n".join(current)
             code = "\n".join(ln for ln in current if not ln.startswith(("///", "#[")))
             items.append(_Item(_item_name(code), text))
@@ -114,6 +116,8 @@ def inline_runtime(helpers: Iterable[str], body: str) -> tuple[list[str], tuple[
     names = {i.name for i in items}
     with_message = ".message()" in body
     pending = set(helpers) & names
+    if "SetTable" in body:
+        pending.add("SetTable")
     if with_message and "CoreError::Key(" in body:
         pending.add("py_str_repr")
     needed: set[str] = set()

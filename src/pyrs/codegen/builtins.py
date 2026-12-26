@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pyrs.codegen.helpers import (
+    _function_ident,
     _rust_ident,
     _strip_outer_parens,
 )
@@ -11,7 +12,9 @@ from pyrs.ir import (
     ArrayType,
     BinOpExpr,
     CallExpr,
+    ClassType,
     ConstExpr,
+    DictType,
     Expr,
     GenReduceExpr,
     IfExpExpr,
@@ -20,8 +23,10 @@ from pyrs.ir import (
     ListType,
     MathCallExpr,
     MethodCallExpr,
+    OptionalType,
     ParamMode,
     PyrsType,
+    SetType,
     SortedCallExpr,
     TupleType,
     Type,
@@ -77,6 +82,12 @@ def is_numpy_number(expr: Expr, names: set[str]) -> bool:
             return is_numpy_number(expr.args[0], names)
         return expr.func_name.startswith("np:")
     return False
+
+
+def _was_int(expr: Expr) -> bool:
+    """Whether a number is an `int`, or was one before it was made a `float`."""
+    converted = isinstance(expr, CallExpr) and expr.func_name == "float" and expr.is_builtin
+    return expr.ty == Type.INT or (converted and expr.args[0].ty == Type.INT)
 
 
 class _BuiltinsMixin:
@@ -247,23 +258,34 @@ class _BuiltinsMixin:
             and not is_numpy_number(expr.elt, targets)
         ):
             guard = f"if {cc} " if cc is not None else ""
-            add = f"{acc}.add({elt_code});"
+            before, note, after = self._int_if_empty(acc)
+            add = f"{note}{acc}.add({elt_code});"
             add = f"{guard}{{ {add} }}" if guard else add
             return (
-                f"{{ let mut {acc} = {self._use_helper('PyFloatSum')}::new(0.0_f64); "
-                f"for {target} in {src} {{ {add} }} {acc}.finish() }}"
+                f"{{ {before}let mut {acc} = {self._use_helper('PyFloatSum')}::new(0.0_f64); "
+                f"for {target} in {src} {{ {add} }} {after}{acc}.finish() }}"
             )
         if checked and expr.ty == Type.INT:
             helper = self._use_helper("py_checked_add")
             step = f"{acc} = {self._prop(f'{helper}({acc}, {elt_code})')};"
         else:
             step = f"{acc} += {elt_code};"
+        before, note, after = self._int_if_empty(acc) if expr.ty == Type.FLOAT else ("", "", "")
+        step = note + step
         if cc is not None:
             step = f"if {cc} {{ {step} }}"
         return (
-            f"{{ let mut {acc}: {expr.ty.rust_type()} = {zero}; "
-            f"for {target} in {src} {{ {step} }} {acc} }}"
+            f"{{ {before}let mut {acc}: {expr.ty.rust_type()} = {zero}; "
+            f"for {target} in {src} {{ {step} }} {after}{acc} }}"
         )
+
+    def _int_if_empty(self, name: str) -> tuple[str, str, str]:
+        """Code around and in the loop of `sum()`: without floats, its result is the `int` 0."""
+        if not self.module.exact_arguments:
+            return "", "", ""
+        fail = self._bail('CoreError::Limit("sum() of no floats is an int".to_string())')
+        after = f"if !{name}_any {{ {fail}; }} "
+        return f"let mut {name}_any = false; ", f"{name}_any = true; ", after
 
     def _is_part_of_argument(self, call: CallExpr, idx: int) -> bool:
         """Whether an argument is a field of a variable that is passed, and changed, as well."""
@@ -341,9 +363,11 @@ class _BuiltinsMixin:
             args_code = ", ".join(arg_strs)
             if after:
                 tmp = self._next_tmp("result")
-                setup += f"{take}let {tmp} = {_rust_ident(expr.func_name)}({args_code}); {after}"
+                setup += (
+                    f"{take}let {tmp} = {_function_ident(expr.func_name)}({args_code}); {after}"
+                )
                 return self._block(setup, self._prop(tmp))
-            return self._block(setup, self._prop(f"{_rust_ident(expr.func_name)}({args_code})"))
+            return self._block(setup, self._prop(f"{_function_ident(expr.func_name)}({args_code})"))
 
         name = expr.func_name
         if name in ("__position", "__find"):
@@ -390,12 +414,13 @@ class _BuiltinsMixin:
         if name == "__flatten":
             nested = self._emit_expr(expr.args[0], checked=checked)
             return f"({nested}).into_iter().flatten().collect::<Vec<_>>()"
-        if name == "__unpack":
+        if name in ("__unpack", "__unpack_items"):
             assert isinstance(expr.ty, TupleType)
             n = len(expr.ty.elems)
             tmp = self._next_tmp("seq")
             seq = self._emit_ref_expr(expr.args[0], checked=checked)
-            check = self._prop(f"{self._use_helper('py_check_unpack')}({tmp}.len(), {n})")
+            helper = self._use_helper(name.replace("__", "py_check_"))
+            check = self._prop(f"{helper}({tmp}.len(), {n})")
             items = ", ".join(f"{tmp}[{i}].clone()" for i in range(n)) + ("," if n == 1 else "")
             return f"{{ let {tmp} = {seq}; {check}; ({items}) }}"
         if name in ("__and", "__or"):
@@ -403,6 +428,9 @@ class _BuiltinsMixin:
             tmp = self._next_tmp("bool")
             left_c = self._emit_expr(left, checked=checked)
             right_c = self._emit_expr(right, checked=checked)
+            if name == "__or" and isinstance(left.ty, OptionalType) and left.ty != right.ty:
+                truthy = self._truthy(left.ty.inner, f"&{tmp}")
+                return f"match {left_c} {{ Some({tmp}) if {truthy} => {tmp}, _ => {right_c} }}"
             keep = "" if name == "__or" else "!"
             return (
                 f"{{ let {tmp} = {left_c}; "
@@ -426,7 +454,12 @@ class _BuiltinsMixin:
         if name == "len":
             arg = expr.args[0]
             if isinstance(arg.ty, TupleType):
-                return f"{len(arg.ty.elems)}_i64"
+                return self._known(
+                    f"{len(arg.ty.elems)}_i64", self._emit_ref_expr(arg, checked=checked)
+                )
+            if isinstance(arg.ty, ClassType):  # a NamedTuple
+                size = len(self._class_map[arg.ty.name].fields)
+                return self._known(f"{size}_i64", self._emit_ref_expr(arg, checked=checked))
             if isinstance(arg, VarExpr):
                 recv = _rust_ident(arg.name)
             else:
@@ -437,8 +470,14 @@ class _BuiltinsMixin:
                 return f"({recv}.chars().count() as i64)"
             return f"({recv}.len() as i64)"
         if name == "set":
-            src = self._emit_comp_iter_source(expr.args[0], checked=checked)
-            return f"({src}).collect::<std::collections::HashSet<_>>()"
+            arg = expr.args[0]
+            if isinstance(arg.ty, SetType):
+                return f"({self._emit_ref_expr(arg, checked=checked)}).copied()"
+            if isinstance(arg.ty, DictType):
+                keys = f"({self._emit_ref_expr(arg, checked=checked)}).keys().cloned()"
+                return f"crate::core_impl::SetTable::of_keys({keys})"
+            src = self._emit_comp_iter_source(arg, checked=checked)
+            return f"({src}).collect::<crate::core_impl::SetTable<_>>()"
         if name == "int":
             if not expr.args:
                 return "0_i64"
@@ -564,6 +603,9 @@ class _BuiltinsMixin:
             else:
                 init = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
             elem_ty = expr.args[0].ty.elem  # type: ignore[union-attr]
+            before, note, after = "", "", ""
+            if elem_ty == Type.FLOAT and (len(expr.args) == 1 or _was_int(expr.args[1])):
+                before, note, after = self._int_if_empty(acc)
             cast = " as f64" if (expr.ty == Type.FLOAT and elem_ty == Type.INT) else ""
             items = expr.args[0]
             from_array = isinstance(items, ListCompExpr) and is_numpy_number(
@@ -571,8 +613,9 @@ class _BuiltinsMixin:
             )
             if elem_ty == Type.FLOAT and self._compensated_sum and not from_array:
                 return (
-                    f"{{ let mut {acc} = {self._use_helper('PyFloatSum')}::new({init}); "
-                    f"for __x in ({ref_it}).iter() {{ {acc}.add(*__x); }} {acc}.finish() }}"
+                    f"{{ {before}let mut {acc} = {self._use_helper('PyFloatSum')}::new({init}); "
+                    f"for __x in ({ref_it}).iter() {{ {note}{acc}.add(*__x); }} "
+                    f"{after}{acc}.finish() }}"
                 )
             if checked and expr.ty == Type.INT:
                 helper = self._use_helper("py_checked_add")
@@ -580,8 +623,8 @@ class _BuiltinsMixin:
             else:
                 step = f"{acc} += *__x{cast};"
             return (
-                f"{{ let mut {acc}: {expr.ty.rust_type()} = {init}; "
-                f"for __x in ({ref_it}).iter() {{ {step} }} {acc} }}"
+                f"{{ {before}let mut {acc}: {expr.ty.rust_type()} = {init}; "
+                f"for __x in ({ref_it}).iter() {{ {note}{step} }} {after}{acc} }}"
             )
         if name == "__deque_list":
             ref_it = self._emit_ref_expr(expr.args[0], checked=checked)

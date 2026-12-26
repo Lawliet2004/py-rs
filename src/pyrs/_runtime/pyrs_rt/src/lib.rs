@@ -293,9 +293,28 @@ pub fn py_list_pop_at<T>(xs: &mut Vec<T>, idx: i64) -> Result<T, CoreError> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
     if norm < 0 || norm >= len {
-        return Err(CoreError::Index("pop index out of range".to_string()));
+        let reason = if xs.is_empty() {
+            "pop from empty list"
+        } else {
+            "pop index out of range"
+        };
+        return Err(CoreError::Index(reason.to_string()));
     }
     Ok(xs.remove(norm as usize))
+}
+
+/// `del xs[idx]`.
+#[inline]
+pub fn py_list_del<T>(xs: &mut Vec<T>, idx: i64) -> Result<(), CoreError> {
+    let len = xs.len() as i64;
+    let norm = if idx < 0 { idx + len } else { idx };
+    if norm < 0 || norm >= len {
+        return Err(CoreError::Index(
+            "list assignment index out of range".to_string(),
+        ));
+    }
+    xs.remove(norm as usize);
+    Ok(())
 }
 
 #[inline]
@@ -427,15 +446,25 @@ pub fn py_pow_mod_i64(base: i64, exp: i64, modulus: i64) -> Result<i64, CoreErro
             "pow() 3rd argument cannot be 0".to_string(),
         ));
     }
-    if exp < 0 {
-        return Err(CoreError::Value(
-            "negative exponent in 3-arg pow() not supported".to_string(),
-        ));
-    }
     let m = modulus as i128;
     let mut result: i128 = 1 % m;
     let mut b: i128 = (base as i128).rem_euclid(m.abs());
-    let mut e = exp as u64;
+    if exp < 0 {
+        // The inverse of `b`, by the extended Euclidean algorithm.
+        let (mut r0, mut r1, mut s0, mut s1) = (m.abs(), b, 0_i128, 1_i128);
+        while r1 != 0 {
+            let q = r0 / r1;
+            (r0, r1) = (r1, r0 - q * r1);
+            (s0, s1) = (s1, s0 - q * s1);
+        }
+        if r0 != 1 {
+            return Err(CoreError::Value(
+                "base is not invertible for the given modulus".to_string(),
+            ));
+        }
+        b = s0.rem_euclid(m.abs());
+    }
+    let mut e = exp.unsigned_abs();
     while e > 0 {
         if (e & 1) == 1 {
             result = (result * b).rem_euclid(m.abs());
@@ -978,8 +1007,8 @@ impl Iterator for PyRange {
 #[inline]
 pub fn py_pow_i64(base: i64, exp: i64) -> Result<i64, CoreError> {
     if exp < 0 {
-        return Err(CoreError::Value(
-            "negative exponent requires float operands in py-rs".to_string(),
+        return Err(CoreError::Limit(
+            "a negative power of an int is a float: write float(x) ** y in py-rs".to_string(),
         ));
     }
     match base {
@@ -1645,6 +1674,13 @@ pub fn py_deque_get<T: Clone>(
     Ok(q[deque_index(q.len(), index)?].clone())
 }
 
+/// `del q[index]`.
+pub fn py_deque_del<T>(q: &mut std::collections::VecDeque<T>, index: i64) -> Result<(), CoreError> {
+    let at = deque_index(q.len(), index)?;
+    q.remove(at);
+    Ok(())
+}
+
 pub fn py_deque_get_mut<T>(
     q: &mut std::collections::VecDeque<T>,
     index: i64,
@@ -1681,7 +1717,688 @@ impl<K: PyRepr, V: PyRepr> PyRepr for indexmap::IndexMap<K, V> {
     }
 }
 
-impl<T: PyRepr> PyRepr for std::collections::HashSet<T> {
+// ---------------------------------------------------------------------------
+// Sets with the order of CPython
+// ---------------------------------------------------------------------------
+
+/// Hashes ints, bools, `None` and tuples of them like CPython: the order of a set follows from
+/// the hashes. Text has a different hash on each run, also like CPython.
+pub struct PyHasher {
+    first: u64,
+    mixed: u64,
+    parts: u64,
+    is_tuple: bool,
+    items: usize,
+    after_text: bool,
+}
+
+impl Default for PyHasher {
+    fn default() -> Self {
+        PyHasher {
+            first: 0,
+            mixed: PyHasher::PRIME_5,
+            parts: 0,
+            is_tuple: false,
+            items: 0,
+            after_text: false,
+        }
+    }
+}
+
+impl PyHasher {
+    const PRIME_1: u64 = 11_400_714_785_074_694_791;
+    const PRIME_2: u64 = 14_029_467_366_897_019_727;
+    const PRIME_5: u64 = 2_870_177_450_012_600_261;
+
+    pub fn of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+        let mut state = PyHasher::default();
+        value.hash(&mut state);
+        std::hash::Hasher::finish(&state)
+    }
+
+    fn part(&mut self, hash: u64) {
+        if self.parts == 0 {
+            self.first = hash;
+        }
+        self.parts += 1;
+        self.mixed = self
+            .mixed
+            .wrapping_add(hash.wrapping_mul(PyHasher::PRIME_2))
+            .rotate_left(31)
+            .wrapping_mul(PyHasher::PRIME_1);
+    }
+}
+
+impl std::hash::Hasher for PyHasher {
+    fn finish(&self) -> u64 {
+        if self.parts == 1 && !self.is_tuple {
+            return self.first;
+        }
+        match self
+            .mixed
+            .wrapping_add(self.parts ^ PyHasher::PRIME_5 ^ 3_527_539)
+        {
+            u64::MAX => 1_546_275_796,
+            hash => hash,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.items > 0 && bytes.len() == self.items * 8 {
+            // The ints of a `tuple[int, ...]` arrive together.
+            for part in bytes.as_chunks::<8>().0 {
+                self.write_i64(i64::from_ne_bytes(*part));
+            }
+            return;
+        }
+        use std::hash::{BuildHasher, RandomState};
+        static SEED: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+        self.part(SEED.get_or_init(RandomState::new).hash_one(bytes));
+        self.after_text = true;
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        // Rust ends each text with 0xff.
+        if !std::mem::take(&mut self.after_text) {
+            self.part(u64::from(value));
+        }
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        const MODULUS: u64 = (1 << 61) - 1;
+        let size = value.unsigned_abs();
+        let hash = if size < MODULUS { size } else { size % MODULUS };
+        self.part(match (value < 0, hash) {
+            (false, _) => hash,
+            (true, 1) => 2_u64.wrapping_neg(),
+            (true, _) => hash.wrapping_neg(),
+        });
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.part(hash);
+    }
+
+    /// The number of items of a `tuple[T, ...]`.
+    fn write_usize(&mut self, items: usize) {
+        self.items = items;
+        self.is_tuple = true;
+    }
+
+    /// Which variant follows: 0 is `None` and 1 is `Some` in an `Option`.
+    fn write_isize(&mut self, variant: isize) {
+        match variant {
+            0 => self.part(0xfca8_6420),
+            1 => {}
+            other => self.part(other as u64),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Slot<T> {
+    Empty,
+    Gone,
+    // The lower half of the hash saves most comparisons.
+    Held(u32, T),
+}
+
+impl<T> Slot<T> {
+    fn key(&self) -> Option<&T> {
+        match self {
+            Slot::Held(_, key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn into_key(self) -> Option<T> {
+        match self {
+            Slot::Held(_, key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+/// The slots where a set looks for a hash, in this order.
+struct Probes {
+    window: std::ops::RangeInclusive<usize>,
+    at: usize,
+    rest: u64,
+    mask: usize,
+}
+
+impl Probes {
+    fn new(hash: u64, slots: usize) -> Self {
+        let mask = slots - 1;
+        let at = hash as u32 as usize & mask;
+        Probes {
+            window: Probes::window(at, mask),
+            at,
+            rest: hash,
+            mask,
+        }
+    }
+
+    fn window(at: usize, mask: usize) -> std::ops::RangeInclusive<usize> {
+        at..=if at + 9 <= mask { at + 9 } else { at }
+    }
+}
+
+impl Iterator for Probes {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.window.is_empty() {
+            self.rest >>= 5;
+            self.at = self
+                .at
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(self.rest as usize)
+                & self.mask;
+            self.window = Probes::window(self.at, self.mask);
+        }
+        self.window.next()
+    }
+}
+
+/// `set`: a hash table that places, finds and resizes like the one of CPython, so that loops see
+/// the elements in the same order.
+#[derive(Clone)]
+pub struct SetTable<T> {
+    slots: Vec<Slot<T>>, // none, or a power of two
+    fill: usize,         // slots that are not empty
+    used: usize,         // slots that hold an element
+    finger: usize,       // where `pop` looks first
+}
+
+pub type SetIter<'a, T> =
+    std::iter::FilterMap<std::slice::Iter<'a, Slot<T>>, fn(&'a Slot<T>) -> Option<&'a T>>;
+
+pub type SetIntoIter<T> =
+    std::iter::FilterMap<std::vec::IntoIter<Slot<T>>, fn(Slot<T>) -> Option<T>>;
+
+impl<T> Default for SetTable<T> {
+    fn default() -> Self {
+        SetTable::new()
+    }
+}
+
+impl<T> SetTable<T> {
+    const SMALL: usize = 8;
+    const PROBES: usize = 9;
+
+    pub const fn new() -> Self {
+        SetTable {
+            slots: Vec::new(),
+            fill: 0,
+            used: 0,
+            finger: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.used
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+
+    pub fn iter(&self) -> SetIter<'_, T> {
+        self.slots.iter().filter_map(Slot::key)
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.fill = 0;
+        self.used = 0;
+    }
+
+    /// The size of the table, which decides the order together with the hashes.
+    pub fn slots(&self) -> usize {
+        self.mask() + 1
+    }
+
+    fn mask(&self) -> usize {
+        self.slots.len().max(Self::SMALL) - 1
+    }
+
+    /// `set.pop`
+    pub fn pop(&mut self) -> Option<T> {
+        if self.used == 0 {
+            return None;
+        }
+        let mut at = self.finger & self.mask();
+        while self.slots[at].key().is_none() {
+            at = if at == self.mask() { 0 } else { at + 1 };
+        }
+        self.finger = at + 1;
+        self.used -= 1;
+        std::mem::replace(&mut self.slots[at], Slot::Gone).into_key()
+    }
+}
+
+impl<T: Eq + std::hash::Hash> SetTable<T> {
+    /// The slot of `key`, or the slot where it belongs: the last one of a removed element on the
+    /// way to an empty slot, or else that empty slot.
+    fn find<Q>(&self, hash: u64, key: &Q) -> Result<usize, usize>
+    where
+        T: std::borrow::Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let mask = self.slots.len() - 1;
+        let (mut at, mut perturb) = (hash as u32 as usize & mask, hash);
+        let mut gone = None;
+        loop {
+            let last = if at + Self::PROBES <= mask {
+                at + Self::PROBES
+            } else {
+                at
+            };
+            for (i, slot) in self.slots[at..=last].iter().enumerate() {
+                match slot {
+                    Slot::Empty => return Err(gone.unwrap_or(at + i)),
+                    Slot::Gone => gone = Some(at + i),
+                    Slot::Held(h, k) if *h == hash as u32 && k.borrow() == key => {
+                        return Ok(at + i);
+                    }
+                    _ => {}
+                }
+            }
+            perturb >>= 5;
+            at = at
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(perturb as usize)
+                & mask;
+        }
+    }
+
+    /// Put an element that is not there yet into a table without removed elements.
+    fn place(&mut self, short: u32, key: T) {
+        let mask = self.slots.len() - 1;
+        let mut at = short as usize & mask;
+        let mut perturb = None;
+        loop {
+            let last = if at + Self::PROBES <= mask {
+                at + Self::PROBES
+            } else {
+                at
+            };
+            for slot in &mut self.slots[at..=last] {
+                if matches!(slot, Slot::Empty) {
+                    *slot = Slot::Held(short, key);
+                    return;
+                }
+            }
+            let rest = perturb.unwrap_or_else(|| PyHasher::of(&key)) >> 5;
+            perturb = Some(rest);
+            at = at
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(rest as usize)
+                & mask;
+        }
+    }
+
+    fn resize(&mut self, wanted: usize) {
+        let mut size = Self::SMALL;
+        while size <= wanted {
+            size *= 2;
+        }
+        if size == Self::SMALL && self.slots.len() == size && self.fill == self.used {
+            return;
+        }
+        let empty = std::iter::repeat_with(|| Slot::Empty).take(size).collect();
+        for slot in std::mem::replace(&mut self.slots, empty) {
+            if let Slot::Held(short, key) = slot {
+                self.place(short, key);
+            }
+        }
+        self.fill = self.used;
+    }
+
+    fn grow(&mut self) {
+        self.resize(self.used * if self.used > 50_000 { 2 } else { 4 });
+    }
+
+    pub fn insert(&mut self, key: T) -> bool {
+        if self.slots.is_empty() {
+            self.resize(0);
+        }
+        let hash = PyHasher::of(&key);
+        let Err(at) = self.find(hash, &key) else {
+            return false;
+        };
+        self.used += 1;
+        if matches!(
+            std::mem::replace(&mut self.slots[at], Slot::Held(hash as u32, key)),
+            Slot::Empty
+        ) {
+            self.fill += 1;
+            if self.fill * 5 >= self.mask() * 3 {
+                self.grow();
+            }
+        }
+        true
+    }
+
+    pub fn contains<Q>(&self, key: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        self.used > 0 && self.find(PyHasher::of(key), key).is_ok()
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        if self.used == 0 {
+            return false;
+        }
+        let Ok(at) = self.find(PyHasher::of(key), key) else {
+            return false;
+        };
+        self.slots[at] = Slot::Gone;
+        self.used -= 1;
+        true
+    }
+
+    /// The table of a Python set that has these elements, in this order, and this many slots.
+    /// The second value tells whether the order is the same.
+    pub fn with_slots(items: Vec<T>, slots: usize) -> (Self, bool) {
+        let mut out = SetTable::new();
+        out.resize(slots.max(items.len() + 1) - 1);
+        let mut last = 0;
+        let mut items = items.into_iter();
+        while let Some(key) = items.next() {
+            let hash = PyHasher::of(&key);
+            let free = Probes::new(hash, out.slots.len())
+                .find(|at| matches!(out.slots[*at], Slot::Empty))
+                .unwrap_or(0);
+            if free < last {
+                let slots = out.slots.len();
+                let mut all: Vec<T> = out.into_iter().collect();
+                all.push(key);
+                all.extend(items);
+                return SetTable::rearranged(all, slots);
+            }
+            last = free;
+            out.slots[free] = Slot::Held(hash as u32, key);
+            out.used += 1;
+            out.fill += 1;
+        }
+        (out, true)
+    }
+
+    /// The same if some of the elements were in the way of others when they were added.
+    fn rearranged(items: Vec<T>, slots: usize) -> (Self, bool) {
+        let mut out = SetTable::new();
+        out.resize(slots - 1);
+        out.used = items.len();
+        out.fill = out.used;
+        let hashes: Vec<u64> = items.iter().map(PyHasher::of).collect();
+        let lay_out = |order: &mut dyn Iterator<Item = usize>| {
+            let mut found = vec![usize::MAX; slots];
+            for i in order {
+                let free = Probes::new(hashes[i], slots).find(|at| found[*at] == usize::MAX);
+                found[free.unwrap_or(0)] = i;
+            }
+            let same = found.iter().filter(|i| **i != usize::MAX).is_sorted();
+            (found, same)
+        };
+        // Elements far before the slot of their hash came later than those in their way.
+        let mut lowest = usize::MAX;
+        let mut early = vec![false; items.len()];
+        for i in (0..items.len()).rev() {
+            let home = hashes[i] as u32 as usize & (slots - 1);
+            early[i] = home > lowest || (home == lowest && home + 10 > slots);
+            lowest = lowest.min(home);
+        }
+        let first = (0..items.len()).filter(|i| !early[*i]);
+        let last = (0..items.len()).filter(|i| early[*i]);
+        let (mut found, mut same) = lay_out(&mut first.chain(last));
+        if items.len() <= 4 {
+            // Few elements: one of their 24 orders is right.
+            let orders = (0..256).map(|n| [n % 4, n / 4 % 4, n / 16 % 4, n / 64]);
+            for order in orders.filter(|o| (0..4).all(|i| o.contains(&i))) {
+                if !same {
+                    let order = order.into_iter().filter(|i| *i < items.len());
+                    (found, same) = lay_out(&mut { order });
+                }
+            }
+        }
+        let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+        for (slot, i) in out.slots.iter_mut().zip(found) {
+            if let Some(key) = items.get_mut(i).and_then(Option::take) {
+                *slot = Slot::Held(hashes[i] as u32, key);
+            }
+        }
+        (out, same)
+    }
+
+    /// The elements, in an order in which adding them to an empty table of this size fills the
+    /// same slots, after the slots of removed elements were filled.
+    pub fn into_additions(self) -> (Vec<usize>, Vec<T>) {
+        let slots = self.slots();
+        let mut taken = vec![false; slots];
+        let mut gone = Vec::new();
+        let mut waiting = Vec::with_capacity(self.used);
+        for (at, slot) in self.slots.into_iter().enumerate() {
+            match slot {
+                Slot::Empty => {}
+                Slot::Gone => {
+                    taken[at] = true;
+                    gone.push(at);
+                }
+                Slot::Held(_, key) => waiting.push((at, PyHasher::of(&key), key)),
+            }
+        }
+        let mut out = Vec::with_capacity(waiting.len());
+        while !waiting.is_empty() {
+            let before = waiting.len();
+            let mut later = Vec::new();
+            for (at, hash, key) in waiting {
+                let mut passed = Probes::new(hash, slots).take_while(|i| *i != at);
+                if passed.all(|i| taken[i]) {
+                    taken[at] = true;
+                    out.push(key);
+                } else {
+                    later.push((at, hash, key));
+                }
+            }
+            waiting = later;
+            if waiting.len() == before {
+                break;
+            }
+        }
+        out.extend(waiting.into_iter().map(|(_, _, key)| key));
+        (gone, out)
+    }
+
+    /// `set(d)` for a dict, which makes room first.
+    pub fn of_keys(keys: impl ExactSizeIterator<Item = T>) -> Self {
+        let mut out = SetTable::new();
+        if keys.len() * 5 >= out.mask() * 3 {
+            out.resize(keys.len() * 2);
+        }
+        out.extend(keys);
+        out
+    }
+
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.used <= other.used && self.iter().all(|x| other.contains(x))
+    }
+
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        let (few, many) = if self.used < other.used {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        !few.iter().any(|x| many.contains(x))
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone> SetTable<T> {
+    /// `set(s)` and `s.copy()`: a new table, unlike `clone`, which keeps the slots as they are.
+    pub fn copied(&self) -> Self {
+        let mut out = SetTable::new();
+        out.update(self);
+        out
+    }
+
+    pub fn update(&mut self, other: &Self) {
+        if other.used == 0 {
+            return;
+        }
+        if (self.fill + other.used) * 5 >= self.mask() * 3 {
+            self.resize((self.used + other.used) * 2);
+        }
+        if self.slots.is_empty() {
+            self.resize(0);
+        }
+        if self.fill > 0 {
+            for x in other {
+                self.insert(x.clone());
+            }
+            return;
+        }
+        if self.mask() == other.mask() && other.fill == other.used {
+            self.slots.clone_from(&other.slots);
+        } else {
+            for slot in &other.slots {
+                if let Slot::Held(short, key) = slot {
+                    self.place(*short, key.clone());
+                }
+            }
+        }
+        self.fill = other.used;
+        self.used = other.used;
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let mut out = self.copied();
+        out.update(other);
+        out
+    }
+
+    pub fn intersection(&self, other: &Self) -> Self {
+        if std::ptr::eq(self, other) {
+            return self.copied();
+        }
+        let (few, many) = if other.used > self.used {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        few.iter().filter(|x| many.contains(*x)).cloned().collect()
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        if self.used >> 2 > other.used {
+            let mut out = self.copied();
+            out.difference_update(other);
+            return out;
+        }
+        let kept = self.iter().filter(|x| !other.contains(*x));
+        kept.cloned().collect()
+    }
+
+    pub fn symmetric_difference(&self, other: &Self) -> Self {
+        let mut out = other.copied();
+        out.symmetric_difference_update(self);
+        out
+    }
+
+    pub fn intersection_update(&mut self, other: &Self) {
+        let finger = self.finger;
+        *self = self.intersection(other);
+        self.finger = finger;
+    }
+
+    pub fn difference_update(&mut self, other: &Self) {
+        if other.used >> 3 > self.used {
+            for x in &self.intersection(other) {
+                self.remove(x);
+            }
+        } else {
+            for x in other {
+                self.remove(x);
+            }
+        }
+        if self.fill - self.used > self.mask() / 4 {
+            self.grow();
+        }
+    }
+
+    pub fn symmetric_difference_update(&mut self, other: &Self) {
+        for x in other {
+            if !self.remove(x) {
+                self.insert(x.clone());
+            }
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash> PartialEq for SetTable<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.used == other.used && self.is_subset(other)
+    }
+}
+
+impl<T: Eq + std::hash::Hash> Eq for SetTable<T> {}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SetTable<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl<T: Eq + std::hash::Hash> Extend<T> for SetTable<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.insert(x);
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash> FromIterator<T> for SetTable<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut out = SetTable::new();
+        out.extend(items);
+        out
+    }
+}
+
+impl<T> IntoIterator for SetTable<T> {
+    type Item = T;
+    type IntoIter = SetIntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.into_iter().filter_map(Slot::into_key)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SetTable<T> {
+    type Item = &'a T;
+    type IntoIter = SetIter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: PyRepr> PyRepr for SetTable<T> {
     fn py_repr(&self) -> String {
         if self.is_empty() {
             return "set()".to_string();
@@ -1691,27 +2408,31 @@ impl<T: PyRepr> PyRepr for std::collections::HashSet<T> {
     }
 }
 
-/// Feeds the elements to `state` in a way that does not depend on their order.
+/// The hash of a `frozenset`, which does not depend on the order.
 pub fn hash_unordered<T: std::hash::Hash, H: std::hash::Hasher>(
-    items: &std::collections::HashSet<T>,
+    items: &SetTable<T>,
     state: &mut H,
 ) {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut sum = items.len() as u64;
+    let mut mixed = (items.len() as u64 + 1).wrapping_mul(1_927_868_237);
     for x in items {
-        let mut one = DefaultHasher::new();
-        x.hash(&mut one);
-        sum = sum.wrapping_add(one.finish());
+        let hash = PyHasher::of(x);
+        mixed ^= (hash ^ 89_869_747 ^ (hash << 16)).wrapping_mul(3_644_798_167);
     }
-    state.write_u64(sum);
+    mixed ^= (mixed >> 11) ^ (mixed >> 25);
+    mixed = mixed.wrapping_mul(69_069).wrapping_add(907_133_923);
+    state.write_u64(if mixed == u64::MAX {
+        590_923_713
+    } else {
+        mixed
+    });
 }
 
 /// `frozenset`: a set that cannot change and can be a key.
 #[derive(Debug, Clone)]
-pub struct FrozenSet<T>(pub std::collections::HashSet<T>);
+pub struct FrozenSet<T>(pub SetTable<T>);
 
 impl<T> std::ops::Deref for FrozenSet<T> {
-    type Target = std::collections::HashSet<T>;
+    type Target = SetTable<T>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1729,6 +2450,15 @@ impl<T: Eq + std::hash::Hash> Eq for FrozenSet<T> {}
 impl<T: std::hash::Hash> std::hash::Hash for FrozenSet<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         hash_unordered(&self.0, state);
+    }
+}
+
+impl<T> IntoIterator for FrozenSet<T> {
+    type Item = T;
+    type IntoIter = SetIntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
     }
 }
 
@@ -4294,16 +5024,9 @@ pub fn py_range_contains(val: i64, start: i64, stop: i64, step: i64) -> Result<b
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub fn py_set_pop<T: Eq + std::hash::Hash + Clone>(
-    s: &mut std::collections::HashSet<T>,
-) -> Result<T, CoreError> {
-    let val = s
-        .iter()
-        .next()
-        .cloned()
-        .ok_or_else(|| CoreError::Key("pop from an empty set".to_string()))?;
-    s.remove(&val);
-    Ok(val)
+pub fn py_set_pop<T>(s: &mut SetTable<T>) -> Result<T, CoreError> {
+    s.pop()
+        .ok_or_else(|| CoreError::Key("pop from an empty set".to_string()))
 }
 
 #[inline]
@@ -4333,9 +5056,20 @@ pub fn py_list_set_slice<T>(
     xs.splice(from as usize..to as usize, values);
 }
 
-/// Length check behind `a, b = some_list`.
+/// Length check behind `a, b = some_list`; Python 3.14 tells how many values there are.
 #[inline]
 pub fn py_check_unpack(got: usize, want: usize) -> Result<(), CoreError> {
+    if got > want && python_minor() >= 14 {
+        return Err(CoreError::Value(format!(
+            "too many values to unpack (expected {want}, got {got})"
+        )));
+    }
+    py_check_unpack_items(got, want)
+}
+
+/// The same for values that Python takes one by one, such as the characters of a text.
+#[inline]
+pub fn py_check_unpack_items(got: usize, want: usize) -> Result<(), CoreError> {
     if got < want {
         return Err(CoreError::Value(format!(
             "not enough values to unpack (expected {want}, got {got})"

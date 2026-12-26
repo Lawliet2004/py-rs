@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 
-from pyrs.frontend.constants import NotConstant, evaluate, literal
+from pyrs.frontend.constants import EXACT_NUMBERS, NotConstant, evaluate, literal
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.types import (
     _make_compile_error,
@@ -140,6 +140,14 @@ def _parse_field_default(
             if fty == Type.INT:
                 return ConstExpr(iv, Type.INT), None
             if fty == Type.FLOAT:
+                if EXACT_NUMBERS.get():
+                    raise _make_compile_error(
+                        parsed,
+                        val_node,
+                        "This 'int' default becomes a 'float' in compiled code, but stays an "
+                        "'int' in Python",
+                        hint=f"Write '{iv}.0'",
+                    )
                 return ConstExpr(float(iv), Type.FLOAT), None
             if isinstance(fty, OptionalType) and fty.inner == Type.INT:
                 return SomeExpr(ConstExpr(iv, Type.INT), fty), None

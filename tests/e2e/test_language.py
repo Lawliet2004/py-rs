@@ -24,15 +24,26 @@ NAMES = sorted(
 )
 
 
+def shown(value: Any) -> str:
+    """`repr`, with the elements of sets in a fixed order: Python's own order changes each run."""
+    if isinstance(value, (set, frozenset)):
+        return f"{type(value).__name__}({sorted(map(shown, value))})"
+    if type(value) in (list, tuple):
+        return f"{type(value).__name__}[{', '.join(map(shown, value))}]"
+    if type(value) is dict:
+        return "{" + ", ".join(f"{shown(k)}: {shown(v)}" for k, v in value.items()) + "}"
+    return repr(value)
+
+
 def _run(fn: Any, args: tuple[Any, ...]) -> dict[str, Any]:
     args = copy.deepcopy(args)
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         try:
-            result = repr(fn(*args))
+            result = shown(fn(*args))
         except Exception as exc:
             result = f"{type(exc).__name__}: {exc}"
-    return {"result": result, "printed": printed.getvalue(), "arguments": repr(args)}
+    return {"result": result, "printed": printed.getvalue(), "arguments": shown(args)}
 
 
 @pytest.mark.parametrize("name", NAMES)

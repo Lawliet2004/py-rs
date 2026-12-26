@@ -24,7 +24,7 @@ from pyrs.errors import PyrsBuildError, PyrsCompileError
 from pyrs.frontend.linker import load_project_file
 from pyrs.frontend.parser import ParsedSource, parse_source
 from pyrs.frontend.typecheck import lower_module
-from pyrs.hybrid import functions_with_output, with_fallback
+from pyrs.hybrid import functions_with_output, functions_with_random, with_fallback
 from pyrs.ir import ModuleIR
 
 _ARTIFACT_REGISTRY: dict[int, CompiledArtifact] = {}
@@ -127,6 +127,7 @@ def _compile_decorated(
             source_locations=source_locations or _env_source_locations(),
             decorated=name,
             home=fn.__module__,
+            exact_arguments=fallback and checked_overflow,
         )
     except (PyrsCompileError, PyrsBuildError, OSError) as exc:
         if fallback:
@@ -144,6 +145,7 @@ def _compile_decorated(
             fn,
             next(f for f in module_ir.functions if f.name == name),
             has_output=name in functions_with_output(module_ir),
+            uses_random=name in functions_with_random(module_ir),
         )
     _ARTIFACT_REGISTRY[id(compiled_fn)] = replace(artifact, py_func=fn)
     # Ids are only unique among live objects, so keep the registered function alive.
@@ -161,8 +163,11 @@ def _build_and_load(
     source_locations: bool,
     decorated: str | None = None,
     home: str | None = None,
+    exact_arguments: bool = False,
 ) -> tuple[ModuleType, ModuleIR, CompiledArtifact]:
     """Compile a parsed module into an extension named after its content and import it."""
+    variant = {f"exceptions from {home}"} if home is not None else set()
+    variant |= {"exact arguments"} if exact_arguments else set()
     cache_key = compute_cache_key(
         parsed.module,
         checked_overflow=checked_overflow,
@@ -171,7 +176,7 @@ def _build_and_load(
         use_runtime_crate=_find_runtime_crate() is not None,
         source_locations=source_locations,
         source_name=parsed.filename,
-        exports=exports if home is None else exports | {f"exceptions from {home}"},
+        exports=exports | variant,
     )
     module_name = f"pyrs_fn_{cache_key[:16]}"
     module_ir = lower_module(
@@ -180,7 +185,9 @@ def _build_and_load(
         checked_overflow=checked_overflow,
         exports=exports,
         home=home,
+        exact_numbers=exact_arguments,
     )
+    module_ir = replace(module_ir, exact_arguments=exact_arguments)
     if decorated is not None:
         check_classes(module_ir, decorated, parsed.filename)
     artifact = compile_module_ir(
@@ -209,6 +216,7 @@ def build_parsed(
         release=True,
         source_locations=_env_source_locations(),
         home=home,
+        exact_arguments=True,
     )
     return mod, module_ir
 

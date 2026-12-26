@@ -193,11 +193,16 @@ class ClassRewriter:
             if first[value] == name:
                 members.append(member)
         self.enums[node.name] = members
+        kind = kinds.pop()
         source = (
-            f"class {node.name}:\n    name: str\n    value: {kinds.pop()}\n"
+            f"class {node.name}:\n    name: str\n    value: {kind}\n"
             f"    def __repr__(self) -> str:\n"
             f"        return f'<{node.name}.{{self.name}}: {{self.value!r}}>'\n"
             f"    def __str__(self) -> str:\n        return f'{node.name}.{{self.name}}'\n"
+            f"    @staticmethod\n    def _of_value(value: {kind}) -> {node.name}:\n"
+            f"        for member in {node.name}:\n"
+            f"            if member.value == value:\n                return member\n"
+            f"        raise ValueError(f'{{value!r}} is not a valid {node.name}')\n"
         )
         out = ast.parse(source).body[0]
         assert isinstance(out, ast.ClassDef)
@@ -205,7 +210,8 @@ class ClassRewriter:
             if isinstance(n, (ast.expr, ast.stmt, ast.arg)):
                 ast.copy_location(n, node)
         own = {m.name for m in methods if isinstance(m, ast.FunctionDef)}
-        out.body = [m for m in out.body if getattr(m, "name", "") not in own] + [
+        methods = [m for m in out.body if getattr(m, "name", "") not in own] + methods
+        out.body = [
             _ClassConstants(self.constants, node.name, self.enums).visit(m) for m in methods
         ]
         out.decorator_list = [_name("dataclass")]
@@ -797,9 +803,13 @@ class _ClassConstants(ast.NodeTransformer):
         return node
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
-        if isinstance(node.func, ast.Name) and node.func.id in ("list", "len", "enumerate"):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in ("list", "len", "enumerate"):
             node.args = [self._members_of(a) for a in node.args]
         self.generic_visit(node)
+        if isinstance(func, ast.Name) and func.id in self.enums and len(node.args) == 1:
+            if not node.keywords and not isinstance(node.args[0], ast.Starred):
+                node.func = ast.copy_location(ast.Attribute(func, "_of_value", ast.Load()), node)
         return node
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:

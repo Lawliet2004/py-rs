@@ -9,6 +9,7 @@ from pyrs.codegen.helpers import (
 )
 from pyrs.ir import (
     ClassType,
+    ConstExpr,
     DequeType,
     DictType,
     Expr,
@@ -20,6 +21,7 @@ from pyrs.ir import (
     SetType,
     Type,
     VarExpr,
+    VarTupleType,
     place_root,
 )
 
@@ -81,6 +83,11 @@ class _MethodsMixin:
             return self._block(
                 pre, self._prop(f"{self._use_helper('py_list_pop_at')}({place}, {idx})")
             )
+        if method == "del_at":
+            pre, idx = self._hoist(expr.args[0], checked=checked)
+            return self._block(
+                pre, self._prop(f"{self._use_helper('py_list_del')}({place}, {idx})")
+            )
         if method == "insert":
             pre_i, idx = self._hoist(expr.args[0], checked=checked)
             pre_v, val = self._hoist(expr.args[1], checked=checked)
@@ -127,7 +134,7 @@ class _MethodsMixin:
         stop = "None"
         if len(expr.args) == 3:
             stop = f"Some({self._emit_expr(expr.args[2], checked=checked)})"
-        if expr.method == "tuple_index":
+        if isinstance(expr.receiver.ty, VarTupleType) or expr.method == "tuple_index":
             message = '"tuple.index(x): x not in tuple".to_string()'
         elif self._index_error_names_value:
             self._use_helper("PyRepr")
@@ -171,10 +178,16 @@ class _MethodsMixin:
             each = f"({place}).push_front(__x.clone());"
             return self._block(pre, f"for __x in ({other}).iter() {{ {each} }}")
         pre, arg = self._hoist(expr.args[0], checked=checked)
+        if method == "del_at":
+            return self._block(
+                pre, self._prop(f"{self._use_helper('py_deque_del')}({place}, {arg})")
+            )
         if method == "rotate":
             return self._block(pre, f"{self._use_helper('py_deque_rotate')}({place}, {arg})")
-        end = "back" if method == "append" else "front"
-        return self._block(pre, f"({place}).push_{end}({arg})")
+        if method in ("append", "appendleft"):
+            end = "back" if method == "append" else "front"
+            return self._block(pre, f"({place}).push_{end}({arg})")
+        raise AssertionError(f"Unhandled deque method: {expr!r}")
 
     def _emit_method_call(self, expr: MethodCallExpr, *, checked: bool) -> str:
         method = expr.method
@@ -197,7 +210,9 @@ class _MethodsMixin:
         if isinstance(expr.receiver.ty, SetType):
             if method == "copy":
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
-                return f"(*({ref_s})).clone()"
+                if isinstance(expr.receiver.ty, FrozenSetType):
+                    return f"({ref_s}).clone()"  # CPython returns the same object
+                return f"({ref_s}).copied()"
             combines = method in ("union", "intersection", "difference", "symmetric_difference")
             if combines and isinstance(expr.ty, FrozenSetType):
                 plain = replace(expr, ty=SetType(expr.ty.elem))
@@ -205,10 +220,7 @@ class _MethodsMixin:
             if combines:
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
-                return (
-                    f"({ref_s}).{method}({ref_o}).cloned()"
-                    ".collect::<std::collections::HashSet<_>>()"
-                )
+                return f"({ref_s}).{method}({ref_o})"
             if method == "issubset":
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
@@ -226,21 +238,9 @@ class _MethodsMixin:
                 return self._prop(f"{self._use_helper('py_set_pop')}({place})")
             if method == "clear":
                 return f"({place}).clear()"
-            if method == "update":
+            if method == "update" or method.endswith("_update"):
                 pre, other = self._hoist_other(expr, checked=checked)
-                return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
-            if method in ("difference_update", "intersection_update"):
-                pre, other = self._hoist_other(expr, checked=checked)
-                keep = "" if method == "intersection_update" else "!"
-                return self._block(pre, f"({place}).retain(|__x| {keep}({other}).contains(__x))")
-            if method == "symmetric_difference_update":
-                pre, other = self._hoist_other(expr, checked=checked)
-                tmp = self._next_tmp("set")
-                return self._block(
-                    pre,
-                    f"let {tmp} = ({place}).symmetric_difference({other}).cloned()"
-                    f".collect::<std::collections::HashSet<_>>(); *({place}) = {tmp};",
-                )
+                return self._block(pre, f"({place}).{method}({other})")
             if method == "add":
                 pre, arg = self._hoist(expr.args[0], checked=checked)
                 return self._block(pre, f"let _ = ({place}).insert({arg});")
@@ -411,11 +411,14 @@ class _MethodsMixin:
                 return f"{found}.flatten()" if nested else found
             if method == "get":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
-                k_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+                pre, k_ref = "", self._emit_ref_expr(expr.args[0], checked=checked)
+                if not isinstance(expr.args[1], (ConstExpr, VarExpr)):  # the key runs first
+                    key = self._next_tmp("key")
+                    pre, k_ref = f"let {key} = {k_ref}; ", key
                 tmp = self._next_tmp("default")
                 default = self._emit_copied(expr.args[1], checked=checked)
                 found = f"({ref_d}).get({k_ref}).cloned().unwrap_or({tmp})"
-                return f"{{ let {tmp}: {expr.ty.rust_type()} = {default}; {found} }}"
+                return f"{{ {pre}let {tmp}: {expr.ty.rust_type()} = {default}; {found} }}"
             if method == "keys":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"({ref_d}).keys().cloned().collect::<Vec<_>>()"
@@ -428,6 +431,9 @@ class _MethodsMixin:
             place = self._emit_place_mut(expr.receiver, checked=checked)
             if method == "clear":
                 return f"({place}).clear()"
+            if method == "pop_opt":
+                pre, key = self._hoist_ref(expr.args[0], checked=checked)
+                return self._block(pre, f"({place}).shift_remove({key})")
             if method == "popitem":
                 return self._prop(
                     f"({place}).pop().ok_or_else(|| "
@@ -445,6 +451,9 @@ class _MethodsMixin:
                 if method == "setdefault":
                     return self._block(pre_k + pre_d, f"{slot}.clone()")
                 pre_v, val = self._hoist(expr.args[2], checked=checked)
+                assert isinstance(expr.receiver.ty, DictType)
+                if isinstance(expr.receiver.ty.value, SetType):
+                    return self._block(pre_k + pre_d + pre_v, f"let _ = {slot}.insert({val});")
                 return self._block(pre_k + pre_d + pre_v, f"{slot}.push({val})")
             if method == "pop":
                 if len(expr.args) == 2:

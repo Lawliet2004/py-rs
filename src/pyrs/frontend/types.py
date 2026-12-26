@@ -209,6 +209,7 @@ class ClassMeta:
     init: str | None = None  # function that builds an instance, if fields alone do not
     identity: bool = False  # instances are equal only to themselves
     shows_fields: bool = True  # repr() lists the fields
+    like_tuple: bool = False  # a NamedTuple
     members: int = 0  # how many an enum has
     generators: dict[str, str] = field(default_factory=dict)  # functions behind such methods
     shown: str = ""  # its name in the source, if that is a different one

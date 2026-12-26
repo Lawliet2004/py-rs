@@ -60,12 +60,38 @@ RUST_KEYWORDS = frozenset(
 )
 
 
+# Functions that generated code calls or defines. The user's functions of such a name get
+# another one in Rust.
+SUPPORT_FUNCTIONS = frozenset(
+    {
+        "py", "drop", "map_err", "check_distinct", "fill_set", "inexact", "kept_order", "mismatch",
+        "reaches", "set_parts", "set_table", "write_rows", "np_call", "python_error",
+        "python_error_is", "take_python_error", "hash_unordered", "set_python_version",
+    }
+)  # fmt: skip
+
+
 def _rust_ident(name: str) -> str:
     if name == "self":
         return "__self"
     if name in RUST_TYPE_NAMES:
         return f"{name}_"
     return f"r#{name}" if name in RUST_KEYWORDS else name
+
+
+def _function_ident(name: str) -> str:
+    if name in SUPPORT_FUNCTIONS or name.startswith("py_"):
+        return f"{name}_"
+    return _rust_ident(name)
+
+
+def _mut(name: str, changes: bool) -> str:
+    return "mut " if changes and name != "_" else ""
+
+
+def _const_ident(name: str) -> str:
+    """A name of its own: in Rust, `let n` does not hide a constant `n`."""
+    return f"C_{name}"
 
 
 def _is_tuple(code: str) -> bool:
@@ -183,8 +209,8 @@ ARRAY_VALUE_SUPPORT = """\
     }"""
 
 FROZEN_SET_SUPPORT = """\
-    #[derive(PartialEq, Eq)]
-    struct PyFrozenValue<T: Eq + std::hash::Hash>(std::collections::HashSet<T>);
+    #[derive(PartialEq, Eq, Clone)]
+    struct PyFrozenValue<T: Eq + std::hash::Hash>(core_impl::SetTable<T>);
 
     impl<T: Eq + std::hash::Hash> std::hash::Hash for PyFrozenValue<T> {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -201,7 +227,7 @@ FROZEN_SET_SUPPORT = """\
         fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
             let items = ob.cast::<pyo3::types::PyFrozenSet>()?;
             let read = items.iter().map(|x| x.extract::<T>().map_err(Into::into));
-            Ok(PyFrozenValue(read.collect::<PyResult<_>>()?))
+            Ok(PyFrozenValue(set_table(&ob, read.collect::<PyResult<_>>()?)?.0))
         }
     }
 
@@ -214,14 +240,131 @@ FROZEN_SET_SUPPORT = """\
         type Error = PyErr;
 
         fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-            use pyo3::IntoPyObjectExt;
-            let made = self.0.into_iter().map(|x| x.into_bound_py_any(py));
-            pyo3::types::PyFrozenSet::new(py, made.collect::<PyResult<Vec<_>>>()?)
+            let (slots, count) = (self.0.slots(), self.0.len());
+            let parts = set_parts(py, self.0, false)?;
+            let class = py.get_type::<pyo3::types::PyFrozenSet>();
+            // The size of the new table follows from how many elements each step adds.
+            let made = if count >= 5 && count >= slots / 4 {
+                let made = class.call1((parts.keys,))?;
+                if parts.rest.is_empty() {
+                    return Ok(made.cast_into()?);
+                }
+                made.call_method1("union", (parts.rest,))?
+            } else if slots > 8 && (count * 2 + 3).next_power_of_two() == slots {
+                let first = parts.keys.keys().get_slice(0, 1);
+                class.call1((first,))?.call_method1("union", (parts.keys,))?
+            } else {
+                class.call1((parts.keys.keys(),))?
+            };
+            Ok(made.cast_into()?)
         }
     }"""
 
+SET_SUPPORT = """\
+    /// A `set` on its way from or to Python, which keeps its order.
+    #[derive(PartialEq, Eq, Clone)]
+    struct PySetValue<T: Eq + std::hash::Hash>(core_impl::SetTable<T>);
+
+    impl<'a, 'py, T> FromPyObject<'a, 'py> for PySetValue<T>
+    where
+        T: pyo3::conversion::FromPyObjectOwned<'py> + Eq + std::hash::Hash,
+    {
+        type Error = PyErr;
+
+        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+            if !ob.is_instance_of::<pyo3::types::PyFrozenSet>() {
+                ob.cast::<pyo3::types::PySet>()?;
+            }
+            let read = ob.try_iter()?.map(|x| x?.extract::<T>().map_err(Into::into));
+            Ok(PySetValue(set_table(&ob, read.collect::<PyResult<_>>()?)?.0))
+        }
+    }
+
+    impl<'py, T> IntoPyObject<'py> for PySetValue<T>
+    where
+        T: IntoPyObject<'py> + Eq + std::hash::Hash,
+    {
+        type Target = pyo3::types::PySet;
+        type Output = Bound<'py, pyo3::types::PySet>;
+        type Error = PyErr;
+
+        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+            let made = pyo3::types::PySet::empty(py)?;
+            fill_set(&made, self.0)?;
+            Ok(made)
+        }
+    }"""
+
+SET_ORDER = """\
+    /// The elements of a Python set in a table of the same size, and so in the same order.
+    fn set_table<T: Eq + std::hash::Hash>(
+        ob: &Bound<'_, PyAny>,
+        items: Vec<T>,
+    ) -> PyResult<(core_impl::SetTable<T>, bool)> {
+        let mut slots = 0;
+        if !items.is_empty() {
+            // A set with more than 8 slots keeps them outside of the object, 16 bytes for each.
+            let whole: usize = ob.call_method0("__sizeof__")?.extract()?;
+            let object: usize = ob.get_type().getattr("__basicsize__")?.extract()?;
+            slots = whole.saturating_sub(object) / 16;
+        }
+        Ok(core_impl::SetTable::with_slots(items, slots))
+    }
+
+    /// The elements for a new Python set of `slots` slots. The first are the keys of a dict,
+    /// because `set.update` makes room for all of them at once: twice their number, rounded up.
+    struct SetParts<'py> {
+        keys: Bound<'py, pyo3::types::PyDict>,
+        rest: Vec<Bound<'py, PyAny>>,
+        fillers: Vec<Bound<'py, PyAny>>,
+    }
+
+    fn set_parts<'py, T: IntoPyObject<'py> + Eq + std::hash::Hash>(
+        py: Python<'py>,
+        items: core_impl::SetTable<T>,
+        may_remove: bool,
+    ) -> PyResult<SetParts<'py>> {
+        use pyo3::IntoPyObjectExt;
+        let slots = items.slots();
+        let (gone, items) = items.into_additions();
+        let mut fillers = Vec::new();
+        if may_remove {
+            // No number is equal to a complex one, and the hash of `x + 1j` is x + 1000003.
+            for at in gone {
+                let real = (at + 1_000_003_usize.next_multiple_of(slots) - 1_000_003) as f64;
+                fillers.push(pyo3::types::PyComplex::from_doubles(py, real, 1.0).into_any());
+            }
+        }
+        let mut all = fillers.clone();
+        for x in items {
+            all.push(x.into_bound_py_any(py)?);
+        }
+        let keys = pyo3::types::PyDict::new(py);
+        let rest = all.split_off(all.len().min((slots / 2 - 1).max(4)));
+        all.iter().try_for_each(|x| keys.set_item(x, true))?;
+        if may_remove && slots > 8 {
+            for i in all.len()..(slots / 4).max(5) {
+                let filler = pyo3::types::PyComplex::from_doubles(py, i as f64, 2.0).into_any();
+                keys.set_item(&filler, true)?;
+                fillers.push(filler);
+            }
+        }
+        Ok(SetParts { keys, rest, fillers })
+    }
+
+    /// Put `items` into an empty Python set, in the same order.
+    fn fill_set<'py, T: IntoPyObject<'py> + Eq + std::hash::Hash>(
+        set: &Bound<'py, pyo3::types::PySet>,
+        items: core_impl::SetTable<T>,
+    ) -> PyResult<()> {
+        let parts = set_parts(set.py(), items, true)?;
+        set.call_method1("update", (parts.keys,))?;
+        parts.rest.into_iter().try_for_each(|x| set.add(x))?;
+        parts.fillers.into_iter().try_for_each(|x| set.discard(x).map(drop))
+    }"""
+
 VAR_TUPLE_SUPPORT = """\
-    #[derive(PartialEq, Eq, Hash)]
+    #[derive(PartialEq, Eq, Hash, Clone)]
     struct PyVarTuple<T>(Vec<T>);
 
     impl<'a, 'py, T> FromPyObject<'a, 'py> for PyVarTuple<T>
@@ -348,22 +491,6 @@ IN_PLACE_SUPPORT = """\
         }
     }
 
-    impl<T> InPlace for std::collections::HashSet<T>
-    where
-        T: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
-    {
-        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
-            let set = ob.cast_exact::<pyo3::types::PySet>().map_err(|_| inexact("set", ob))?;
-            set.iter().map(|x| T::read(&x)).collect()
-        }
-
-        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
-            let set = ob.cast::<pyo3::types::PySet>()?;
-            set.clear();
-            self.into_iter().try_for_each(|x| set.add(x))
-        }
-    }
-
     /// Write back a list of lists whose rows are the same objects as before.
     fn write_rows<T: InPlace + for<'py> IntoPyObject<'py>>(
         rows: Vec<Vec<T>>,
@@ -423,6 +550,105 @@ IN_PLACE_SUPPORT = """\
             Err(PyTypeError::new_err("a container that is changed in place was passed twice"))
         }
     }"""
+
+# Arguments of functions whose Python version runs instead if an argument does not fit.
+EXACT_SUPPORT = """\
+    /// An argument read exactly: compiled code would turn an `int` in place of a `float` into
+    /// `1.0`, and a `defaultdict` into a `dict`.
+    struct Exact<T>(T);
+
+    impl<'a, 'py, T: InPlace> FromPyObject<'a, 'py> for Exact<T> {
+        type Error = PyErr;
+
+        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+            T::read(&ob).map(Exact).map_err(|e| mismatch(ob.py(), e))
+        }
+    }
+
+    /// An argument read as usual.
+    struct Fitting<T>(T);
+
+    impl<'a, 'py, T: FromPyObject<'a, 'py>> FromPyObject<'a, 'py> for Fitting<T> {
+        type Error = PyErr;
+
+        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+            T::extract(ob).map(Fitting).map_err(|e| mismatch(ob.py(), e.into()))
+        }
+    }
+
+    /// The error after which the call goes to the Python function.
+    fn mismatch(py: Python<'_>, error: PyErr) -> PyErr {
+        let made = py
+            .import("pyrs.errors")
+            .and_then(|m| m.getattr("ArgumentMismatch"))
+            .and_then(|c| c.call1((error.to_string(),)));
+        match made {
+            Ok(made) => PyErr::from_value(made),
+            Err(_) => error,
+        }
+    }"""
+
+
+KEPT_ORDER = """\
+    fn kept_order<T>(read: (core_impl::SetTable<T>, bool)) -> PyResult<core_impl::SetTable<T>> {
+        match read {
+            (table, true) => Ok(table),
+            _ => Err(PyTypeError::new_err("the order of this set cannot be kept")),
+        }
+    }"""
+
+SET_IN_PLACE = """\
+    impl<T> InPlace for core_impl::SetTable<T>
+    where
+        T: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
+    {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let set = ob.cast_exact::<pyo3::types::PySet>().map_err(|_| inexact("set", ob))?;
+            let read = set.iter().map(|x| T::read(&x)).collect::<PyResult<_>>()?;
+            kept_order(set_table(ob, read)?)
+        }
+
+        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            let set = ob.cast::<pyo3::types::PySet>()?;
+            set.clear();
+            fill_set(set, self)
+        }
+    }
+
+    impl<T> InPlace for PySetValue<T>
+    where
+        T: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
+    {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            InPlace::read(ob).map(PySetValue)
+        }
+
+        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            self.0.write(ob)
+        }
+    }"""
+
+
+def exact_container(name: str) -> str:
+    """How `Exact` reads one of the containers that cannot change."""
+    bound, kind, end = {
+        "PyVarTuple": ("InPlace", "PyTuple", "made.map(PyVarTuple)"),
+        "PyFrozenValue": (
+            "InPlace + Eq + std::hash::Hash",
+            "PyFrozenSet",
+            "kept_order(set_table(ob, made?)?).map(PyFrozenValue)",
+        ),
+    }[name]
+    return f"""\
+    impl<T: {bound}> InPlace for {name}<T> {{
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {{
+            let kind = "{kind.removeprefix("Py").lower()}";
+            let items = ob.cast_exact::<pyo3::types::{kind}>().map_err(|_| inexact(kind, ob))?;
+            let made: PyResult<Vec<_>> = items.iter().map(|x| T::read(&x)).collect();
+            {end}
+        }}
+    }}"""
+
 
 ARRAY_HELPER_DEFS: dict[str, str] = {
     "np_call": """\

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 
@@ -15,16 +16,24 @@ from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
     ARRAY_HELPER_DEFS,
     ARRAY_VALUE_SUPPORT,
+    EXACT_SUPPORT,
     EXC_PARENTS,
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
     FROZEN_SET_SUPPORT,
     IN_PLACE_SUPPORT,
+    KEPT_ORDER,
     PYTHON_ERROR,
+    SET_IN_PLACE,
+    SET_ORDER,
+    SET_SUPPORT,
     VAR_TUPLE_SUPPORT,
+    _const_ident,
+    _function_ident,
     _rust_ident,
     _rust_str,
     _strip_outer_parens,
+    exact_container,
 )
 from pyrs.codegen.methods import _MethodsMixin
 from pyrs.codegen.runtime_source import array_module, byte_module, inline_runtime
@@ -109,6 +118,15 @@ def _has_var_tuple(ty: PyrsType) -> bool:
     return isinstance(ty, VarTupleType) or any(_has_var_tuple(t) for t in element_types(ty))
 
 
+# A variable, a field or a literal: evaluating it does nothing.
+_PLAIN_CODE = re.compile(r"[&*(]*[\w.]+\)*|\(\)")
+
+
+def _outside_core(ty: PyrsType) -> str:
+    """The Rust type of a parameter as written outside of `core_impl`."""
+    return ty.rust_type().replace("SetTable<", "core_impl::SetTable<")
+
+
 class _RustEmitter(
     _ArraysMixin,
     _BytesMixin,
@@ -150,6 +168,8 @@ class _RustEmitter(
         self._tmp_counter = 0
         self._recursive_fns: set[str] = set()
         self._writes_back = False
+        self._reads_exactly = False
+        self._python_sets = False  # the same for a `set`
         self._python_frozen = False  # whether a `frozenset` goes to or comes from Python
         self._python_bytes = False  # whether `bytes` go to or come from Python
         self._var_tuples = False  # whether a `tuple[T, ...]` goes to or comes from Python
@@ -376,6 +396,12 @@ class _RustEmitter(
             return parts[0] + "".join(f".then_with(|| {p})" for p in parts[1:])
         return f"({a}).cmp({b})"
 
+    @staticmethod
+    def _known(value: str, *operands: str) -> str:
+        """A result that the types already decide. Operands that do something still run."""
+        runs = [f"let _ = {c};" for c in operands if not _PLAIN_CODE.fullmatch(c)]
+        return f"({{ {' '.join(runs)} {value} }})" if runs else value
+
     def _truthy(self, ty: PyrsType, ref: str) -> str:
         """Python truth value of the value behind reference `ref`."""
         if ty == Type.BOOL:
@@ -386,12 +412,10 @@ class _RustEmitter(
             return f"*({ref}) != 0.0_f64"
         if isinstance(ty, OptionalType):
             return f"({ref}).as_ref().is_some_and(|__o| {self._truthy(ty.inner, '__o')})"
-        if isinstance(ty, TupleType):
-            return "true"
         if ty == Type.STR or isinstance(ty, (ListType, DictType, SetType)):
             return f"!({ref}).is_empty()"
-        # Dataclass instances are truthy; the frontend rejects those defining __len__.
-        return "true"
+        # Tuples and dataclass instances are truthy; the frontend rejects those defining __len__.
+        return self._known("true", ref)
 
     def _next_tmp(self, prefix: str = "tmp") -> str:
         idx = self._tmp_counter
@@ -430,10 +454,13 @@ class _RustEmitter(
 
     def _emit_core_union(self, uty: UnionType) -> str:
         classes = [n.name for v in uty.variants for n in walk(v) if isinstance(n, ClassType)]
-        comparable = all(self._is_comparable(self._class_map[n]) for n in classes)
+        derives = ["Debug", "Clone"]
+        derives += ["Copy"] if uty.is_copy else []
+        if all(self._is_comparable(self._class_map[n]) for n in classes):
+            derives.append("PartialEq")
         lines = [
             "    #[allow(non_camel_case_types, dead_code)]",
-            f"    #[derive(Debug, Clone{', PartialEq' if comparable else ''})]",
+            f"    #[derive({', '.join(derives)})]",
             f"    pub enum {uty.enum_name} {{",
         ]
         for v in uty.variants:
@@ -456,12 +483,13 @@ class _RustEmitter(
         py_name = f"Py{uty.enum_name}"
         lines = [
             "    #[allow(non_camel_case_types)]",
-            "    #[derive(FromPyObject, IntoPyObject, Clone)]",
+            "    #[derive(IntoPyObject, Clone)]",
             f"    enum {py_name} {{",
         ]
         for v in uty.variants:
             lines.append(f"        {uty.variant_name(v)}({self._py_rust_type(v)}),")
         lines.append("    }")
+        lines += self._emit_union_reader(uty)
         lines.append(f"    impl From<{py_name}> for core_impl::{uty.enum_name} {{")
         lines.append(f"        fn from(val: {py_name}) -> Self {{")
         lines.append("            match val {")
@@ -486,11 +514,56 @@ class _RustEmitter(
         lines.append("    }")
         return "\n".join(lines)
 
+    def _emit_union_reader(self, uty: UnionType) -> list[str]:
+        """Read by exact type first: `1` is the `int` of `float | int`, and `True` the `bool`."""
+        name = f"Py{uty.enum_name}"
+        kinds = {Type.INT: "Int", Type.FLOAT: "Float", Type.BOOL: "Bool", Type.STR: "String"}
+        exact: list[str] = []
+        for v in uty.variants:
+            if v in kinds:
+                exact += [
+                    f"            if ob.is_exact_instance_of::<pyo3::types::Py{kinds[v]}>() {{",
+                    f"                return Ok(Self::{uty.variant_name(v)}(ob.extract()?));",
+                    "            }",
+                ]
+        tried = [
+            f"            if let Ok(v) = ob.extract::<{self._py_rust_type(v)}>() {{ "
+            f"return Ok(Self::{uty.variant_name(v)}(v)); }}"
+            for v in uty.variants
+        ]
+        failed = f"            Err(pyo3::exceptions::PyTypeError::new_err(\"expected '{uty}'\"))"
+        lines = [
+            f"    impl<'a, 'py> FromPyObject<'a, 'py> for {name} {{",
+            "        type Error = PyErr;",
+            "        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {",
+            *exact,
+            *tried,
+            failed,
+            "        }",
+            "    }",
+        ]
+        if self.module.exact_arguments and self._has_exact_form(uty):
+            self._reads_exactly = True
+            read = [
+                f"            if let Ok(v) = <{self._py_rust_type(v)} as InPlace>::read(ob) {{ "
+                f"return Ok(Self::{uty.variant_name(v)}(v)); }}"
+                for v in uty.variants
+            ]
+            lines += [
+                f"    impl InPlace for {name} {{",
+                "        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {",
+                *read,
+                failed,
+                "        }",
+                "    }",
+            ]
+        return lines
+
     def _contains_class(self, ty: PyrsType) -> bool:
         """Whether values look different on the Python side and need converting."""
-        if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType, FrozenSetType)):
+        if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType, SetType)):
             return True
-        if isinstance(ty, (ListType, SetType)):
+        if isinstance(ty, ListType):
             return self._contains_class(ty.elem)
         if isinstance(ty, OptionalType):
             return self._contains_class(ty.inner)
@@ -522,7 +595,8 @@ class _RustEmitter(
             self._use_helper("FrozenSet")
             return f"PyFrozenValue<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, SetType):
-            return f"std::collections::HashSet<{self._py_rust_type(ty.elem)}>"
+            self._python_sets = True
+            return f"PySetValue<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, DictType):
             return (
                 f"indexmap::IndexMap<{self._py_rust_type(ty.key)}, {self._py_rust_type(ty.value)}>"
@@ -534,6 +608,12 @@ class _RustEmitter(
                 return f"({self._py_rust_type(ty.elems[0])},)"
             return "(" + ", ".join(self._py_rust_type(e) for e in ty.elems) + ")"
         return ty.rust_type()
+
+    def _set_to_py(self, ty: SetType, expr: str) -> str:
+        if not self._contains_class(ty.elem):
+            return expr
+        inner = self._core_to_py(ty.elem, "__v")
+        return f"({expr}).into_iter().map(|__v| {inner}).collect::<core_impl::SetTable<_>>()"
 
     def _py_to_core(self, ty: PyrsType, expr: str) -> str:
         if not self._contains_class(ty):
@@ -549,11 +629,13 @@ class _RustEmitter(
         if isinstance(ty, VarTupleType):
             return self._py_to_core(ListType(ty.elem), f"({expr}).0")
         if isinstance(ty, FrozenSetType):
-            plain = self._py_to_core(SetType(ty.elem), f"({expr}).0")
-            return f"core_impl::FrozenSet({plain})"
+            return f"core_impl::FrozenSet({self._py_to_core(SetType(ty.elem), expr)})"
         if isinstance(ty, SetType):
+            if not self._contains_class(ty.elem):
+                return f"({expr}).0"
             inner = self._py_to_core(ty.elem, "__v")
-            return f"({expr}).into_iter().map(|__v| {inner}).collect::<{ty.rust_type()}>()"
+            made = "core_impl::SetTable<_>"
+            return f"({expr}).0.into_iter().map(|__v| {inner}).collect::<{made}>()"
         if isinstance(ty, ListType):
             inner = self._py_to_core(ty.elem, "__v")
             return f"({expr}).into_iter().map(|__v| {inner}).collect::<Vec<_>>()"
@@ -588,11 +670,9 @@ class _RustEmitter(
         if isinstance(ty, VarTupleType):
             return f"PyVarTuple({self._core_to_py(ListType(ty.elem), expr)})"
         if isinstance(ty, FrozenSetType):
-            return f"PyFrozenValue({self._core_to_py(SetType(ty.elem), f'({expr}).0')})"
+            return f"PyFrozenValue({self._set_to_py(ty, f'({expr}).0')})"
         if isinstance(ty, SetType):
-            inner = self._core_to_py(ty.elem, "__v")
-            made = self._py_rust_type(ty)
-            return f"({expr}).into_iter().map(|__v| {inner}).collect::<{made}>()"
+            return f"PySetValue({self._set_to_py(ty, expr)})"
         if isinstance(ty, ListType):
             inner = self._core_to_py(ty.elem, "__v")
             return f"({expr}).into_iter().map(|__v| {inner}).collect::<Vec<_>>()"
@@ -688,7 +768,7 @@ class _RustEmitter(
         return arms
 
     def _emit_constant(self, c: ConstDeclIR) -> str:
-        cname = _rust_ident(c.name)
+        cname = _const_ident(c.name)
         if c.ty == Type.STR:
             assert isinstance(c.value, ConstExpr) and isinstance(c.value.value, str)
             return f"    pub const {cname}: &str = {_rust_str(c.value.value)};"
@@ -709,7 +789,7 @@ class _RustEmitter(
         const_lines = [self._emit_constant(c) for c in self.module.constants]
         exported_constants: list[str] = []
         for c in self.module.constants:
-            value = f"core_impl::{_rust_ident(c.name)}"
+            value = f"core_impl::{_const_ident(c.name)}"
             if not isinstance(c.ty, Type):
                 value = f"std::sync::LazyLock::force(&{value}).clone()"
                 value = self._core_to_py(c.ty, value)
@@ -773,7 +853,7 @@ class _RustEmitter(
 
         exc_imports = sorted(
             {_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"}
-            | ({"PyTypeError"} if self._writes_back else set())
+            | ({"PyTypeError"} if self._writes_back or self._reads_exactly else set())
         )
         lines.extend(
             [
@@ -794,7 +874,7 @@ class _RustEmitter(
             lines += [
                 "",
                 "    #[pymodule_init]",
-                "    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
+                "    fn __pyrs_init(m: &Bound<'_, PyModule>) -> PyResult<()> {",
             ]
             if asks_version:
                 lines.append("        core_impl::set_python_version(m.py().version_info().minor);")
@@ -811,14 +891,30 @@ class _RustEmitter(
         n_cls = len(exported)
         if len(own_exceptions) < len(self.module.exceptions):
             lines += ["", PYTHON_ERROR]
-        if self._writes_back:
+        if self._writes_back or self._reads_exactly:
             lines += ["", IN_PLACE_SUPPORT]
+            if self._python_sets:
+                lines += ["", SET_IN_PLACE]
+            if self._python_sets or (self._python_frozen and self._reads_exactly):
+                lines += ["", KEPT_ORDER]
+        if self._reads_exactly:
+            lines += ["", EXACT_SUPPORT]
+            for used, name in (
+                (self._var_tuples, "PyVarTuple"),
+                (self._python_frozen, "PyFrozenValue"),
+            ):
+                if used:
+                    lines += ["", exact_container(name)]
         if self._var_tuples:
             lines += ["", VAR_TUPLE_SUPPORT]
         if self._inner_arrays:
             lines += ["", ARRAY_VALUE_SUPPORT]
+        if self._python_sets:
+            lines += ["", SET_SUPPORT]
         if self._python_frozen:
             lines += ["", FROZEN_SET_SUPPORT]
+        if self._python_sets or self._python_frozen:
+            lines += ["", SET_ORDER]
         if self._python_bytes:
             lines += ["", BYTES_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
@@ -843,7 +939,12 @@ class _RustEmitter(
                     stack.extend(graph.get(cur, ()))
         return recursive
 
-    def _py_signature(self, params: tuple[ParamIR, ...], indent: str = "    ") -> list[str]:
+    def _py_signature(
+        self,
+        params: tuple[ParamIR, ...],
+        indent: str = "    ",
+        wrap: Callable[[ParamIR], str | None] | None = None,
+    ) -> list[str]:
         """`#[pyo3(signature)]` attribute when defaults or parameter kinds need one."""
         if all(p.default is None and p.kind == "normal" for p in params):
             return []
@@ -865,11 +966,42 @@ class _RustEmitter(
                     default = f"core_impl::{default}"
                 if isinstance(p.default, ConstructExpr) or _has_var_tuple(p.default.ty):
                     default = self._core_to_py(p.ty, default)
+                if wrap is not None and wrap(p) is not None:
+                    default = f"{wrap(p)}({default})"
                 parts.append(f"{ident}={default}")
             prev = p.kind
         if prev == "posonly":
             parts.append("/")
         return [f"{indent}#[pyo3(signature = ({', '.join(parts)}))]"]
+
+    def _or_mismatch(self, py: str) -> str:
+        if not self.module.exact_arguments:
+            return ""
+        self._reads_exactly = True
+        return f".map_err(|e| mismatch({py}, e))"
+
+    def _argument_wrapper(self, p: ParamIR, changed: list[ParamIR]) -> str | None:
+        """How an argument is read if the Python function can take over, see `EXACT_SUPPORT`."""
+        if not self.module.exact_arguments or p in changed:
+            return None
+        if changed and is_mutable(p.ty) and not isinstance(p.ty, ArrayType):
+            return None  # read after a look at the object itself
+        return "Exact" if self._has_exact_form(p.ty) else "Fitting"
+
+    def _has_exact_form(self, ty: PyrsType) -> bool:
+        if isinstance(ty, BytesType):
+            return False
+        if isinstance(ty, (ListType, SetType)):
+            return self._has_exact_form(ty.elem)
+        if isinstance(ty, DictType):
+            return self._has_exact_form(ty.key) and self._has_exact_form(ty.value)
+        if isinstance(ty, OptionalType):
+            return self._has_exact_form(ty.inner)
+        if isinstance(ty, UnionType):
+            return all(map(self._has_exact_form, ty.variants))
+        if isinstance(ty, TupleType):
+            return len(ty.elems) <= 6 and all(map(self._has_exact_form, ty.elems))
+        return ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR)
 
     def _emit_py_wrapper(self, fn: FunctionIR) -> str:
         changed = [
@@ -892,7 +1024,21 @@ class _RustEmitter(
         call_arg_list: list[str] = []
         for p in fn.params:
             ident = _rust_ident(p.name)
-            if isinstance(p.ty, ArrayType):
+            wrapper = self._argument_wrapper(p, changed)
+            if wrapper is not None:
+                self._reads_exactly = True
+                mut = (
+                    "mut " if isinstance(p.ty, ArrayType) and p.mode == ParamMode.BORROW_MUT else ""
+                )
+                pre_lines.append(f"        let {mut}{ident} = {ident}.0;")
+            if isinstance(p.ty, ArrayType) and wrapper is not None:
+                mutable = p.mode == ParamMode.BORROW_MUT
+                py_params.append(f"{ident}: Fitting<{p.ty.py_param_type(mutable=mutable)}>")
+                view = "as_array_mut()" if mutable else "as_array()"
+                view += "" if p.mode != ParamMode.OWNED else ".to_owned()"
+                pre_lines.append(f"        let __v_{p.name} = {ident}.{view};")
+                call_arg_list.append(f"__v_{p.name}")
+            elif isinstance(p.ty, ArrayType):
                 if p.mode == ParamMode.BORROW_MUT:
                     py_params.append(f"mut {ident}: {p.ty.py_param_type(mutable=True)}")
                     c_var = f"__v_{p.name}"
@@ -909,9 +1055,11 @@ class _RustEmitter(
                     pre_lines.append(f"        let {c_var} = {ident}.as_array().to_owned();")
                     call_arg_list.append(c_var)
             elif p in changed:
+                self._py_rust_type(p.ty)  # tells what the module needs for such values
                 py_params.append(f"{ident}: Bound<{py_lt}, PyAny>")
                 pre_lines.append(
-                    f"        let mut __c_{p.name}: {p.ty.rust_type()} = InPlace::read(&{ident})?;"
+                    f"        let mut __c_{p.name}: {_outside_core(p.ty)} = "
+                    f"InPlace::read(&{ident}){self._or_mismatch(py)}?;"
                 )
                 call_arg_list.append(f"&mut __c_{p.name}")
             else:
@@ -920,6 +1068,8 @@ class _RustEmitter(
                     py_params.append(f"{ident}: Bound<{py_lt}, PyAny>")
                     rust_ty = self._py_rust_type(p.ty)
                     pre_lines.append(f"        let {ident}: {rust_ty} = {ident}.extract()?;")
+                elif wrapper is not None:
+                    py_params.append(f"{ident}: {wrapper}<{self._py_rust_type(p.ty)}>")
                 else:
                     py_params.append(f"{ident}: {self._py_rust_type(p.ty)}")
                 if self._contains_class(p.ty):
@@ -937,7 +1087,7 @@ class _RustEmitter(
             if isinstance(fn.return_ty, ArrayType)
             else self._py_rust_type(fn.return_ty)
         )
-        fname = _rust_ident(fn.name)
+        fname = _function_ident(fn.name)
         call_expr = f"{py}.detach(|| core_impl::{fname}({call_args})).map_err(map_err)"
         if changed:
             others = [p for p in fn.params if p not in changed and is_mutable(p.ty)]
@@ -950,7 +1100,7 @@ class _RustEmitter(
                 for p in changed
             ]
             pre_lines = [
-                f"        check_distinct(&[{places}], &[{rest}])?;",
+                f"        check_distinct(&[{places}], &[{rest}]){self._or_mismatch(py)}?;",
                 *pre_lines,
                 f"        let __out = {call_expr.removesuffix('.map_err(map_err)')};",
                 "        // After these errors the call may be repeated in Python, which must find",
@@ -990,7 +1140,9 @@ class _RustEmitter(
             )
         else:
             body = "\n".join([*pre_lines, f"        {call_expr}"])
-        attrs = "\n".join(["    #[pyfunction]", *self._py_signature(fn.params)])
+        signature = self._py_signature(fn.params, wrap=lambda p: self._argument_wrapper(p, changed))
+        named = [] if fname == _rust_ident(fn.name) else [f'    #[pyo3(name = "{fn.name}")]']
+        attrs = "\n".join(["    #[pyfunction]", *named, *signature])
         return (
             f"{attrs}\n    fn {fname}{lt}({params_sig}) -> PyResult<{ret_rust}> {{\n{body}\n    }}"
         )
@@ -1022,7 +1174,7 @@ class _RustEmitter(
                     param_parts.append(f"{mut_kw}{ident}: {rty}")
         params_sig = ", ".join(param_parts)
         ret_rust = fn.return_ty.rust_type()
-        fname = _rust_ident(fn.name)
+        fname = _function_ident(fn.name)
         body_lines: list[str] = []
         for p in fn.params:
             if p.name in fn.cursors:
@@ -1113,7 +1265,7 @@ class _RustEmitter(
                 return ident
             return f"&{ident}"
         if isinstance(expr, ConstRefExpr) and not isinstance(expr.ty, Type):
-            return f"&*{_rust_ident(expr.name)}"
+            return f"&*{_const_ident(expr.name)}"
         if not expr.ty.is_copy and self._can_borrow(expr):
             return self._emit_borrow(expr, checked=checked)
         if isinstance(expr, (SomeExpr, UnionWrapExpr)) and expr.ty.is_move_type:

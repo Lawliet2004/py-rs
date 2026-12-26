@@ -14,6 +14,7 @@ import math
 import string
 import sys
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from pyrs.ir import (
@@ -245,6 +246,11 @@ def _merge(a: PyrsType, b: PyrsType) -> PyrsType | None:
     return None
 
 
+# Set while compiling for callers that expect the results of CPython: there, an `int` stays an
+# `int` where a `float` is declared.
+EXACT_NUMBERS: ContextVar[bool] = ContextVar("EXACT_NUMBERS", default=False)
+
+
 def literal(value: Any, ty: PyrsType) -> Expr | None:
     """`value` as an expression of type `ty`, or None if it does not have that type."""
     if isinstance(ty, OptionalType):
@@ -252,6 +258,8 @@ def literal(value: Any, ty: PyrsType) -> Expr | None:
             return NoneExpr(ty=ty)
         inner = literal(value, ty.inner)
         return None if inner is None else SomeExpr(inner, ty)
+    if ty == Type.FLOAT and type(value) is int and EXACT_NUMBERS.get():
+        return None
     if ty == Type.FLOAT and type(value) in (int, float):
         return ConstExpr(float(value), Type.FLOAT)
     expected = {Type.BOOL: bool, Type.INT: int, Type.STR: str}

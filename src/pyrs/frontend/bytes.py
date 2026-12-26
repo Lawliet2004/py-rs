@@ -208,6 +208,8 @@ class _BytesMixin:
             if stored is not None:
                 return stored
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+            if place_key(value) == place_key(owner):
+                raise self._err(node, "Python cannot add a bytearray to itself in place")
             added = (self._bytes_from(value, cur_init),)
             return MethodCallExpr(self._lower_place(read, cur_init), "extend", added, Type.VOID)
         raise self._err(node, "This change of a bytearray is not supported")

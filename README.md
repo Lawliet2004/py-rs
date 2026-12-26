@@ -19,15 +19,18 @@ Python is fast to write but slow on CPU-bound loops. Reaching for native speed u
 
 ---
 
-## Features (v1.0.0)
+## Features
 
-- **Strict Static Type System**: Primitives (`int`, `float`, `bool`, `str`, `None`), containers (`list[T]`, `set[T]`, `dict[K, V]`, `tuple[...]`), `Optional[T]` / `T | None` with flow-sensitive narrowing, and general unions (`int | str`, `Circle | Square`) with `isinstance` narrowing.
-- **Move & Borrow Checking**: Flow-sensitive move analysis prevents silent list/dict aliasing divergence, infers `&T`/`&mut T`/owned parameter modes across functions, and gives actionable `.copy()` hints.
-- **`@dataclass` -> `#[pyclass]`**: Full support for typed fields, defaults, `field(default_factory=...)`, `frozen=True`, `order=True`, instance methods, `@property`, `@staticmethod`, `__len__`, exact `__repr__`, and self-referential `Option<Box<T>>` fields.
-- **Exceptions**: `raise`, bare `raise`, `try`/`except`/`else`/`finally` (lowered via labeled blocks so `return`/`break`/`continue` work natively), and custom exception subclasses (`class MyError(ValueError): pass`).
-- **Zero-Copy NumPy**: `NDArray[np.float64]`, `Array1[T]`, and `Array2[T]` lower directly to `PyReadonlyArray` / `PyReadwriteArray` and `ndarray::ArrayView` / `ArrayViewMut` for zero-copy in-place computation.
-- **Everyday Python**: List/set/dict comprehensions, f-strings, `enumerate`/`zip`/`reversed`/`sorted(key=...)`, `assert`, `while`/`for ... else`, `Final` constants, `math.*`, and rich `str`/`list`/`dict`/`set` methods.
-- **Packaging & Tooling**: `pyrs check [--explain]`, `pyrs emit`, `pyrs build [--timings]`, `pyrs eject` (standalone maturin crate + `.pyi` stubs), `pyrs wheel` (distributable `abi3-py311` wheel), and warm shared Cargo caching.
+- **Types**: `int`, `float`, `bool`, `str`, `bytes`, `list`, `dict`, `set`, `frozenset`, `tuple`, `deque`, `T | None`, unions, enums, and your own classes, with narrowing by `isinstance`, `is None` and `match`.
+- **Classes**: dataclasses and plain classes, inheritance, protocols, generic classes, operators, properties, context managers, trees and linked lists.
+- **Functions**: defaults, `*args`, closures, lambdas, generators, generic functions, `lru_cache`, and calls into other files of the project.
+- **Errors**: `try`/`except`/`else`/`finally`, your own exceptions, and CPython's own messages.
+- **NumPy**: whole-array operators, slices, masks, reductions and about 100 functions on 1-D and 2-D arrays, without copying the arguments and with the same bits in the result.
+- **Standard library**: `math`, `collections`, `itertools`, `functools`, `heapq`, `bisect`, `operator`, `string`, `copy`, `dataclasses`; `random`, `time` and `statistics` run in Python.
+- **No silent differences**: what cannot give CPython's result is a compile error, or stays on CPython with `pyrs.accelerate()`. Even loops over sets of numbers see them in CPython's order. The few known differences are listed in [docs/LANGUAGE.md](docs/LANGUAGE.md).
+- **Tooling**: `pyrs check`, `report`, `emit`, `build`, `eject` (a standalone maturin crate with `.pyi` stubs), `wheel` (`abi3`), `clean-cache`.
+
+[docs/LANGUAGE.md](docs/LANGUAGE.md) lists everything that is supported, refused and different.
 
 ---
 

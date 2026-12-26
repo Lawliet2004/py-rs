@@ -81,3 +81,15 @@ def isclose(a: float, b: float, *, rel_tol: float = 1e-09, abs_tol: float = 0.0)
         return False
     diff = abs(b - a)
     return diff <= abs(rel_tol * b) or diff <= abs(rel_tol * a) or diff <= abs_tol
+
+
+def acosh(x: float) -> float:
+    return __pyrs_python("math.acosh", x)
+
+
+def asinh(x: float) -> float:
+    return __pyrs_python("math.asinh", x)
+
+
+def atanh(x: float) -> float:
+    return __pyrs_python("math.atanh", x)

@@ -7,6 +7,8 @@ from dataclasses import replace
 from typing import TypeGuard
 
 from pyrs.codegen.helpers import (
+    _const_ident,
+    _mut,
     _rust_float_literal,
     _rust_ident,
     _rust_str,
@@ -94,6 +96,14 @@ def _is_char_list(expr: Expr) -> TypeGuard[CallExpr]:
     )
 
 
+def _is_constant(expr: Expr) -> bool:
+    if isinstance(expr, UnaryOpExpr):
+        return _is_constant(expr.operand)
+    if isinstance(expr, TupleLitExpr):
+        return all(map(_is_constant, expr.elements))
+    return isinstance(expr, ConstExpr)
+
+
 class _ExprsMixin:
     """Expression, operator, and comprehension code emission mixin."""
 
@@ -121,7 +131,7 @@ class _ExprsMixin:
             return "()"
 
         if isinstance(expr, ConstRefExpr):
-            cname = _rust_ident(expr.name)
+            cname = _const_ident(expr.name)
             if expr.ty == Type.STR:
                 return f"{cname}.to_string()"
             if not isinstance(expr.ty, Type):
@@ -161,9 +171,10 @@ class _ExprsMixin:
                     if t in expr.value.ty.variants
                 ]
                 if not pats:
-                    return "false"
+                    return self._known("false", ref_v)
                 return f"matches!({ref_v}, {' | '.join(pats)})"
-            return "true" if expr.value.ty in expr.target_tys else "false"
+            fits = "true" if expr.value.ty in expr.target_tys else "false"
+            return self._known(fits, self._emit_ref_expr(expr.value, checked=checked))
 
         if isinstance(expr, UnwrapOptExpr):
             ref_v = self._emit_ref_expr(expr.value, checked=checked)
@@ -175,12 +186,15 @@ class _ExprsMixin:
             return self._frozen(self._emit_expr(plain, checked=checked))
         if isinstance(expr, SetLitExpr):
             if not expr.elements:
-                return "std::collections::HashSet::new()"
+                return "crate::core_impl::SetTable::new()"
             tmp = self._next_tmp("set")
             inserts = "; ".join(
                 f"{tmp}.insert({self._emit_expr(e, checked=checked)})" for e in expr.elements
             )
-            return f"{{ let mut {tmp} = std::collections::HashSet::new(); {inserts}; {tmp} }}"
+            # CPython makes such a set from a constant `frozenset`, in a table of another size.
+            copied = len(expr.elements) > 2 and all(map(_is_constant, expr.elements))
+            made = f"{tmp}.copied()" if copied else tmp
+            return f"{{ let mut {tmp} = crate::core_impl::SetTable::new(); {inserts}; {made} }}"
 
         if isinstance(expr, FStringExpr):
             return self._emit_fstring(expr, checked=checked)
@@ -563,24 +577,13 @@ class _ExprsMixin:
             l_ref = self._emit_ref_expr(expr.left, checked=checked)
             r_ref = self._emit_ref_expr(expr.right, checked=checked)
             if op == BinOpKind.BIT_OR:
-                return (
-                    f"({l_ref}).union({r_ref}).cloned().collect::<std::collections::HashSet<_>>()"
-                )
+                return f"({l_ref}).union({r_ref})"
             if op == BinOpKind.BIT_AND:
-                return (
-                    f"({l_ref}).intersection({r_ref}).cloned()"
-                    ".collect::<std::collections::HashSet<_>>()"
-                )
+                return f"({l_ref}).intersection({r_ref})"
             if op == BinOpKind.SUB:
-                return (
-                    f"({l_ref}).difference({r_ref}).cloned()"
-                    ".collect::<std::collections::HashSet<_>>()"
-                )
+                return f"({l_ref}).difference({r_ref})"
             if op == BinOpKind.BIT_XOR:
-                return (
-                    f"({l_ref}).symmetric_difference({r_ref}).cloned()"
-                    ".collect::<std::collections::HashSet<_>>()"
-                )
+                return f"({l_ref}).symmetric_difference({r_ref})"
         if expr.ty == Type.STR and op == BinOpKind.ADD:
             l_ref = self._emit_ref_expr(expr.left, checked=checked)
             r_ref = self._emit_ref_expr(expr.right, checked=checked)
@@ -654,7 +657,8 @@ class _ExprsMixin:
             if isinstance(right_ty, OptionalType):
                 method = "is_none()" if op == CmpOpKind.IS else "is_some()"
                 return f"({right_code}).{method}"
-            return "true" if op == CmpOpKind.IS else "false"
+            answer = "true" if op == CmpOpKind.IS else "false"
+            return self._known(answer, left_code, right_code)
         if op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
             neg = "!" if op == CmpOpKind.NOT_IN else ""
             if right_ty == Type.STR:
@@ -793,7 +797,7 @@ class _ExprsMixin:
 
     def _mut_if_changed(self, name: str, body: object) -> str:
         """`mut ` for the variable of a comprehension that changes it."""
-        return "mut " if self._changed_in(body, VarExpr(name, Type.INT)) else ""
+        return _mut(name, self._changed_in(body, VarExpr(name, Type.INT)))
 
     def _emit_seq_comp(self, expr: ListCompExpr | SetCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("comp")
@@ -810,7 +814,7 @@ class _ExprsMixin:
             init = f"let mut {out_tmp}: {expr.ty.rust_type()} = Vec::new();"
             push = f"{out_tmp}.push({elt_code});"
         else:
-            init = f"let mut {out_tmp}: {expr.ty.rust_type()} = std::collections::HashSet::new();"
+            init = f"let mut {out_tmp}: {expr.ty.rust_type()} = SetTable::new();"
             push = f"{out_tmp}.insert({elt_code});"
         if cond_code is not None:
             body = f"if {cond_code} {{ {push} }}"

@@ -58,5 +58,5 @@ def test_final_constant_emits_pub_const():
         return "big"
     """
     rs = transpile_source(src, module_name="m1_const")
-    assert "pub const LIMIT: i64 = 1024_i64;" in rs
-    assert 'pub const LABEL: &str = "ok";' in rs
+    assert "pub const C_LIMIT: i64 = 1024_i64;" in rs
+    assert 'pub const C_LABEL: &str = "ok";' in rs

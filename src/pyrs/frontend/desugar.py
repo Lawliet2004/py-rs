@@ -219,14 +219,23 @@ class _ExprRewriter(ast.NodeTransformer):
         if len(node.generators) == 1:
             if len(gen.ifs) > 1:
                 gen.ifs = [ast.copy_location(ast.BoolOp(op=ast.And(), values=gen.ifs), node)]
-            native_items = (
+            pairs_of_dict = (
                 isinstance(gen.iter, ast.Call)
                 and isinstance(gen.iter.func, ast.Attribute)
                 and gen.iter.func.attr == "items"
                 and isinstance(gen.target, ast.Tuple)
-                and all(isinstance(e, ast.Name) for e in gen.target.elts)
+                and len(gen.target.elts) == 2
             )
-            if not native_items:
+            if pairs_of_dict:
+                # `k, (a, b)` becomes `k, u`, because the type checker handles the pair itself.
+                assert isinstance(gen.target, ast.Tuple)
+                for i, part in enumerate(gen.target.elts):
+                    inner = ast.comprehension(part, gen.iter, gen.ifs, 0)
+                    node.key, node.value = self._bind_target(  # type: ignore[assignment]
+                        inner, node.key, node.value
+                    )
+                    gen.target.elts[i], gen.ifs = inner.target, inner.ifs
+            else:
                 node.key, node.value = self._bind_target(  # type: ignore[assignment]
                     gen, node.key, node.value
                 )
@@ -898,6 +907,7 @@ class Desugarer:
         lazy = self.exprs._lazy_map(node.value)
         if isinstance(lazy, ast.GeneratorExp):
             node.value = self.exprs._simplify(self.exprs._as_list_comp(lazy))
+            node.pyrs_lazy = True  # type: ignore[attr-defined]
         if all(isinstance(e, ast.Name) for e in target.elts):
             return [node]
         return self._swap(target, node.value) or self._unpack(target, node.value, node)
@@ -1268,4 +1278,13 @@ def desugar_function(
     func: ast.FunctionDef, parsed: ParsedSource, *, not_lists: frozenset[str] = frozenset()
 ) -> ast.FunctionDef:
     """Return a rewritten copy of `func`; the input is left untouched."""
-    return Desugarer(parsed, not_lists).function(func)
+    return _own_placeholders(Desugarer(parsed, not_lists).function(func))
+
+
+def _own_placeholders(func: ast.FunctionDef) -> ast.FunctionDef:
+    """Give each `_` that is never read a name of its own, because each may have its own type."""
+    found = [n for n in ast.walk(func) if isinstance(n, ast.Name) and n.id == "_"]
+    if all(isinstance(n.ctx, ast.Store) for n in found) and len(found) > 1:
+        for i, n in enumerate(found):
+            n.id = f"__pyrs_unused_{i}"
+    return func

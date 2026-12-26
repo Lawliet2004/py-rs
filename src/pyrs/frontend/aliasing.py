@@ -447,7 +447,7 @@ class _Checker:
             found = self.contents(expr.receiver, scope)
             for a in expr.args:
                 found |= self.sources(a, scope)[0]
-            if expr.method in ("pop", "popitem", "popleft"):
+            if expr.method in ("pop", "pop_opt", "popitem", "popleft"):
                 root = place_root(expr.receiver)
                 if root is None or root in scope or not isinstance(expr.receiver, VarExpr):
                     return found, bool(found)

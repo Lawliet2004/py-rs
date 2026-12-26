@@ -14,6 +14,7 @@ RUST_TYPE_NAMES = frozenset(
         "Fn", "FnMut", "FnOnce", "From", "Into", "Iterator", "IntoIterator", "Extend", "Send",
         "Sync", "Sized", "ToString", "ToOwned", "AsRef", "AsMut", "TryFrom", "TryInto",
         "FormatSpec", "Python", "Bound", "Py", "PyRepr", "PyRange", "PyFloatSum",
+        "SetTable", "Slot", "PyHasher", "SetIter", "SetIntoIter",
     }
 )  # fmt: skip
 
@@ -226,12 +227,12 @@ class DictType:
 
 @dataclass(frozen=True)
 class SetType:
-    """Typed Python set lowered to Rust `std::collections::HashSet<T>`."""
+    """Typed Python set lowered to `SetTable<T>` of the runtime, which has the order of CPython."""
 
     elem: PyrsType
 
     def rust_type(self) -> str:
-        return f"std::collections::HashSet<{self.elem.rust_type()}>"
+        return f"SetTable<{self.elem.rust_type()}>"
 
     @property
     def is_numeric(self) -> bool:
@@ -1172,6 +1173,7 @@ class ClassIR:
     methods: tuple[MethodIR, ...] = ()
     frozen: bool = False
     order: bool = False
+    python_order: bool = False  # order=True, but only CPython can compare the fields
     init: str | None = None  # function that builds an instance
     identity: bool = False  # no __eq__: equal only to itself
     exported: bool = True  # Python code can create instances and call methods
@@ -1194,6 +1196,7 @@ class ModuleIR:
     classes: tuple[ClassIR, ...] = ()
     uses_numpy: bool = False
     source_filename: str | None = None
+    exact_arguments: bool = False  # `1` is no `float`: such calls go back to the Python function
 
 
 # --- Traversal helpers ---
@@ -1260,6 +1263,8 @@ MUTATING_METHODS = frozenset(
         "append",
         "pop",
         "popitem",
+        "pop_opt",
+        "del_at",
         "extend",
         "insert",
         "sort",

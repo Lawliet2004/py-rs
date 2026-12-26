@@ -5,6 +5,7 @@ from __future__ import annotations
 from pyrs.codegen.exprs import _is_char_list
 from pyrs.codegen.helpers import (
     EXC_TO_VARIANT,
+    _mut,
     _rust_ident,
     _rust_str,
     _strip_outer_parens,
@@ -165,7 +166,7 @@ class _StmtsMixin:
         pad = " " * indent
 
         if isinstance(stmt, DeclLocalStmt):
-            mut_kw = "mut " if stmt.is_mut else ""
+            mut_kw = _mut(stmt.name, stmt.is_mut)
             decl = f"{pad}let {mut_kw}{_rust_ident(stmt.name)}: {stmt.ty.rust_type()}"
             if stmt.needs_value:
                 allow = f"{pad}#[allow(unused_assignments)]"
@@ -176,7 +177,7 @@ class _StmtsMixin:
             ref = _strip_outer_parens(self._emit_ref_expr(stmt.value, checked=checked))
             ident = _rust_ident(stmt.target)
             if stmt.is_declaration:
-                mut_kw = "mut " if stmt.is_mut else ""
+                mut_kw = _mut(stmt.target, stmt.is_mut)
                 return [f"{pad}let {mut_kw}{ident}: &{stmt.target_ty.rust_type()} = {ref};"]
             return [f"{pad}{ident} = {ref};"]
 
@@ -189,7 +190,7 @@ class _StmtsMixin:
                 val_code = _strip_outer_parens(val_code)
             ident = _rust_ident(stmt.target)
             if stmt.is_declaration:
-                mut_kw = "mut " if stmt.is_mut else ""
+                mut_kw = _mut(stmt.target, stmt.is_mut)
                 return [f"{pad}let {mut_kw}{ident}: {stmt.target_ty.rust_type()} = {val_code};"]
             return [f"{pad}{ident} = {val_code};"]
 
@@ -253,14 +254,12 @@ class _StmtsMixin:
             ]
 
         if isinstance(stmt, DelSubscriptStmt):
-            elem_ty = (
-                stmt.container_ty.elem
-                if isinstance(stmt.container_ty, ListType)
-                else stmt.container_ty.value  # type: ignore[union-attr]
-            )
-            pop = MethodCallExpr(
-                VarExpr(stmt.target, stmt.container_ty), "pop", (stmt.index,), elem_ty
-            )
+            owner_expr = VarExpr(stmt.target, stmt.container_ty)
+            if isinstance(stmt.container_ty, ListType):
+                gone = MethodCallExpr(owner_expr, "del_at", (stmt.index,), Type.VOID)
+                return [f"{pad}{self._emit_method_call(gone, checked=checked)};"]
+            value_ty = stmt.container_ty.value  # type: ignore[union-attr]
+            pop = MethodCallExpr(owner_expr, "pop", (stmt.index,), value_ty)
             return [f"{pad}let _ = {self._emit_method_call(pop, checked=checked)};"]
 
         if isinstance(stmt, ReplaceStmt):
@@ -396,7 +395,7 @@ class _StmtsMixin:
                 ident = _rust_ident(target)
                 field_access = f"{tmp}.{idx}"
                 if is_decl:
-                    mut_kw = "mut " if is_mut else ""
+                    mut_kw = _mut(target, is_mut)
                     lines.append(f"{pad}let {mut_kw}{ident}: {ty.rust_type()} = {field_access};")
                 else:
                     lines.append(f"{pad}{ident} = {field_access};")
@@ -472,7 +471,7 @@ class _StmtsMixin:
 
         if isinstance(stmt, ForRangeStmt):
             target = _rust_ident(stmt.target)
-            mut_kw = "mut " if stmt.is_mut else ""
+            mut_kw = _mut(stmt.target, stmt.is_mut)
             start_code = self._emit_expr(stmt.start, checked=checked)
             stop_code = self._emit_expr(stmt.stop, checked=checked)
             if stmt.step is None:
@@ -498,7 +497,7 @@ class _StmtsMixin:
 
         if isinstance(stmt, ForEachStmt):
             target = _rust_ident(stmt.target)
-            mut_kw = "mut " if stmt.is_mut else ""
+            mut_kw = _mut(stmt.target, stmt.is_mut)
             if _is_char_list(stmt.iterable):
                 src = self._emit_comp_iter_source(stmt.iterable, checked=checked)
                 if self._changed_in(stmt.body, stmt.iterable.args[0]):
@@ -602,8 +601,8 @@ class _StmtsMixin:
         if isinstance(stmt, ForEnumerateStmt):
             i_ident = _rust_ident(stmt.idx_target)
             v_ident = _rust_ident(stmt.val_target)
-            i_mut = "mut " if stmt.idx_is_mut else ""
-            v_mut = "mut " if stmt.val_is_mut else ""
+            i_mut = _mut(stmt.idx_target, stmt.idx_is_mut)
+            v_mut = _mut(stmt.val_target, stmt.val_is_mut)
             head, iter_ref, changed = self._loop_source(
                 stmt.body, stmt.iterable, pad=pad, checked=checked
             )
@@ -644,7 +643,7 @@ class _StmtsMixin:
             if any(changed for _, _, changed in sources):
                 pos = self._next_tmp("pos")
                 pats = [
-                    f"Some({'mut ' if m else ''}{_rust_ident(t)})"
+                    f"Some({_mut(t, m)}{_rust_ident(t)})"
                     for t, m in zip(stmt.targets, stmt.is_muts, strict=True)
                 ]
                 gets = [f"({ir}).get({pos}).cloned()" for ir in iter_refs]
@@ -664,9 +663,9 @@ class _StmtsMixin:
             for ir in iter_refs[1:]:
                 chain = f"{chain}.zip(({ir}).iter().cloned())"
             # Rust's .zip() nests left-associatively: ((a, b), c)
-            pat = f"{'mut ' if stmt.is_muts[0] else ''}{_rust_ident(stmt.targets[0])}"
+            pat = f"{_mut(stmt.targets[0], stmt.is_muts[0])}{_rust_ident(stmt.targets[0])}"
             for t, m in zip(stmt.targets[1:], stmt.is_muts[1:], strict=True):
-                pat = f"({pat}, {'mut ' if m else ''}{_rust_ident(t)})"
+                pat = f"({pat}, {_mut(t, m)}{_rust_ident(t)})"
             return zip_setup + self._emit_loop_with_orelse(
                 f"{pad}for {pat} in {chain} {{",
                 stmt.body,
@@ -678,8 +677,8 @@ class _StmtsMixin:
         if isinstance(stmt, ForDictItemsStmt):
             k_ident = _rust_ident(stmt.key_target)
             v_ident = _rust_ident(stmt.val_target)
-            k_mut = "mut " if stmt.key_is_mut else ""
-            v_mut = "mut " if stmt.val_is_mut else ""
+            k_mut = _mut(stmt.key_target, stmt.key_is_mut)
+            v_mut = _mut(stmt.val_target, stmt.val_is_mut)
             dict_ref = self._emit_ref_expr(stmt.dict_expr, checked=checked)
             k_borrow = (
                 not stmt.key_is_mut and not stmt.key_ty.is_copy and not stmt.key_ty.is_move_type

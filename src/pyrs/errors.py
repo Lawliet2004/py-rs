@@ -67,6 +67,10 @@ def _without_warnings(cargo_output: str) -> str:
     return "\n\n".join(kept)
 
 
+class ArgumentMismatch(TypeError):
+    """An argument that compiled code cannot take exactly as it is. Nothing has run yet."""
+
+
 class PyrsBuildError(PyrsError):
     """Raised when Rust compilation or extension loading fails."""
 

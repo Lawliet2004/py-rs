@@ -198,8 +198,16 @@ class _Uses(ast.NodeTransformer):
         return node
 
     def visit_Delete(self, node: ast.Delete) -> ast.AST:
-        node.targets = [self.target(t) for t in node.targets]
-        return node
+        for target in node.targets:
+            var = self.variable(target.value) if isinstance(target, ast.Subscript) else None
+            gone: ast.stmt = ast.Delete([self.target(target)])
+            if var is not None and var.kind == "Counter":
+                # A Counter does not mind if the key is missing.
+                assert isinstance(target, ast.Subscript)
+                drop = ast.Attribute(target.value, "pop", ast.Load())
+                gone = ast.Expr(ast.Call(drop, [target.slice, ast.Constant(0)], []))
+            self.pre.append(gone)
+        return self.pre.pop()
 
     def visit_For(self, node: ast.For) -> ast.AST:
         pair = self.looped_key(node.iter, node.target, node.body)

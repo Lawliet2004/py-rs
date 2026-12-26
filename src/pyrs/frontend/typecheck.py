@@ -21,7 +21,7 @@ from pyrs.frontend.classes import (
     _parse_field_default,
     _self_mutating_methods,
 )
-from pyrs.frontend.constants import infer_type, is_immutable, literal, unsafe_use
+from pyrs.frontend.constants import EXACT_NUMBERS, infer_type, is_immutable, literal, unsafe_use
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.desugar import desugar_function
 from pyrs.frontend.dispatch import _DispatchMixin
@@ -41,6 +41,7 @@ from pyrs.frontend.library import (
 from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
+from pyrs.frontend.named_tuples import _NamedTuplesMixin
 from pyrs.frontend.narrowing import _NarrowingMixin, assigned_attributes
 from pyrs.frontend.objects import _ObjectsMixin
 from pyrs.frontend.parser import ParsedSource, source_of
@@ -75,6 +76,7 @@ from pyrs.ir import (
     Expr,
     FieldIR,
     FunctionIR,
+    ListType,
     MethodIR,
     ModuleIR,
     NoneExpr,
@@ -87,7 +89,9 @@ from pyrs.ir import (
     UnionType,
     VarTupleType,
     called_functions,
+    contains_float,
     has_unknown,
+    is_orderable,
     walk,
 )
 
@@ -102,6 +106,7 @@ class _FunctionLowerer(
     _BytesMixin,
     _MethodsMixin,
     _MoreMethodsMixin,
+    _NamedTuplesMixin,
     _ObjectsMixin,
     _CallsMixin,
     _FunctionValuesMixin,
@@ -123,6 +128,7 @@ class _FunctionLowerer(
         allow_self_param: bool = False,
         hints: dict[str, PyrsType] | None = None,
         infer_empty: bool = True,
+        exact_numbers: bool = False,
         instances: Instances | None = None,
         generics: dict[str, Generic] | None = None,
         library_names: dict[str, tuple[str, str]] | None = None,
@@ -149,6 +155,7 @@ class _FunctionLowerer(
         self.module_classes: dict[str, ClassMeta] = module_classes or {}
         self.numpy_aliases = numpy_aliases
         self.array_parts: set[str] | None = None
+        self.row_loops = 0  # numbers the loops over rows of 2-D arrays
         self.uses_numpy = any(isinstance(ty, ArrayType) for _, ty in sig.params) or isinstance(
             sig.return_ty, ArrayType
         )
@@ -180,6 +187,7 @@ class _FunctionLowerer(
         self.hints: dict[str, PyrsType] = hints or {}
         self.literal_ints: set[str] = set()
         self.infer_empty = infer_empty
+        self.exact_numbers = exact_numbers
         self.hoisted_vars: set[str] = set()
         self.narrowed: dict[str, PyrsType] = {}
         self._loop_depth = 0
@@ -614,6 +622,15 @@ def _lower_constants(
     return out
 
 
+def _fits_with_floats(value: object, ty: PyrsType) -> bool:
+    """Whether a constant would have its declared type if each `int` could become a `float`."""
+    before = EXACT_NUMBERS.set(False)
+    try:
+        return literal(value, ty) is not None
+    finally:
+        EXACT_NUMBERS.reset(before)
+
+
 def _lower_constant(name: str, const: ConstantValue, parsed: ParsedSource) -> ConstDeclIR:
     ann = const.annotation
     if isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name):
@@ -638,7 +655,11 @@ def _lower_constant(name: str, const: ConstantValue, parsed: ParsedSource) -> Co
         message = f"Final constant '{name}' declared '{ty}' but got '{found}'"
         if found == ty == Type.INT:
             message = f"Constant '{name}' does not fit in a 64-bit integer"
-        raise _make_compile_error(parsed, const.node, message)
+        hint = None
+        if EXACT_NUMBERS.get() and _fits_with_floats(const.value, ty):
+            message = f"Constant '{name}' has an 'int' where '{ty}' has a 'float'"
+            hint = "Write numbers such as '1.0', or declare the type that the values have"
+        raise _make_compile_error(parsed, const.node, message, hint=hint)
     return ConstDeclIR(name=name, ty=ty, value=value)
 
 
@@ -656,15 +677,37 @@ def _reachable_instances(
     return list(used.values())
 
 
-def _has_hashable_fields(node: ast.ClassDef, known: dict[str, ClassType]) -> bool:
-    """Whether CPython's hash of a frozen instance depends on ints, strings and bools only."""
+def _keep_native_order(classes: dict[str, ClassMeta]) -> None:
+    """Clear `order` where a field may hold values that CPython refuses to compare, such as None."""
+
+    def native(ty: PyrsType) -> bool:
+        if isinstance(ty, ClassType):
+            return ty.name in classes and classes[ty.name].order
+        if isinstance(ty, TupleType):
+            return all(native(e) for e in ty.elems)
+        if isinstance(ty, ListType):
+            return native(ty.elem) and not contains_float(ty.elem)
+        return is_orderable(ty)
+
+    while wrong := [
+        m for m in classes.values() if m.order and not all(native(f.ty) for f in m.fields)
+    ]:
+        for meta in wrong:
+            classes[meta.name] = replace(meta, order=False)
+
+
+_SORTED_FIELDS = {"int", "str", "bool", "bytes", "tuple"}
+_KEY_FIELDS = _SORTED_FIELDS | {"frozenset", "None", "Optional"}
+
+
+def _has_only_fields_of(node: ast.ClassDef, allowed: set[str]) -> bool:
+    """Whether every field has one of these types, and `==` and `hash` are the generated ones."""
     for item in node.body:
         if isinstance(item, ast.FunctionDef) and item.name in ("__eq__", "__hash__"):
             return False
         if isinstance(item, ast.AnnAssign):
-            names = set(re.findall(r"\w+", ast.unparse(item.annotation)))
-            allowed = {"int", "str", "bool", "tuple"} | {n for n, t in known.items() if t.hashable}
-            if not names <= allowed:
+            text = ast.unparse(item.annotation)
+            if not set(re.findall(r"\w+", text)) <= allowed or "|" in text.replace("| None", ""):
                 return False
     return True
 
@@ -707,10 +750,12 @@ def lower_module(
     checked_overflow: bool = True,
     exports: frozenset[str] | None = None,
     home: str | None = None,
+    exact_numbers: bool = False,
 ) -> ModuleIR:
     """Validate, type-check, and lower all functions in a parsed Python module.
 
     `exports` names the functions callable from Python; by default, those without a leading `_`.
+    With `exact_numbers`, an `int` never becomes a `float` where a `float` is declared.
     `home` is the Python module whose exceptions are raised, instead of compiled copies of them.
     """
     options: dict[str, Any] = {
@@ -718,11 +763,13 @@ def lower_module(
         "checked_overflow": checked_overflow,
         "exports": exports,
         "home": home,
+        "exact_numbers": exact_numbers,
     }
     copies: list[Copy] = []
     every_family = False
     first: PyrsCompileError | None = None
     while True:
+        before = EXACT_NUMBERS.set(exact_numbers)
         try:
             return _lower_module(parsed, every_family=every_family, copies=tuple(copies), **options)
         except MissingCopies as missing:
@@ -740,6 +787,8 @@ def lower_module(
             if first is None or (exc.lineno or 0) > (first.lineno or 0):
                 raise
             raise first from None
+        finally:
+            EXACT_NUMBERS.reset(before)
 
 
 class _WithFamilies(Exception):
@@ -802,6 +851,7 @@ def _lower_prepared(
     checked_overflow: bool,
     exports: frozenset[str] | None,
     home: str | None,
+    exact_numbers: bool,
 ) -> ModuleIR:
     func_nodes: list[ast.FunctionDef] = []
     generics: dict[str, Generic] = {}
@@ -958,7 +1008,7 @@ def _lower_prepared(
                 explicit_ty = _parse_type_annotation(
                     ann.slice, parsed=parsed, fallback_node=ann, allow_none=False
                 )
-                if explicit_ty == Type.FLOAT and cty == Type.INT:
+                if explicit_ty == Type.FLOAT and cty == Type.INT and not exact_numbers:
                     cty = Type.FLOAT
                     cval = ConstExpr(float(cval.value), Type.FLOAT)  # type: ignore[arg-type]
                 elif explicit_ty != cty:
@@ -1021,9 +1071,14 @@ def _lower_prepared(
             raise _make_compile_error(
                 parsed, cls_node, f"Invalid or duplicate class name '{cls_node.name}'"
             )
-        simple = _has_hashable_fields(cls_node, known_classes)
+        by_value = getattr(cls_node, "pyrs_flags", {"eq": True})["eq"]
+        keys = _KEY_FIELDS | {n for n, t in known_classes.items() if t.hashable}
+        sortable = _SORTED_FIELDS | {n for n, t in known_classes.items() if t.ordered}
         known_classes[cls_node.name] = ClassType(
-            name=cls_node.name, frozen=frozen, hashable=frozen and simple, ordered=order and simple
+            name=cls_node.name,
+            frozen=frozen,
+            hashable=frozen and by_value and _has_only_fields_of(cls_node, keys),
+            ordered=order and _has_only_fields_of(cls_node, sortable),
         )
 
     for name, generic in prepared.generics.items():
@@ -1198,11 +1253,13 @@ def _lower_prepared(
             members=len({m[0] for m in getattr(cls_node, "pyrs_members", {}).values()}),
             identity=not flags["eq"] and "__eq__" not in methods_map,
             shows_fields=flags["repr"],
+            like_tuple=getattr(cls_node, "pyrs_like_tuple", False),
             families=getattr(cls_node, "pyrs_families", ()),
             shown=getattr(cls_node, "pyrs_shown", ""),
         )
         cls_method_nodes[cls_node.name] = method_defs
 
+    _keep_native_order(module_classes)
     _box_recursive_fields(module_classes)
 
     sigs: dict[str, FuncSig] = {}
@@ -1250,6 +1307,7 @@ def _lower_prepared(
         context = dict(shared)
         if library is not None:
             context.update(module_sigs={}, module_consts={}, generics=library, library_names={})
+            context["exact_numbers"] = False
         elif options.get("captured_names") is None:
             nested = {}
         lowered = _lower_function(
@@ -1262,6 +1320,7 @@ def _lower_prepared(
         module_sigs=sigs,
         parsed=parsed,
         checked_overflow=checked_overflow,
+        exact_numbers=exact_numbers,
         math_imports=math_imports,
         module_consts=module_consts,
         module_exceptions=module_exceptions,
@@ -1329,7 +1388,8 @@ def _lower_prepared(
                 fields=cmeta.fields,
                 methods=tuple(lowered_methods),
                 frozen=frozen,
-                order=order,
+                order=cmeta.order,
+                python_order=order and not cmeta.order,
                 init=cmeta.init,
                 constants=tuple(getattr(cls_node, "pyrs_constants", {}).items()),
                 members=tuple(getattr(cls_node, "pyrs_members", {}).items()),

@@ -1,82 +1,140 @@
-# py-rs v1.0 Language Reference
+# py-rs language reference
 
-`py-rs` compiles a strict, statically typed subset of standard Python into safe Rust 2024 + PyO3 0.30 (`#![forbid(unsafe_code)]`).
+`py-rs` compiles statically typed Python into safe Rust 2024 + PyO3 0.30 (`#![forbid(unsafe_code)]`).
 
-**Core rule: compile error beats silent divergence.** Any construct whose Python semantics cannot be reproduced accurately in Rust is rejected at compile time with a caret diagnostic and hint.
-
----
-
-## 1. Types & Lowering
-
-| Python Type | Rust Core Type | PyO3 Boundary | Notes |
-| :--- | :--- | :--- | :--- |
-| `int` | `i64` | `i64` | 64-bit signed; larger results raise `OverflowError` (never swallowed by `except Exception`) |
-| `float` | `f64` | `f64` | IEEE 754 double |
-| `bool` | `bool` | `bool` | Checked before `int` in union extraction |
-| `str` | `String` | `String` | Unicode-accurate indexing, slicing, `len()` |
-| `None` | `()` | `()` | Return type only; use `T \| None` for nullable values |
-| `list[T]` | `Vec<T>` | `Vec<T>` | Move-tracked; copy explicitly with `.copy()` |
-| `set[T]` | `HashSet<T>` | `HashSet<T>` | Element type must be hashable (`int`, `bool`, `str`, hashable tuples) |
-| `dict[K, V]` | `IndexMap<K, V>` | `IndexMap<K, V>` | Keeps insertion order; key type must be hashable |
-| `tuple[T1, T2, ...]` | `(T1, T2, ...)` | `(T1, T2, ...)` | Fixed-size heterogeneous tuples; constant indexing & unpacking |
-| `T \| None`, `Optional[T]` | `Option<T>` | `Option<T>` | Flow-sensitive narrowing via `is None` / `is not None` |
-| `A \| B`, `Union[A, B]` | Generated `enum U_A_B` | `FromPyObject` / `IntoPyObject` | Flow-sensitive narrowing via `isinstance(x, T)` |
-| `@dataclass class C` | `pub struct C` | `#[pyclass]` | Supports `frozen=True`, `order=True`, defaults, `default_factory`, methods, `@property`, `@staticmethod`, self-referential `Option<Box<C>>` |
-| `NDArray[np.float64]`, `Array1[T]`, `Array2[T]` | `ndarray::ArrayView` / `ArrayViewMut` / `Array` | `PyReadonlyArray` / `PyReadwriteArray` / `PyArray` | Zero-copy; dtypes `float64`, `float32`, `int64`, `int32`, `bool`; dims 1 & 2 |
+**Core rule: a compile error beats a silent difference.** What cannot give CPython's result is
+refused while compiling, with the place in the source and usually a hint. `pyrs.accelerate()` and
+`@rust(fallback=True)` leave refused functions on CPython, so the program still runs. They also call
+the Python function when an argument does not fit exactly: an `int` for a `float`, a `defaultdict`
+for a `dict`, a number beyond 64 bits.
 
 ---
 
-## 2. Move & Borrow Semantics
+## 1. Types
 
-To prevent silent divergence between Python reference aliasing and Rust value ownership:
+| Python type | Rust type | Notes |
+| :--- | :--- | :--- |
+| `int` | `i64` | A result beyond 64 bits raises `OverflowError`, which `except Exception` never hides; with a fallback, Python repeats the call |
+| `float`, `bool`, `None` | `f64`, `bool`, `()` | |
+| `str` | `String` | Indexes, slices and `len()` count characters |
+| `bytes`, `bytearray` | `Vec<i64>` | Indexing, slices, `in`, `hex`, `decode`/`encode` (UTF-8), `find`, `split`, `join`, `replace`, `strip`, `int.from_bytes`, `to_bytes`; a `bytearray` argument cannot be changed in place |
+| `list[T]` | `Vec<T>` | |
+| `dict[K, V]` | `IndexMap<K, V>` | Keeps insertion order |
+| `set[T]`, `frozenset[T]` | `SetTable<T>`, `FrozenSet<T>` | A `frozenset` can be a key |
+| `tuple[A, B]`, `tuple[T, ...]` | `(A, B)`, `Vec<T>` | |
+| `T \| None`, `A \| B` | `Option<T>`, an `enum` | Narrowed by `is None`, `isinstance`, `match` and truth |
+| `collections.deque` | `VecDeque<T>` | Only inside of functions and in attributes; `maxlen=` for variables that are not passed on |
+| classes, dataclasses, `NamedTuple`, `Enum` | `struct` + `#[pyclass]` | See section 3 |
+| `Array1[T]`, `Array2[T]`, `NDArray[np.float64]` | `ndarray` views | Not copied; see section 5. `NDArray[...]` means one dimension |
 
-- Assigning a mutable container or non-frozen dataclass (`b = a`) **moves** `a`. Using `a` afterwards is a compile error with a hint to call `a.copy()`.
-- Parameter modes (`&T`, `&mut T`, or owned `T`) are inferred automatically across the module call graph.
-- Public functions cannot take `&mut` on Python `list`/`dict`/`set`/mutable dataclass parameters (since PyO3 copies Python containers across FFI). Return the new container, call `.copy()`, use a zero-copy NumPy array (`Array1`/`Array2`), or prefix an internal helper with `_`.
+Parameters and results need annotations. Types of variables follow from what is assigned to them,
+also for `[]`, `{}` and `set()`, which take their type from their first use.
 
-- Binding an element (`row = grid[0]`, a loop variable, `h = grid.copy()`) copies it. The compiler tracks such pairs and rejects code that changes one side in place and then reads the other.
-- A `dict` or `set` may not change size while it is being iterated (CPython raises at run time; here it is a compile error).
+## 2. Functions
 
----
+- Default values, keyword, positional-only and keyword-only parameters, `*args`.
+- Nested functions, closures, `nonlocal`, lambdas, and functions as arguments of *private*
+  functions (`Callable[[int], int]`). A function cannot be stored, returned or come from Python.
+- Generators (`yield`, `yield from`) and generator methods; they can be used in loops and by
+  functions that read an iterable, not kept as objects.
+- `functools.cache` and `lru_cache`, `@staticmethod`, `@classmethod`, `@property`.
+- Generic functions, `def f[T](xs: list[T]) -> T` or with `TypeVar`, one copy for each use.
+- Calls to functions of other files of the project, which are compiled along.
 
-## 3. Control Flow, Exceptions & Builtins
+## 3. Classes
 
-- **Control flow**: `if`/`elif`/`else`, `while ... else`, `for ... in range(...)` / `list` / `set` / `dict` / `d.items()` / `enumerate` / `zip` / `reversed` (all with optional `else:`), `break`, `continue`, `assert cond, msg`.
-- **Exceptions**: `raise ValueError(...)`, bare `raise`, `try`/`except`/`else`/`finally`, tuple `except (A, B) as e:`, custom exception subclasses (`class ParseError(ValueError): pass`) exported via `pyo3::create_exception!`.
-- **Comprehensions & f-strings**: list/set/dict comprehensions, generator reductions (`any`/`all`/`sum`), f-strings with width/precision/align/type specs and `!r`.
-- **Builtins**: `len`, `int` (including string/base parsing), `float` (including string parsing), `str`, `bool`, `abs`, `min`, `max`, `sum`, `any`, `all`, `round` (banker's rounding), `divmod`, `pow` (2- and 3-arg), `sorted(key=lambda ..., reverse=...)`, `set`, `isinstance`.
-- **Constants**: module-level `NAME: Final = <literal>` or `NAME: Final[T] = <literal>`.
-- **GIL release**: compiled functions release the Python GIL via `py.detach(...)`, enabling parallel multi-threaded execution from Python.
+- Plain classes, `@dataclass` (`frozen`, `order`, defaults, `field(default_factory=...)`,
+  `__post_init__`), `NamedTuple`, `Enum`, generic classes.
+- `NamedTuple` objects can be unpacked, indexed with a number, compared, `_replace`d and turned into
+  a dict with `_asdict`. From Python, `isinstance(p, tuple)` is `False` and `p + (1,)` is an error.
+- Inheritance, `super()`, abstract base classes and `Protocol`. A base class can be used as a type:
+  `list[Shape]` may hold every subclass that the file knows.
+- Operators and protocols: `__add__`, `__eq__`, `__lt__`, `__getitem__`, `__setitem__`, `__iter__`,
+  `__contains__`, `__len__`, `__str__`, `__call__`, `__enter__`/`__exit__` and so on.
+- Trees and linked lists through fields such as `left: "Node | None"`, with in-place updates.
+- `sorted`, `min`, `max` and `sort` use `__lt__`, or the fields with `order=True`. Compiled code
+  compares objects only if all fields have an order, so not with `None`, sets, dicts or unions.
+- `dataclasses.replace`, `asdict`, `astuple`; `copy.copy`, `copy.deepcopy`.
 
-- **Functions**: default values, keyword arguments, positional-only and keyword-only parameters; implicit `return None` for `T | None`.
-- **Assignment**: starred and nested unpacking, element swaps, slice assignment and deletion, nested targets (`g[i][j] = v`, `d[k].append(v)`), `:=` where it is always evaluated.
-- **`match`**: literals, `|`, captures, guards, `_`, and tuples matched against a tuple literal.
-- **Inference**: `[]`, `{}` and `set()` get their element type from first use; `total = 0` becomes a float if floats are added to it.
-- **Loop variables** keep their last value after the loop.
+## 4. Statements and the standard library
 
----
+`if`, `while`, `for` (with `else`), `with`, `match` (literals, captures, guards, classes, sequences,
+`|`), `try`/`except`/`else`/`finally`, `raise ... from`, own exceptions, `assert`, `del`, `:=`,
+starred assignment, slice assignment, comprehensions, f-strings, `%` and `.format`, `print`.
 
-## 4. Explicitly Rejected Constructs
-
-| Construct | Compile Error |
+| Module | Supported |
 | :--- | :--- |
-| Untyped parameters or returns | `Missing required type annotation` |
-| `eval`, `exec`, `open`, `getattr`, `__import__`, etc. | `Call to '...' is forbidden in py-rs` |
-| Use after move (`b = a; len(a)`) | `Use of moved value 'a'` (hint: `a.copy()`) |
-| Mutating a public `list`/`dict` parameter | `Cannot mutate '...' parameter in public function` |
-| Dataclass inheritance, metaclasses, `__slots__` | Rejected with composition hint |
-| Un-narrowed union operations | `Operator ... is not supported for 'int \| str'` |
-| Invalid f-string specs | `Unsupported f-string format spec` |
-| Reading data after it changed through another name | `'g' may share data with 'h', which was changed in place` |
+| `math` | All of it except `sumprod`; a few rare functions run in Python |
+| `collections` | `deque`, `defaultdict`, `Counter` |
+| `itertools` | `accumulate`, `chain`, `count`, `groupby`, `islice`, `pairwise`, `repeat`; `combinations`, `permutations` and `combinations_with_replacement` of 2 or 3; `product` of 2 or 3 |
+| `functools`, `operator`, `bisect`, `heapq` | `reduce`, `cache`, `lru_cache`; the usual operators; all functions, `nlargest`/`nsmallest` with `key=` |
+| `string`, `sys` | The constants of `string`, `sys.maxsize` |
+| `random`, `time`, `statistics` | Run in Python: the same numbers for the same seed, but not faster. `statistics` needs floats for averages |
 
-## 5. Known Differences from CPython
+Other modules can be imported. Only a function that uses them stays on CPython.
+
+## 5. NumPy
+
+For `float64`, `float32`, `int64`, `int32` and `bool` arrays with one or two dimensions, results are
+the same as NumPy's to the last bit.
+
+- **Compiled**: arithmetic, comparisons, `&`, `|`, `~`, slices (`a[1:-1]`, `a[i]`, `a[:, j]`), masks,
+  index arrays, stores into all of these, `+=` and the like, `.T`, loops over elements and rows,
+  `zeros`, `ones`, `empty`, `full`, `array`, `arange`, `zeros_like`, `ones_like`, `where`, `minimum`,
+  `maximum`, `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `square`, `sign`, `isnan`, `isinf`, `isfinite`,
+  and `sum`, `mean`, `min`, `max`, `argmin`, `argmax`, `any`, `all`, `std`, `var` of a whole array.
+- **Computed by NumPy itself**, called from compiled code: `exp`, `log`, the trigonometric and
+  hyperbolic functions, `a ** b` of two arrays, `linspace`, `clip`, `prod`, `cumsum`, `cumprod`,
+  `diff`, `dot`, `@`, `matmul`, `inner`, `outer`, `cross`, reductions
+  along an axis, `sort`, `argsort`, `unique`, `searchsorted`, `median`, `percentile`, `quantile`,
+  `bincount`, `convolve`, `interp`, `repeat`, `roll`, `tile`, `tril`, `triu`, `eye`, `concatenate`,
+  `stack`, `hstack`, `vstack`, `column_stack`, `allclose`, `array_equal`, and `norm`, `det`, `inv`
+  and `solve` of `np.linalg`.
+
+Limits: no warnings such as `RuntimeWarning: divide by zero`; a single element is a Python number, so
+`a[0] / 0` raises and `a[0] + 1` can overflow; a `float32` array with a number of unknown type is
+refused; a part of a 2-D array with more than 8192 elements cannot be summed (a limit error, or
+Python with a fallback); a part kept in a variable cannot be changed through that variable, returned
+or given to `dot` without `.copy()`.
+
+## 6. Values are copies
+
+Compiled code keeps separate copies where Python shares one object. The compiler follows which
+variables, elements and attributes would be the same object, and refuses a program whose result
+depends on it:
+
+- `b = a; b.append(1); print(a)` is refused, with the hint to copy or to read `b`.
+- A function whose name starts with `_` may change its arguments. A public function may change NumPy
+  arrays, a `list`, `dict` or `set` of numbers, text or tuples of them, and the rows of a
+  `list[list[...]]`; Python sees the change. Other arguments cannot be changed.
+- An object that occurs twice in a returned value comes back as two equal objects.
+- Containers given to compiled code are copied; NumPy arrays are not.
+
+## 7. Refused
+
+| Construct | Instead |
+| :--- | :--- |
+| Missing annotations, `Any`, `**kwargs`, `async`, metaclasses | Leave the function on CPython |
+| `open`, `eval`, `exec`, `getattr`, `globals` and other access to the interpreter | |
+| `global` variables that change | Pass the value, or keep it in a class |
+| `complex`, `Decimal`, `TypedDict`, `re`, `json` | |
+| Changing a `dict` or `set` while a loop goes through it | Collect the changes first |
+
+## 8. Known differences
 
 | Case | py-rs | CPython |
 | :--- | :--- | :--- |
-| Integers beyond 64 bits | `OverflowError` (or the Python function, with `fallback=True`) | Arbitrary precision |
-| `int` passed or returned where `float` is declared | Converted to `float` | Stays `int` |
-| `sum()` of an empty `list[float]` | `0.0` | `0` |
-| `set` iteration order | Unspecified | Unspecified, but different |
-| Title-casing digraphs such as `ǆ`, final sigma, letter-like numerals (`Ⅷ`) | Rust's Unicode rules | CPython's tables |
-| `int()` of non-ASCII digits | `OverflowError` | Parsed |
-| Containers passed to compiled code | Copied at the boundary | Shared |
+| Integers beyond 64 bits | `OverflowError`, or the Python function with a fallback | Any size |
+| `int` where a `float` is declared or possible: `return 0` in a function `-> float`, `max(x, 0)`, `eps: float = 1` | Becomes a `float`. `accelerate()` and `fallback=True` leave such a function to CPython; `pyrs report` says which number to write as `0.0` | Stays an `int` |
+| A negative power of an `int`, `2 ** -1` | `OverflowError`, or the Python function with a fallback | A `float` |
+| `sum()` of no floats, `math.prod([])` of floats | `0.0`, `1.0`; the Python function with a fallback | `0`, `1` |
+| Order of a `set` of numbers, or of tuples of them | The same, except in rare cases: numbers that share a slot of the table in a literal such as `{1, 9, 17}`, or after Python code removed elements from a set that compiled code then changes | Follows from the values |
+| Order of a `set` with text | Different on each run | Different on each run |
+| Case of digraphs such as `ǆ`, the final sigma, letters added after Unicode 15 | Rust's tables | CPython's tables |
+| `int()` of digits outside ASCII | `OverflowError` | Read |
+| `enum_function() is Color.RED`, called from Python | `False`; use `==` | `True` |
+| Python's own errors about a compiled object | `unhashable type: 'module.Point'` | `unhashable type: 'Point'` |
+| `raise X from error` | Raises `X` without its cause | Keeps the cause |
+| `cache_info()`, and functions replaced after `accelerate()` | Own counts; not noticed | |
+| A compiled object that Python iterates over | Takes all values when the loop starts | One at a time |
+| `__exit__` | Cannot look at or stop an exception | Can do both |

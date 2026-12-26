@@ -147,8 +147,8 @@ def test_overflow_and_value_errors():
         abs_int(-(2**63))
     with pytest.raises(OverflowError):
         div_mod_ops(-(2**63), -1)
-    with pytest.raises(ValueError):
-        pow_int(2, -1)
+    with pytest.raises(OverflowError, match="negative power"):
+        pow_int(2, -1)  # 0.5 in Python
     with pytest.raises(ValueError):
         range_stepped_sum(0, 10, 0, -1)
     assert pow_int(2, 10) == 1024

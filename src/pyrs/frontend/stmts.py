@@ -22,12 +22,14 @@ from pyrs.ir import (
     AugAssignStmt,
     BinOpExpr,
     BreakStmt,
+    BytesType,
     CallExpr,
     ClassType,
     ConstExpr,
     ContinueStmt,
     DeclLocalStmt,
     DelSubscriptStmt,
+    DequeType,
     DictType,
     ExceptHandlerIR,
     Expr,
@@ -80,6 +82,10 @@ class Retype(Exception):
         self.ty = ty
 
 
+# Calls whose result has no length in Python.
+_LAZY_CALLS = frozenset({"range", "map", "filter", "zip", "enumerate", "reversed", "iter"})
+
+
 def _is_int_literal(node: ast.expr) -> bool:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         node = node.operand
@@ -113,6 +119,14 @@ class OuterRetype(Exception):
 def _kind(ty: PyrsType) -> str:
     """The name of an immutable sequence type in CPython's messages."""
     return str(ty) if is_bytes(ty) else "tuple"
+
+
+_SET_UPDATES: dict[type[ast.operator], str] = {
+    ast.BitOr: "update",
+    ast.BitAnd: "intersection_update",
+    ast.Sub: "difference_update",
+    ast.BitXor: "symmetric_difference_update",
+}
 
 
 class _StmtsMixin:
@@ -151,7 +165,7 @@ class _StmtsMixin:
                 cur_declared |= self._declared_by(with_stmts)
                 def_returns |= with_returns
                 continue
-            node = self._changed_frozen_set(node, cur_init)
+            node = self._changed_set(node, cur_init)
             if isinstance(node, ast.AugAssign):
                 spelled = self._changed_by_method(node, cur_init)
                 if spelled is not None:
@@ -197,15 +211,16 @@ class _StmtsMixin:
                         cur_declared.add(s_stmt.target)
                     cur_init.add(extra_t.id)
             elif isinstance(node, ast.Assign):
-                stmt = self._lower_assign(node, cur_init, cur_declared)
-                stmts.append(stmt)
-                if isinstance(stmt, AssignStmt):
-                    cur_init.add(stmt.target)
-                    cur_declared.add(stmt.target)
-                elif isinstance(stmt, TupleUnpackStmt):
-                    for t in stmt.targets:
-                        cur_init.add(t)
-                        cur_declared.add(t)
+                for step in self._unpacking_steps(node, cur_init):
+                    stmt = self._lower_assign(step, cur_init, cur_declared)
+                    stmts.append(stmt)
+                    if isinstance(stmt, AssignStmt):
+                        cur_init.add(stmt.target)
+                        cur_declared.add(stmt.target)
+                    elif isinstance(stmt, TupleUnpackStmt):
+                        for t in stmt.targets:
+                            cur_init.add(t)
+                            cur_declared.add(t)
             elif isinstance(node, ast.AnnAssign) and node.value is None:
                 declared = self._lower_bare_annotation(node, cur_declared)
                 stmts.extend(declared)
@@ -241,6 +256,10 @@ class _StmtsMixin:
                 stmts.append(for_stmt)
             elif isinstance(node, ast.Return):
                 ret_stmt = self._lower_return(node, cur_init)
+                if self.sig.return_ty == Type.VOID and ret_stmt.value is not None:
+                    # The value is None, but the call that gives it still has to run.
+                    stmts.append(ExprStmt(ret_stmt.value))
+                    ret_stmt = ReturnStmt(None)
                 stmts.append(ret_stmt)
                 def_returns = True
             elif isinstance(node, ast.Break):
@@ -286,6 +305,17 @@ class _StmtsMixin:
                         stmts.append(self._lower_slice_assign(tgt, empty, cur_init))
                         continue
                     if isinstance(tgt, ast.Subscript) and not isinstance(tgt.value, ast.Name):
+                        owner = self._lower_expr(tgt.value, cur_init)
+                        if isinstance(owner.ty, ListType) and not is_bytes(owner.ty):
+                            if isinstance(owner.ty, VarTupleType):
+                                raise self._err(tgt, f"del does not support '{owner.ty}'")
+                            idx_ir = self._lower_expr(tgt.slice, cur_init)
+                            if idx_ir.ty != Type.INT:
+                                raise self._err(tgt.slice, "List index must be 'int'")
+                            self._lower_place(tgt.value, cur_init)
+                            gone = MethodCallExpr(owner, "del_at", (idx_ir,), Type.VOID)
+                            stmts.append(ExprStmt(gone))
+                            continue
                         pop = ast.Call(
                             func=ast.Attribute(value=tgt.value, attr="pop", ctx=ast.Load()),
                             args=[tgt.slice],
@@ -514,11 +544,17 @@ class _StmtsMixin:
                     "Tuple unpacking targets must be simple variable names",
                 )
             val = self._lower_expr(node.value, cur_init)
+            # Python takes the values of these one by one.
+            single = val.ty == Type.STR or isinstance(val.ty, (BytesType, DequeType))
+            made = node.value.func if isinstance(node.value, ast.Call) else None
+            single |= isinstance(made, ast.Name) and made.id in _LAZY_CALLS
+            single |= getattr(node, "pyrs_lazy", False)
             if val.ty == Type.STR:
                 val = CallExpr("list", (val,), ListType(Type.STR), is_builtin=True)
             if isinstance(val.ty, ListType):
                 many = TupleType(tuple(val.ty.elem for _ in target_node.elts))
-                val = CallExpr("__unpack", (val,), many, is_builtin=True)
+                check = "__unpack_items" if single else "__unpack"
+                val = CallExpr(check, (val,), many, is_builtin=True)
             if not isinstance(val.ty, TupleType):
                 raise self._err(
                     node.value,
@@ -721,7 +757,7 @@ class _StmtsMixin:
     ) -> ExprStmt:
         assert isinstance(target.slice, ast.Slice)
         owner = self._lower_place(target.value, cur_init)
-        if not isinstance(owner.ty, ListType) or isinstance(owner.ty, VarTupleType):
+        if not isinstance(owner.ty, ListType) or isinstance(owner.ty, (VarTupleType, DequeType)):
             raise self._err(target, f"Slice assignment requires a list, got '{owner.ty}'")
         if target.slice.step is not None:
             raise self._err(target, "Slice assignment with a step is not supported")
@@ -1135,17 +1171,76 @@ class _StmtsMixin:
 
         return WhileStmt(test=test, body=tuple(body_stmts), orelse=tuple(else_stmts))
 
-    def _changed_frozen_set(self, node: ast.stmt, cur_init: set[str]) -> ast.stmt:
-        """`a |= b` gives `a` a new value if it is a `frozenset`."""
+    def _changed_set(self, node: ast.stmt, cur_init: set[str]) -> ast.stmt:
+        """`a |= b` gives `a` a new value if it is a `frozenset`, and changes other sets."""
         if not isinstance(node, ast.AugAssign) or place_key(node.target) is None:
             return node
         read = copy.deepcopy(node.target)
         read.ctx = ast.Load()
-        if not isinstance(self._lower_expr_or_none(read, cur_init), FrozenSetType):
+        kind = self._lower_expr_or_none(read, cur_init)
+        method = _SET_UPDATES.get(type(node.op))
+        if type(kind) is SetType and method is not None:
+            if not isinstance(self._lower_expr_or_none(node.value, cur_init), SetType):
+                return node
+            call = ast.Call(ast.Attribute(read, method, ast.Load()), [node.value], [])
+            return ast.fix_missing_locations(ast.copy_location(ast.Expr(call), node))
+        if not isinstance(kind, FrozenSetType):
             return node
         value = ast.BinOp(read, node.op, node.value)
         made = ast.copy_location(ast.Assign([node.target], value), node)
         return ast.fix_missing_locations(made)
+
+    def _over_rows(self, node: ast.For, cur_init: set[str]) -> ast.For | None:
+        """`for row in a`, `enumerate(a)` or `zip(a, b)` for 2-D arrays as a loop over indexes."""
+        call = node.iter
+        name = ast.unparse(call.func) if isinstance(call, ast.Call) else ""
+        sources = call.args if isinstance(call, ast.Call) else [call]
+        if name not in ("", "enumerate", "zip") or any(place_key(s) is None for s in sources):
+            return None
+        if isinstance(call, ast.Call) and call.keywords or not sources:
+            return None
+        if name == "enumerate" and len(sources) != 1:
+            return None
+        types = [self._lower_expr_or_none(s, cur_init) for s in sources]
+        if not any(isinstance(t, ArrayType) and t.ndim == 2 for t in types):
+            return None
+        if not all(isinstance(t, (ArrayType, ListType)) for t in types):
+            return None
+        used = {n.id for s in sources for n in ast.walk(s) if isinstance(n, ast.Name)}
+        changed = {
+            n.id
+            for s in [node.target, *node.body]
+            for n in ast.walk(s)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
+        if used & changed:
+            raise self._err(node, "The loop gives a new value to the array that it goes through")
+        self.row_loops += 1
+        index = f"__pyrs_row{self.row_loops}"
+        at = ast.Name(index, ast.Load())
+        rows: list[ast.expr] = [ast.Subscript(s, at, ast.Load()) for s in sources]
+        value: ast.expr = rows[0] if not name else ast.Tuple(rows, ast.Load())
+        if name == "enumerate":
+            value = ast.Tuple([at, rows[0]], ast.Load())
+        sizes: list[ast.expr] = [
+            ast.Call(ast.Name("len", ast.Load()), [copy.deepcopy(s)], []) for s in sources
+        ]
+        stop = sizes[0]
+        if len(sizes) > 1:
+            stop = ast.Call(ast.Name("min", ast.Load()), sizes, [])
+        count = ast.Call(ast.Name("range", ast.Load()), [stop], [])
+        assigned: list[ast.stmt] = [ast.Assign([node.target], value)]
+        if isinstance(node.target, ast.Tuple) and isinstance(value, ast.Tuple):
+            if len(node.target.elts) != len(value.elts):
+                raise self._err(node.target, "The loop needs one variable for each value")
+            pairs = zip(node.target.elts, value.elts, strict=True)
+            assigned = [ast.Assign([t], v) for t, v in pairs]
+        body = [*assigned, *node.body]
+        made = ast.For(ast.Name(index, ast.Store()), count, body, node.orelse)
+        for n in ast.walk(made):
+            if isinstance(n, (ast.expr, ast.stmt)) and not hasattr(n, "lineno"):
+                ast.copy_location(n, node)
+        return made
 
     def _sort_objects(self, call: ast.expr, cur_init: set[str]) -> ast.Assign | None:
         """`xs.sort()` as `xs = sorted(xs)` where the elements are objects."""
@@ -1182,6 +1277,10 @@ class _StmtsMixin:
                 if name in cur_declared:
                     self.mutated_vars.add(name)
             return tuple(else_stmts)
+
+        by_row = self._over_rows(node, cur_init)
+        if by_row is not None:
+            node = by_row
 
         # 1. `for k, v in d.items():`
         if (
@@ -1764,7 +1863,7 @@ class _StmtsMixin:
         self._check_returned_array(val, node)
         if self.sig.return_ty == Type.VOID:
             if val.ty == Type.VOID:
-                return ReturnStmt(None)
+                return ReturnStmt(None if isinstance(val, ConstExpr) else val)
             raise self._err(
                 node,
                 f"Function '{self.sig.name}' is annotated '-> None' but returns '{val.ty}'",

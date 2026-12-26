@@ -1,0 +1,4 @@
+NAMES = ['either', 'via', 'f_ret_if', 'f_ret_method', 'f_ret_sort', 'f_ret_print', 'f_ret_try', 'f_ret_loop', 'f_ret_match', 'f_ret_lambda', 'f_ret_nested', 'f_is_none', 'f_is_not_none', 'f_if_stmt', 'f_list_stmt', 'f_list_len', 'f_gen_any', 'f_compare_chain', 'f_isinstance', 'f_unused', 'f_mult0', 'f_len_tuple', 'f_walrus', 'f_assert_msg', 'f_dict_val', 'f_in_tuple', 'f_min_', 'f_slice_', 'f_range_', 'f_empty_loop', 'f_while_', 'f_const_if', 'f_del_', 'f_truth_tuple', 'f_bool_tuple', 'f_opt_method', 'f_is_none_opt2', 'f_cmp_opt', 'f_opt_or', 'f_once_index', 'f_once_dict', 'f_once_neg', 'f_once_cmp', 'f_once_mod', 'f_once_pow', 'f_once_minmax', 'f_once_slice', 'f_once_mul', 'f_once_fstr', 'f_once_round', 'f_once_divmod', 'f_once_swap', 'f_once_ternary', 'f_once_in', 'f_once_get', 'f_once_setdef', 'f_once_insert', 'f_once_starred', 'f_once_chain', 'f_once_sorted', 'f_attr']
+CALLS = [
+    *((name, (n,)) for name in NAMES for n in (0, 1, 3)),
+]
