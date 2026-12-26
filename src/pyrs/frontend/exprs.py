@@ -6,6 +6,7 @@ import ast
 from dataclasses import replace
 
 from pyrs.frontend.fstring import format_spec_error
+from pyrs.frontend.generators import UsesGenerator
 from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     BINOP_MAP,
@@ -74,6 +75,13 @@ def _list_or_none(ty: PyrsType | None) -> PyrsType | None:
 
 
 _TRUE = ConstExpr(True, Type.BOOL)
+
+
+def _is_simple_place(expr: Expr) -> bool:
+    """A variable, or a part of one, that can be read again without running anything."""
+    return place_root(expr) is not None and not any(
+        isinstance(n, (CallExpr, MethodCallExpr)) for n in walk(expr)
+    )
 
 
 class _ExprsMixin:
@@ -181,6 +189,14 @@ class _ExprsMixin:
         for left in reversed(values[:-1]):
             ty = out.ty
             unwraps = not is_and and isinstance(left.ty, OptionalType) and left.ty.inner == ty
+            if is_mutable(ty) and (left.ty == ty or unwraps) and _is_simple_place(left):
+                # Which of the objects it is matters, as in `a if a else b`.
+                assert not is_and or left.ty == ty
+                test = self._truth_of(left, node)
+                value = UnwrapOptExpr(value=left, ty=ty) if unwraps else left
+                yes, no = (out, left) if is_and else (value, out)
+                out = IfExpExpr(test=test, body=yes, orelse=no, ty=ty)
+                continue
             if (left.ty != ty and not unwraps) or is_mutable(ty) or ty == Type.VOID:
                 raise self._err(
                     node,
@@ -191,11 +207,26 @@ class _ExprsMixin:
             out = CallExpr("__and" if is_and else "__or", (left, out), ty, is_builtin=True)
         return out
 
+    def _truth_of(self, value: Expr, node: ast.expr) -> Expr:
+        ty = value.ty.inner if isinstance(value.ty, OptionalType) else value.ty
+        always_true = isinstance(ty, ClassType) and ty == value.ty
+        if always_true or (isinstance(ty, ClassType) and self._defines_len(ty)):
+            raise self._err(node, f"Truth value of '{value.ty}' is not supported here")
+        return CallExpr("bool", (value,), Type.BOOL, is_builtin=True)
+
     def _lower_sequence(self, node: ast.expr, cur_init: set[str]) -> Expr:
         """Lower `node`, viewing a tuple of same-typed values as a list."""
         if isinstance(node, ast.Tuple) and node.elts:
             node = ast.copy_location(ast.List(elts=node.elts, ctx=ast.Load()), node)
-        return self._tuple_as_list(self._lower_expr(node, cur_init))
+        it = self._lower_expr(node, cur_init)
+        function = self._generator_method(it.ty, "__iter__")
+        if function is not None:
+            raise UsesGenerator(node, function)
+        return self._tuple_as_list(it)
+
+    def _generator_method(self, ty: PyrsType, name: str) -> str | None:
+        meta = self.module_classes.get(ty.name) if isinstance(ty, ClassType) else None
+        return meta.generators.get(name) if meta is not None else None
 
     def _tuple_as_list(self, it: Expr) -> Expr:
         if (
@@ -307,11 +338,11 @@ class _ExprsMixin:
             const = self._library_constant(node)
             if const is not None:
                 return const
-            if name in self.nested or name in self.module_sigs or name in self.generics:
+            if name in {*self.nested, *self.module_sigs, *self.generics, *self.func_values}:
                 raise self._err(
                     node,
                     f"Function '{name}' can only be called, not used as a value",
-                    hint="Call it directly, or pass it as key= to sorted(), min() or max()",
+                    hint="Call it directly, or pass it to a function with a Callable parameter",
                 )
             raise self._err(node, f"Undefined variable '{name}'")
 

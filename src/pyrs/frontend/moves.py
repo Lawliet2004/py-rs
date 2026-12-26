@@ -8,9 +8,11 @@ from typing import Any
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.aliasing import check_aliasing
 from pyrs.frontend.cursors import find_cursors
+from pyrs.frontend.effects import Effects, are_apart, field_effects
 from pyrs.frontend.in_place import fixed_params, is_rows, is_writable, reshaped_params
 from pyrs.frontend.lift import lift_methods
 from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.updating import NotUpdatable, drop_unused_self, update_in_place
 from pyrs.ir import (
     MUTATING_METHODS,
     ArrayAllocExpr,
@@ -64,6 +66,7 @@ from pyrs.ir import (
     PassStmt,
     PlaceAssignStmt,
     RaiseStmt,
+    ReplaceStmt,
     ReturnStmt,
     SetCompExpr,
     SetLitExpr,
@@ -224,7 +227,9 @@ def _infer_param_modes(
             changed |= visit_expr(fn_name, expr.iterable, consumed=False)
             if expr.cond is not None:
                 changed |= visit_expr(fn_name, expr.cond, consumed=False)
-            changed |= visit_expr(fn_name, expr.elt, consumed=False)
+            changed |= visit_expr(fn_name, expr.elt, consumed=expr.func == "next")
+            if expr.default is not None:
+                changed |= visit_expr(fn_name, expr.default, consumed=True)
             return changed
         if isinstance(expr, (ListLitExpr, TupleLitExpr, SetLitExpr)):
             for e in expr.elements:
@@ -313,7 +318,7 @@ def _infer_param_modes(
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
                 if stmt.target in modes[fn_name] and stmt.target_ty.is_move_type:
                     changed |= promote(fn_name, stmt.target, ParamMode.OWNED)
-            elif isinstance(stmt, FieldAssignStmt):
+            elif isinstance(stmt, (FieldAssignStmt, ReplaceStmt)):
                 changed |= visit_expr(fn_name, stmt.value, consumed=True)
             elif isinstance(stmt, IndexFieldAssignStmt):
                 changed |= visit_expr(fn_name, stmt.index, consumed=False)
@@ -451,7 +456,8 @@ def _check_function_moves(
     modes: dict[str, dict[str, ParamMode]],
     func_map: dict[str, FunctionIR],
     parsed: ParsedSource,
-    mut_class_methods: frozenset[tuple[str, str]] = frozenset(),
+    mut_class_methods: frozenset[tuple[str, str]],
+    effects: Effects,
 ) -> tuple[FunctionIR, set[str]]:
     """Check moves, copying values that are still needed after they were stored elsewhere.
 
@@ -464,7 +470,7 @@ def _check_function_moves(
     while True:
         try:
             checked, extra = _check_moves_once(
-                fn, modes, func_map, parsed, mut_class_methods, frozenset(clones)
+                fn, modes, func_map, parsed, mut_class_methods, frozenset(clones), effects
             )
             return replace(checked, clones=frozenset(clones)), extra
         except _MovedError as exc:
@@ -481,6 +487,7 @@ def _check_moves_once(
     parsed: ParsedSource,
     mut_class_methods: frozenset[tuple[str, str]],
     clones: frozenset[str],
+    effects: Effects,
 ) -> tuple[FunctionIR, set[str]]:
     """Run flow-sensitive move check on one function; return updated IR and extra mutated locals."""
     # state[var_name] = None (Live) or int (Moved at lineno, 0 if unknown)
@@ -565,6 +572,8 @@ def _check_moves_once(
                 check_expr(expr.key_body, cur, consumed=False)
             return
         if isinstance(expr, GenReduceExpr):
+            if expr.default is not None:
+                check_expr(expr.default, cur, consumed=True)
             check_expr(expr.iterable, cur, consumed=False)
             check_repeated((expr.target,), expr.cond, (expr.elt,), cur)
             return
@@ -669,6 +678,8 @@ def _check_moves_once(
                 for j, other in enumerate(expr.args):
                     if i == j or not is_mutable(other.ty) or place_root(other) != root:
                         continue
+                    if are_apart(expr, i, j, effects):
+                        continue
                     var = next(n for n in walk(a) if isinstance(n, VarExpr))
                     both = callee_modes[callee.params[j].name] == ParamMode.BORROW_MUT
                     raise PyrsCompileError(
@@ -751,6 +762,9 @@ def _check_moves_once(
                         moved_at if moved_at and moved_at > 0 else None,
                     )
                 check_expr(stmt.index, cur, consumed=False)
+                check_expr(stmt.value, cur, consumed=True)
+                updated.append(stmt)
+            elif isinstance(stmt, ReplaceStmt):
                 check_expr(stmt.value, cur, consumed=True)
                 updated.append(stmt)
             elif isinstance(stmt, PlaceAssignStmt):
@@ -1040,15 +1054,26 @@ def _return_copies(stmts: tuple[Stmt, ...], changed: set[str]) -> tuple[Stmt, ..
 
 def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleIR:
     """Infer parameter borrow modes, validate Python FFI boundary mutability, and check moves."""
-    module = lift_methods(module)
-    try:
-        return _analyze(module, parsed, keep_private=False)
-    except PyrsCompileError as exc:
+    module = drop_unused_self(lift_methods(module))
+    first: PyrsCompileError | None = None
+    excluded: frozenset[str] = frozenset()
+    while True:
+        version = update_in_place(module, excluded)
         # Handing a list over and back is cheaper, but only works if the caller is done with it.
         try:
-            return _analyze(module, parsed, keep_private=True)
-        except PyrsCompileError:
-            raise exc from None
+            for keep_private in (False, True):
+                try:
+                    return _analyze(version, parsed, keep_private=keep_private)
+                except PyrsCompileError as exc:
+                    first = first or exc
+        except NotUpdatable as exc:
+            excluded |= {str(exc)}
+            continue
+        if version is module:
+            break
+        excluded |= {f.name for f in module.functions}
+    assert first is not None
+    raise first
 
 
 def _unshared_params(
@@ -1123,22 +1148,31 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
                     ),
                 )
 
+    for fn in module.functions:
+        for n in walk(fn.body):
+            if isinstance(n, ReplaceStmt) and modes[fn.name][n.target] != ParamMode.BORROW_MUT:
+                raise NotUpdatable(fn.name.rpartition("__update")[0])
+
+    effects = field_effects(module.functions, lambda call: _call_modes(call, func_map, modes))
     lost = check_aliasing(
         module,
         parsed,
         call_modes=lambda call: _call_modes(call, func_map, modes),
         self_mut=lambda cls, method: (cls, method) in mut_class_methods,
         in_place=in_place,
+        effects=effects,
     )
 
     new_funcs: list[FunctionIR] = []
     for fn in module.functions:
         if fn.name in constructors:
             fn = replace(fn, unshared=_unshared_params(fn, lost, parsed))
+        elif fn.from_python:
+            fn = replace(fn, unshared=frozenset(p for f, p in lost if f == fn.name))
         changed = {p for p, mode in modes[fn.name].items() if mode == ParamMode.BORROW_MUT}
         fn = replace(fn, body=_return_copies(fn.body, changed), cursors=cursors[fn.name])
         checked_fn, extra_mut = _check_function_moves(
-            fn, modes, func_map, parsed, mut_class_methods
+            fn, modes, func_map, parsed, mut_class_methods, effects
         )
         fn_modes = modes[fn.name]
         updated_params = tuple(

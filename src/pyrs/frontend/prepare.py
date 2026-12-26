@@ -12,11 +12,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pyrs.frontend.constants import NotConstant, evaluate, is_small
+from pyrs.frontend.generators import Generators, compile_generators
 from pyrs.frontend.library import LIBRARY_CONSTANTS
-from pyrs.frontend.plain_classes import ClassRewriter, Fail, replace_class_constants
+from pyrs.frontend.plain_classes import (
+    ClassRewriter,
+    Fail,
+    is_type_of,
+    replace_class_constants,
+)
 
 _TYPE_NAMES = frozenset(
-    "int float bool str bytes None list dict set tuple List Dict Set Tuple Optional Union "
+    "Callable int float bool str bytes None list dict set tuple List Dict Set Tuple Optional Union "
     "Sequence Iterable Mapping MutableSequence Collection".split()
 )
 
@@ -34,6 +40,7 @@ class ConstantValue:
 class Prepared:
     body: list[ast.stmt]
     constants: dict[str, ConstantValue] = field(default_factory=dict)
+    generators: Generators | None = None
 
 
 def _is_type_expr(node: ast.expr, known: set[str]) -> bool:
@@ -188,7 +195,7 @@ def prepare(body: list[ast.stmt], fail: Fail | None = None) -> Prepared:
                 node.type_params = [*node.type_params, *(ast.TypeVar(name=v) for v in used)]
         out.body.append(node)
     if fail is not None:
-        out.body = _rewrite_classes(out.body, fail)
+        out.body, out.generators = compile_generators(_rewrite_classes(out.body, fail), fail)
     return out
 
 
@@ -222,6 +229,8 @@ def _needs_rewriting(node: ast.ClassDef) -> bool:
         return True
     for item in node.body:
         if isinstance(item, ast.FunctionDef):
+            if any(is_type_of(n, "self") for n in ast.walk(item)):
+                return True
             marks = {ast.unparse(d) for d in item.decorator_list}
             if item.name in _REWRITTEN_METHODS:
                 return True

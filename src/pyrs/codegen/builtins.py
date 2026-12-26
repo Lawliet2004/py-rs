@@ -6,6 +6,7 @@ from pyrs.codegen.helpers import (
     _rust_ident,
     _strip_outer_parens,
 )
+from pyrs.frontend.effects import are_apart
 from pyrs.ir import (
     ArrayType,
     CallExpr,
@@ -13,12 +14,15 @@ from pyrs.ir import (
     GenReduceExpr,
     ListType,
     MathCallExpr,
+    MethodCallExpr,
     ParamMode,
     PyrsType,
     SortedCallExpr,
     TupleType,
     Type,
     VarExpr,
+    place_root,
+    walk,
 )
 
 # math functions on integers, implemented as `py_<name>` in the runtime.
@@ -150,6 +154,16 @@ class _BuiltinsMixin:
                 else None
             )
         acc = self._next_tmp("red")
+        if expr.func == "next":
+            step = f"{{ {acc} = Some({elt_code}); break; }}"
+            step = f"if {cc} {step}" if cc is not None else step
+            loop = f"for {target} in {src} {{ {step} }}"
+            start = f"let mut {acc}: Option<{expr.ty.rust_type()}> = None;"
+            if expr.default is None:
+                end = f"{acc}.ok_or_else(|| CoreError::StopIteration(String::new()))"
+                return f"{{ {start} {loop} {self._prop(end)} }}"
+            default = self._emit_copied(expr.default, checked=checked)
+            return f"{{ {start} {loop} match {acc} {{ Some(v) => v, None => {default} }} }}"
         if expr.func == "any":
             step = f"if {elt_code} {{ {acc} = true; break; }}"
             if cc is not None:
@@ -182,14 +196,54 @@ class _BuiltinsMixin:
             f"for {target} in {src} {{ {step} }} {acc} }}"
         )
 
+    def _is_part_of_argument(self, call: CallExpr, idx: int) -> bool:
+        """Whether an argument is a field of a variable that is passed, and changed, as well."""
+        arg = call.args[idx]
+        root = place_root(arg)
+        if isinstance(arg, VarExpr) or root is None or arg.ty.is_copy:
+            return False
+        modes = self._call_modes(call)
+        return any(
+            isinstance(other, VarExpr)
+            and other.name == root
+            and modes[i] == ParamMode.BORROW_MUT
+            and are_apart(call, i, idx, self._effects)
+            for i, other in enumerate(call.args)
+        )
+
+    def _is_separate_place(self, call: CallExpr, idx: int) -> bool:
+        """Whether an argument can be borrowed while others are borrowed for writing."""
+        arg = call.args[idx]
+        root = place_root(arg)
+        if root is None or arg.ty.is_copy or not self._borrowable(arg):
+            return False
+        if any(isinstance(n, (CallExpr, MethodCallExpr)) for a in call.args for n in walk(a)):
+            return False
+        modes = self._call_modes(call)
+        return all(
+            modes[i] != ParamMode.BORROW_MUT
+            or place_root(other) != root
+            or (not isinstance(other, VarExpr) and are_apart(call, i, idx, self._effects))
+            for i, other in enumerate(call.args)
+            if i != idx
+        )
+
     def _emit_call(self, expr: CallExpr, *, checked: bool) -> str:
         if not expr.is_builtin:
             callee = self._func_map.get(expr.func_name)
             arg_strs: list[str] = []
             changes = any(p.mode == ParamMode.BORROW_MUT for p in (callee.params if callee else ()))
-            setup = ""
+            setup = take = after = ""
             for idx, a in enumerate(expr.args):
                 mode = callee.params[idx].mode if callee is not None else ParamMode.OWNED
+                if changes and mode != ParamMode.OWNED and self._is_part_of_argument(expr, idx):
+                    # The callee never looks at this field of the object it gets as a whole.
+                    tmp = self._next_tmp("part")
+                    place = self._emit_place_mut(a, checked=checked)
+                    take += f"let mut {tmp} = std::mem::take({place}); "
+                    after += f"*{place} = {tmp}; "
+                    arg_strs.append(f"&mut {tmp}" if mode == ParamMode.BORROW_MUT else f"&{tmp}")
+                    continue
                 if isinstance(a.ty, ArrayType):
                     if mode == ParamMode.BORROW:
                         arg_strs.append(f"({self._emit_ref_expr(a, checked=checked)}).view()")
@@ -200,6 +254,9 @@ class _BuiltinsMixin:
                 elif mode == ParamMode.BORROW_MUT:
                     arg_strs.append(self._emit_place_mut(a, checked=checked))
                 elif changes:
+                    if mode == ParamMode.BORROW and self._is_separate_place(expr, idx):
+                        arg_strs.append(self._emit_ref_expr(a, checked=checked))
+                        continue
                     # Finish the other arguments before anything is borrowed for writing.
                     hoist = self._hoist_ref if mode == ParamMode.BORROW else self._hoist
                     pre, code = hoist(a, checked=checked)
@@ -208,8 +265,15 @@ class _BuiltinsMixin:
                 elif mode == ParamMode.BORROW:
                     arg_strs.append(self._emit_ref_expr(a, checked=checked))
                 else:
-                    arg_strs.append(self._emit_expr(a, checked=checked))
+                    taken = None
+                    if self._given is not None and self._given[0] is a:
+                        taken = self._taken_field(a, self._given[1], checked=checked)
+                    arg_strs.append(taken or self._emit_expr(a, checked=checked))
             args_code = ", ".join(arg_strs)
+            if after:
+                tmp = self._next_tmp("result")
+                setup += f"{take}let {tmp} = {_rust_ident(expr.func_name)}({args_code}); {after}"
+                return self._block(setup, self._prop(tmp))
             return self._block(setup, self._prop(f"{_rust_ident(expr.func_name)}({args_code})"))
 
         name = expr.func_name

@@ -114,6 +114,24 @@ class DequeType(ListType):
 
 
 @dataclass(frozen=True)
+class CallableType:
+    """Type of a parameter that takes a function; only occurs in signatures of templates."""
+
+    params: tuple[PyrsType, ...]
+    result: PyrsType
+    is_numeric: bool = False
+    is_copy: bool = False
+    is_hashable: bool = False
+    is_move_type: bool = True
+
+    def rust_type(self) -> str:
+        raise AssertionError("Function parameters are replaced before code is generated")
+
+    def __str__(self) -> str:
+        return f"Callable[[{', '.join(map(str, self.params))}], {self.result}]"
+
+
+@dataclass(frozen=True)
 class TupleType:
     """Fixed-size heterogeneous Python tuple lowered to a Rust tuple."""
 
@@ -383,6 +401,7 @@ PyrsType = (
     | ClassType
     | UnionType
     | ArrayType
+    | CallableType
 )
 
 
@@ -637,15 +656,16 @@ class SortedCallExpr:
 
 @dataclass(frozen=True)
 class GenReduceExpr:
-    """`any(expr for x in it [if c])` / `all(...)` / `sum(...)`."""
+    """`any(expr for x in it [if c])` / `all(...)` / `sum(...)` / `next(..., default)`."""
 
-    func: str  # "any" | "all" | "sum"
+    func: str  # "any" | "all" | "sum" | "next"
     target: str
     target_ty: PyrsType
     iterable: Expr
     elt: Expr
     cond: Expr | None
     ty: PyrsType
+    default: Expr | None = None  # of next()
 
 
 @dataclass(frozen=True)
@@ -818,6 +838,15 @@ class PlaceAssignStmt:
 
 
 @dataclass(frozen=True)
+class ReplaceStmt:
+    """Store a new value where a parameter came from, see updating.py."""
+
+    target: str
+    target_ty: PyrsType
+    value: Expr
+
+
+@dataclass(frozen=True)
 class TupleUnpackStmt:
     targets: tuple[str, ...]
     target_tys: tuple[PyrsType, ...]
@@ -977,6 +1006,7 @@ Stmt = (
     | IndexFieldAssignStmt
     | IndexAssignStmt
     | PlaceAssignStmt
+    | ReplaceStmt
     | DelSubscriptStmt
     | TupleUnpackStmt
     | AugAssignStmt
@@ -1067,6 +1097,7 @@ class MethodIR:
     self_mut: bool = False
     checked_overflow: bool = False
     function: str = ""  # the function that holds the body, see lift.py
+    iterator: str = ""  # "values": Python gets an iterator over what is added to the first argument
 
 
 @dataclass(frozen=True)
@@ -1085,6 +1116,7 @@ class ClassIR:
     hashable: bool = False
     ordered: bool = False
     shows_fields: bool = True
+    own_iterator: bool = False  # __iter__ returns the object itself
 
 
 @dataclass(frozen=True)
@@ -1211,7 +1243,7 @@ def find_mutations(
         elif isinstance(n, AugAssignStmt):
             kind = "resize" if n.target_ty.is_move_type else "rebind"
             yield Mutation(n.target, kind, False, n)
-        elif isinstance(n, (IndexAssignStmt, FieldAssignStmt)):
+        elif isinstance(n, (IndexAssignStmt, FieldAssignStmt, ReplaceStmt)):
             yield Mutation(n.target, "setitem", False, n)
         elif isinstance(n, IndexFieldAssignStmt):
             yield Mutation(n.target, "setitem", True, n)
@@ -1236,52 +1268,6 @@ def find_mutations(
                     root = place_root(arg)
                     if root is not None:
                         yield Mutation(root, "call", True, n)
-
-
-@dataclass(frozen=True)
-class IterationChanges:
-    """How a loop body affects the list it iterates over."""
-
-    replaced: bool  # the place may hold a different list afterwards
-    in_place: bool  # the iterated list itself may change
-
-
-def iteration_changes(
-    body: object,
-    place: Expr,
-    *,
-    call_modes: Callable[[CallExpr], tuple[ParamMode, ...]],
-    self_mut: Callable[[str, str], bool],
-) -> IterationChanges:
-    root = place_root(place)
-    while isinstance(place, (UnwrapOptExpr, UnionUnwrapExpr)):
-        place = place.value
-    replaced = in_place = False
-    if root is None:
-        return IterationChanges(False, False)
-    owner = place.value if isinstance(place, IndexExpr) else getattr(place, "receiver", None)
-    for m in find_mutations(body, call_modes=call_modes, self_mut=self_mut):
-        if m.root != root:
-            continue
-        if isinstance(place, VarExpr):
-            replaced |= m.kind == "rebind"
-            in_place |= m.kind != "rebind"
-        elif m.kind == "rebind":
-            replaced = True
-        elif (
-            isinstance(place, FieldAccessExpr)
-            and isinstance(m.node, FieldAssignStmt)
-            and m.node.field_name != place.field_name
-        ):
-            continue
-        elif m.kind == "call" or not isinstance(owner, VarExpr):
-            replaced = in_place = True
-        elif isinstance(owner.ty, ClassType) and not m.deep and isinstance(m.node, MethodCallExpr):
-            replaced = in_place = True  # a method of the owner may do anything to its fields
-        else:
-            replaced |= not m.deep
-            in_place |= m.deep
-    return IterationChanges(replaced, in_place)
 
 
 def has_unknown(ty: PyrsType) -> bool:

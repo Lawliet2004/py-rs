@@ -10,6 +10,7 @@ from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.ir import (
     ArrayType,
     BinOpKind,
+    CallableType,
     ClassType,
     CmpOpKind,
     DequeType,
@@ -198,6 +199,8 @@ class ClassMeta:
     init: str | None = None  # function that builds an instance, if fields alone do not
     identity: bool = False  # instances are equal only to themselves
     shows_fields: bool = True  # repr() lists the fields
+    members: int = 0  # how many an enum has
+    generators: dict[str, str] = field(default_factory=dict)  # functions behind such methods
 
     def field_by_name(self, name: str) -> FieldIR | None:
         for f in self.fields:
@@ -331,6 +334,38 @@ def _parse_numpy_dtype(node: ast.expr, parsed: ParsedSource) -> str:
     )
 
 
+def _parse_callable(
+    node: ast.Subscript, parsed: ParsedSource, known_classes: dict[str, ClassType] | None
+) -> CallableType:
+    """`Callable[[A, B], R]`, which only parameters of module-level functions may have."""
+    if "Callable" not in (known_classes or {}):
+        raise _make_compile_error(
+            parsed,
+            node,
+            "Functions can only be passed as arguments to module-level functions",
+            hint="Compiled code cannot store or return functions, or get them from Python",
+        )
+    parts = node.slice
+    if not (
+        isinstance(parts, ast.Tuple)
+        and len(parts.elts) == 2
+        and isinstance(parts.elts[0], (ast.List, ast.Tuple))
+    ):
+        raise _make_compile_error(parsed, node, "Write the full type: Callable[[int, str], bool]")
+
+    def read(part: ast.expr, allow_none: bool = False) -> PyrsType:
+        return _parse_type_annotation(
+            part,
+            parsed=parsed,
+            fallback_node=node,
+            allow_none=allow_none,
+            known_classes=known_classes,
+        )
+
+    params = tuple(read(p) for p in parts.elts[0].elts)
+    return CallableType(params, read(parts.elts[1], allow_none=True))
+
+
 def _parse_type_annotation(
     node: ast.expr | None,
     *,
@@ -435,6 +470,8 @@ def _parse_type_annotation(
                 literal = {int: Type.INT, str: Type.STR, bool: Type.BOOL}.get(kinds.pop())
                 if literal is not None:
                     return literal
+        if container == "Callable":
+            return _parse_callable(node, parsed, known_classes)
         if container == "Union":
             if not isinstance(node.slice, ast.Tuple) or len(node.slice.elts) < 2:
                 raise _make_compile_error(parsed, node, "Union[...] requires at least 2 types")

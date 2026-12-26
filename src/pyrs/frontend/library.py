@@ -8,10 +8,12 @@ files are ordinary Python, which lets the tests compare them with the real stand
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 
+from pyrs.frontend.function_values import callable_params
+from pyrs.frontend.generators import is_generator
 from pyrs.frontend.parser import ParsedSource, parse_file
 from pyrs.ir import (
     DictType,
@@ -129,6 +131,30 @@ def full_name(node: ast.AST, imported: dict[str, str]) -> str | None:
         owner = full_name(node.value, imported)
         return owner and f"{owner}.{node.attr}"
     return None
+
+
+def is_template(node: ast.FunctionDef, aliases: frozenset[str] = frozenset()) -> bool:
+    """Whether `node` is compiled anew for the types and functions each call gives it."""
+    return bool(node.type_params or callable_params(node, aliases)) or is_generator(node)
+
+
+def substitute(ty: PyrsType, env: dict[str, PyrsType]) -> PyrsType | None:
+    """`ty` with its type parameters filled in, or None while one of them is not known."""
+    if isinstance(ty, TypeVarType):
+        return env.get(ty.name)
+    if isinstance(ty, (ListType, SetType)):
+        elem = substitute(ty.elem, env)
+        return elem and replace(ty, elem=elem)
+    if isinstance(ty, OptionalType):
+        inner = substitute(ty.inner, env)
+        return inner and replace(ty, inner=inner)
+    if isinstance(ty, DictType):
+        key, value = substitute(ty.key, env), substitute(ty.value, env)
+        return DictType(key, value) if key and value else None
+    if isinstance(ty, TupleType):
+        elems = [substitute(e, env) for e in ty.elems]
+        return TupleType(tuple(e for e in elems if e)) if all(elems) else None
+    return ty
 
 
 def unify(pattern: PyrsType, actual: PyrsType, env: dict[str, PyrsType]) -> None:

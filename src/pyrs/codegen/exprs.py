@@ -207,8 +207,8 @@ class _ExprsMixin:
             fname = _rust_ident(expr.field_name)
             if isinstance(expr.receiver, VarExpr):
                 recv = _rust_ident(expr.receiver.name)
-            elif self._can_borrow(expr.receiver):
-                recv = f"({self._emit_borrow(expr.receiver, checked=checked)})"
+            elif self._can_borrow(expr.receiver, briefly=True):
+                recv = f"({self._emit_brief_ref(expr.receiver, checked=checked)})"
             else:
                 recv = f"({self._emit_expr(expr.receiver, checked=checked)})"
             if expr.is_property:

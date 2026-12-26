@@ -9,6 +9,7 @@ from pyrs.codegen.helpers import (
     _rust_str,
     _strip_outer_parens,
 )
+from pyrs.frontend.updating import updated_argument
 from pyrs.ir import (
     ArrayType,
     AssertStmt,
@@ -45,6 +46,7 @@ from pyrs.ir import (
     PlaceAssignStmt,
     PyrsType,
     RaiseStmt,
+    ReplaceStmt,
     ReturnStmt,
     SetType,
     Stmt,
@@ -107,16 +109,22 @@ class _StmtsMixin:
 
     def _emit_taken(self, stmt: AssignStmt, *, checked: bool) -> str | None:
         """`node = node.next`: move the field out, since the rest of `node` is dropped anyway."""
-        place = stmt.value
+        if stmt.is_declaration or self._cur_param_modes.get(stmt.target) in (
+            ParamMode.BORROW,
+            ParamMode.BORROW_MUT,
+        ):
+            return None
+        return self._taken_field(stmt.value, stmt.target, checked=checked)
+
+    def _taken_field(self, place: Expr, root: str, *, checked: bool) -> str | None:
+        """Code that moves an optional field out of the variable `root`."""
         wanted = place if isinstance(place, UnwrapOptExpr) else None
         if wanted is not None:
             place = wanted.value
         if (
-            stmt.is_declaration
-            or not isinstance(place, FieldAccessExpr)
+            not isinstance(place, FieldAccessExpr)
             or not isinstance(place.ty, OptionalType)
-            or place_root(place) != stmt.target
-            or self._cur_param_modes.get(stmt.target) in (ParamMode.BORROW, ParamMode.BORROW_MUT)
+            or place_root(place) != root
         ):
             return None
         taken = f"({self._emit_place_mut(place, checked=checked)}).take()"
@@ -125,6 +133,34 @@ class _StmtsMixin:
         return self._prop(f"{taken}.ok_or_else(|| {self._none_error(wanted)})")
 
     def _emit_stmt(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
+        saved = self._expr_mutated
+        # A loop may keep a reference to what it iterates over while its body runs.
+        parts: object = stmt
+        if isinstance(stmt, (IfStmt, WhileStmt)):
+            parts = stmt.test
+        elif isinstance(stmt, TryStmt):
+            parts = ()
+        self._expr_mutated = self._changed_inside(parts)
+        try:
+            return self._emit_with_given(stmt, indent=indent, checked=checked)
+        finally:
+            self._expr_mutated = saved
+
+    def _emit_with_given(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
+        if isinstance(stmt, (FieldAssignStmt, PlaceAssignStmt)):
+            given = updated_argument(stmt)
+            arg = given[0].args[given[1]] if given is not None else None
+            root = place_root(arg) if arg is not None else None
+            borrowed = (ParamMode.BORROW, ParamMode.BORROW_MUT)
+            if arg is not None and root and self._cur_param_modes.get(root) not in borrowed:
+                self._given = (arg, root)
+                try:
+                    return self._emit_statement(stmt, indent=indent, checked=checked)
+                finally:
+                    self._given = None
+        return self._emit_statement(stmt, indent=indent, checked=checked)
+
+    def _emit_statement(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
         pad = " " * indent
 
         if isinstance(stmt, DeclLocalStmt):
@@ -225,6 +261,14 @@ class _StmtsMixin:
                 VarExpr(stmt.target, stmt.container_ty), "pop", (stmt.index,), elem_ty
             )
             return [f"{pad}let _ = {self._emit_method_call(pop, checked=checked)};"]
+
+        if isinstance(stmt, ReplaceStmt):
+            code = self._taken_field(stmt.value, stmt.target, checked=checked)
+            if code is None:
+                code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+            tmp_val = self._next_tmp("val")
+            declared = f"{pad}let {tmp_val}: {stmt.target_ty.rust_type()} = {code};"
+            return [declared, f"{pad}*{_rust_ident(stmt.target)} = {tmp_val};"]
 
         if isinstance(stmt, PlaceAssignStmt):
             val_ty = stmt.value.ty.rust_type()

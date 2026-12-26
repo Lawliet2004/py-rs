@@ -7,6 +7,7 @@ import copy
 from typing import TYPE_CHECKING
 
 from pyrs.frontend.classes import SETTER_PREFIX
+from pyrs.frontend.generators import UsesGenerator
 from pyrs.ir import (
     BinOpKind,
     ClassType,
@@ -255,6 +256,11 @@ class _ObjectsMixin:
     ) -> Expr | None:
         """An ordering or membership test that a class defines itself."""
         if op in (CmpOpKind.IN, CmpOpKind.NOT_IN) and isinstance(right.ty, ClassType):
+            values = self._generator_method(right.ty, "__iter__")
+            if values is not None and self._special_method(right.ty, "__contains__") is None:
+                if not isinstance(node.left, (ast.Name, ast.Constant)):
+                    raise self._err(node.left, "Store this value in a variable before testing it")
+                raise UsesGenerator(node, values)
             found = self._call_special(right, "__contains__", ((left, node.left),), node)
             if op == CmpOpKind.IN:
                 return found

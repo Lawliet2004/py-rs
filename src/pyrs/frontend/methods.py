@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.generators import UsesGenerator
 from pyrs.ir import (
     BoolOpExpr,
     BoolOpKind,
     CallExpr,
     ClassType,
     ConstExpr,
+    ConstructExpr,
     DequeType,
     DictType,
     Expr,
@@ -18,6 +20,7 @@ from pyrs.ir import (
     OptionalType,
     PyrsType,
     SetType,
+    StaticMethodCallExpr,
     TupleType,
     Type,
     UnwrapOptExpr,
@@ -25,6 +28,8 @@ from pyrs.ir import (
     has_unknown,
     is_orderable,
 )
+
+_NEW_VALUES = (CallExpr, MethodCallExpr, StaticMethodCallExpr, ConstructExpr)
 
 
 class NotAList(Exception):
@@ -107,6 +112,9 @@ class _MethodsMixin:
             receiver = UnwrapOptExpr(value=receiver, ty=receiver.ty.inner, attr=method)
         if isinstance(receiver.ty, DequeType):
             return self._lower_deque_method(receiver, node, cur_init)
+        generator = self._generator_method(receiver.ty, method)
+        if generator is not None:
+            raise UsesGenerator(node, generator, method=True)
         special = self._lower_optional_method(receiver, node, cur_init)
         if special is not None:
             return special
@@ -549,7 +557,7 @@ class _MethodsMixin:
                     f"Dataclass '{cls_meta.name}' has no method '.{method}()'",
                 )
             m_args = self._bind_method_args(cls_meta.name, msig, node, cur_init)
-            if msig.self_mut:
+            if msig.self_mut and not isinstance(receiver, _NEW_VALUES):
                 self._lower_place(node.func.value, cur_init)
             return MethodCallExpr(receiver=receiver, method=method, args=m_args, ty=msig.return_ty)
 

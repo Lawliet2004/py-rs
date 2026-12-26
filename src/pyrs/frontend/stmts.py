@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 
 from pyrs.frontend.desugar import has_own_break
 from pyrs.frontend.types import (
@@ -985,6 +986,9 @@ class _StmtsMixin:
         test = self._lower_bool_condition(node.test, cur_init)
         self._forget_fields(node.test)
         when_true, when_false = self._facts(node.test)
+        if not node.orelse and self._covers_the_rest(node.test):
+            test = ConstExpr(True, Type.BOOL)
+        self._note_member(node)
         if isinstance(test, ConstExpr):  # only one branch can ever run
             self._learn(when_true if test.value else when_false)
             return self._lower_block(
@@ -1679,6 +1683,10 @@ class _StmtsMixin:
                 )
             return ReturnStmt(None)
 
+        if self.sig.return_ty == Type.UNKNOWN:  # a lambda
+            val = self._lower_expr(node.value, cur_init)
+            self.sig = replace(self.sig, return_ty=val.ty)
+            return ReturnStmt(None if val.ty == Type.VOID and isinstance(val, ConstExpr) else val)
         val = self._lower_expr(node.value, cur_init, expected_ty=self.sig.return_ty)
         if self.sig.return_ty == Type.VOID:
             if val.ty == Type.VOID:

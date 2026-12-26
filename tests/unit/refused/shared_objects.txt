@@ -1,0 +1,202 @@
+# --- new object method that keeps an argument
+class S5_o:
+    def __init__(self, xs: list[int]) -> None:
+        self.xs = xs
+    def push(self, x: int) -> int:
+        self.xs.append(x)
+        return len(self.xs)
+def g5_o(n: int) -> tuple[int, list[int]]:
+    ys = [n]
+    k = S5_o(ys).push(5)
+    return k, ys
+
+# --- new object method that keeps a public argument
+class S6_o:
+    def __init__(self, xs: list[int]) -> None:
+        self.xs = xs
+    def push(self, x: int) -> int:
+        self.xs.append(x)
+        return len(self.xs)
+def g6_o(ys: list[int]) -> int:
+    return S6_o(ys).push(5)
+
+# --- loop whose method does both
+class S2d_f:
+    def __init__(self) -> None:
+        self.xs = [1, 2]
+    def handle(self, x: int) -> None:
+        if x == 1:
+            self.xs.append(3)
+        else:
+            self.xs = [x, x, x]
+    def run(self) -> list[int]:
+        seen: list[int] = []
+        for x in self.xs:
+            self.handle(x)
+            seen.append(x)
+        return seen + self.xs
+def g2d_f() -> list[int]:
+    return S2d_f().run()
+
+# --- dict field changed while iterating
+class S2e_f:
+    def __init__(self) -> None:
+        self.d = {1: 2, 3: 4}
+    def add(self, k: int) -> None:
+        self.d[k + 10] = 0
+    def run(self) -> int:
+        n = 0
+        for k in self.d:
+            self.add(k)
+            n += 1
+        return n
+def g2e_f() -> int:
+    return S2e_f().run()
+
+# --- dict field changed directly while iterating
+class S2f_f:
+    def __init__(self) -> None:
+        self.d = {1: 2, 3: 4}
+        self.s = {1}
+    def run(self) -> int:
+        n = 0
+        for k in self.d:
+            self.d[k + 10] = 0
+            n += 1
+        return n
+    def run2(self) -> int:
+        n = 0
+        for k in self.s:
+            self.s.add(k + 1)
+            n += 1
+        return n
+def g2f_f() -> int:
+    return S2f_f().run()
+def g2g_f() -> int:
+    return S2f_f().run2()
+
+# --- method keeps the argument
+class S3d_f:
+    def __init__(self) -> None:
+        self.items: list[int] = [3, 1, 2]
+        self.kept: list[int] = []
+    def keep(self, xs: list[int]) -> None:
+        self.kept = xs
+    def run(self) -> int:
+        self.keep(self.items)
+        self.items.append(5)
+        return len(self.kept)
+def g3d_f() -> int:
+    return S3d_f().run()
+
+# --- both fields hold one list
+class S3f_f:
+    def __init__(self) -> None:
+        self.a = [1, 2, 3]
+        self.b = self.a
+    def run(self) -> None:
+        self.grow(self.a)
+    def grow(self, xs: list[int]) -> None:
+        if len(xs) < 5:
+            self.b.append(1)
+def g3f_f() -> tuple[list[int], list[int]]:
+    s = S3f_f()
+    s.run()
+    return s.a, s.b
+
+# --- lost change inside the loop
+class S5_f:
+    def __init__(self) -> None:
+        self.xs = [1, 2]
+        self.n = 0
+    def handle(self, x: int) -> None:
+        ys = self.xs
+        self.n += 1
+        if self.n < 5:
+            ys.append(x)
+    def run(self) -> int:
+        for x in self.xs:
+            self.handle(x)
+        return self.n
+def g5_f() -> int:
+    return S5_f().run()
+
+# --- deque field changed while iterating
+class S8_f:
+    def __init__(self) -> None:
+        self.q: deque[int] = deque([1, 2])
+    def run(self) -> int:
+        n = 0
+        for x in self.q:
+            self.q.append(x)
+            n += 1
+        return n
+def g8_f() -> int:
+    return S8_f().run()
+
+# --- default list that may be the caller's
+def o2_n(a: list[int] | None = None) -> list[int]:
+    a = a or []
+    a.append(1)
+    return a
+
+# --- mutate while iterating own list
+class A1_i:
+    def __init__(self, xs: list[int]) -> None:
+        self.xs = list(xs)
+    def __iter__(self) -> Iterator[int]:
+        for x in self.xs:
+            yield x
+    def add(self, x: int) -> None:
+        self.xs.append(x)
+def a1_i(xs: list[int]) -> list[int]:
+    a = A1_i(xs)
+    out: list[int] = []
+    for x in a:
+        out.append(x)
+        if len(out) < 8:
+            a.add(x + 10)
+    return out
+
+# --- change scalar field while iterating
+class A2_i:
+    def __init__(self, n: int) -> None:
+        self.n = n
+    def __iter__(self) -> Iterator[int]:
+        i = 0
+        while i < self.n:
+            yield i
+            i += 1
+def a2_i(n: int) -> int:
+    a = A2_i(n)
+    c = 0
+    for x in a:
+        c += x
+        if x == 2:
+            a.n = 4
+    return c
+
+# --- generator changes object read in the loop
+class A5_i:
+    def __init__(self) -> None:
+        self.count = 0
+    def ticks(self, n: int) -> Iterator[int]:
+        for i in range(n):
+            self.count += 1
+            yield i
+def a5_i(n: int) -> list[int]:
+    a = A5_i()
+    return [a.count * 10 + x for x in a.ticks(n)]
+
+# --- object captured list changed
+def g13_i(xs: list[int]) -> Iterator[int]:
+    for x in xs:
+        yield x
+def a13_i(xs: list[int]) -> list[int]:
+    ys = list(xs)
+    out: list[int] = []
+    for x in g13_i(ys):
+        out.append(x)
+        if len(ys) < 6:
+            ys.append(x * 2)
+    return out

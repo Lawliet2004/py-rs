@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 import copy
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from pyrs.frontend.classes import SETTER_PREFIX, returns_self
@@ -445,13 +445,14 @@ class ClassRewriter:
         self, cls: ast.ClassDef, members: _Members
     ) -> tuple[list[ast.AnnAssign], ast.FunctionDef]:
         assert members.init is not None
-        init = self._constants(cls, members).visit(copy.deepcopy(members.init))
+        init = _OwnClass(cls.name).visit(copy.deepcopy(members.init))
+        init = self._constants(cls, members).visit(init)
         assert isinstance(init, ast.FunctionDef)
         if not init.args.args or init.args.args[0].arg != "self":
             raise self.fail(init, "__init__ must take 'self' as its first parameter", None)
         if init.args.vararg or init.args.kwarg:
             raise self.fail(init, "__init__ cannot take *args or **kwargs", None)
-        types = _FieldTypes(init, self.nodes.keys(), self.returns)
+        types = _FieldTypes(init, self.nodes, self.returns)
         types.known.update(
             {n: f.annotation for n, f in members.fields.items() if f.annotation is not None}
         )
@@ -512,7 +513,7 @@ class ClassRewriter:
 
         for method in [*members.methods.values(), members.init]:
             assert method is not None
-            types = _FieldTypes(method, self.nodes.keys(), self.returns)
+            types = _FieldTypes(method, self.nodes, self.returns)
             types.known = init.known
             for stmt in method.body:
                 types.learn(stmt)
@@ -612,6 +613,7 @@ class ClassRewriter:
         elif not func.args.args or func.args.args[0].arg != "self":
             if "staticmethod" not in marks and func.args.args:
                 raise self.fail(func, f"Method '{func.name}' must take 'self' first", None)
+        func = _OwnClass(cls.name).visit(func)
         for n in ast.walk(func):
             if (isinstance(n, ast.Name) and n.id == "Self") or (
                 isinstance(n, ast.Constant) and n.value in ("Self", cls.name)
@@ -713,6 +715,36 @@ class _FieldsToLocals(ast.NodeTransformer):
         raise self.fail(node, "'return' in __init__ before all fields have a value", None)
 
 
+def is_type_of(node: ast.AST, name: str) -> bool:
+    """`type(self)` or `self.__class__`."""
+    return ast.unparse(node) in (f"type({name})", f"{name}.__class__")
+
+
+class _OwnClass(ast.NodeTransformer):
+    """The class of `self` is known when a method is compiled, as each class has its own copy."""
+
+    def __init__(self, cls: str) -> None:
+        self.cls = cls
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        if is_type_of(node, "self"):
+            return ast.copy_location(_name(self.cls), node)
+        self.generic_visit(node)
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
+        if is_type_of(node, "self"):
+            return ast.copy_location(_name(self.cls), node)
+        self.generic_visit(node)
+        if (
+            node.attr in ("__name__", "__qualname__")
+            and isinstance(node.value, ast.Name)
+            and node.value.id == self.cls
+        ):
+            return ast.copy_location(ast.Constant(self.cls), node)
+        return node
+
+
 class _ClassConstants(ast.NodeTransformer):
     """Replace reads of class-level constants by their values."""
 
@@ -787,7 +819,7 @@ class _FieldTypes:
     def __init__(
         self,
         init: ast.FunctionDef,
-        classes: Collection[str],
+        classes: Mapping[str, ast.ClassDef],
         returns: dict[str, ast.expr | None],
     ) -> None:
         self.known: dict[str, ast.expr] = {}
@@ -823,6 +855,93 @@ class _FieldTypes:
                     elif isinstance(t, ast.Name):
                         self.names.setdefault(t.id, ann)
 
+    def _method_result(self, owner: ast.expr | None, method: str) -> ast.expr | None:
+        """The annotated result of a method of a class in this module."""
+        cls = self.classes.get(_base_name(owner) or "")
+        for m in cls.body if cls is not None else ():
+            if isinstance(m, ast.FunctionDef) and m.name == method:
+                return _unquote(m.returns)
+        return None
+
+    def _elements(self, node: ast.expr) -> ast.expr | None:
+        """The type of the values that iterating over `node` gives."""
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
+            name = node.func.id
+            if name == "range":
+                return _name("int")
+            if name == "enumerate":
+                parts = [_name("int"), self._elements(node.args[0])]
+            elif name == "zip":
+                parts = [self._elements(a) for a in node.args]
+            elif name in ("reversed", "sorted", "list", "set", "tuple"):
+                return self._elements(node.args[0])
+            else:
+                return _iterated(self.guess(node))
+            return (
+                None
+                if None in parts
+                else ast.Subscript(
+                    _name("tuple"),
+                    ast.Tuple([p for p in parts if p is not None], ast.Load()),
+                    ast.Load(),
+                )
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            owner, attr = self.guess(node.func.value), node.func.attr
+            if attr in ("keys", "values", "items") and _base_name(owner) == "dict":
+                assert isinstance(owner, ast.Subscript) and isinstance(owner.slice, ast.Tuple)
+                key, value = owner.slice.elts
+                pair = ast.Subscript(_name("tuple"), owner.slice, ast.Load())
+                return {"keys": key, "values": value, "items": pair}[attr]
+            found = _iterated(self._method_result(owner, attr))
+            if found is not None:
+                return found
+        ty = self.guess(node)
+        if _base_name(ty) == "str":
+            return _name("str")
+        if isinstance(ty, ast.Subscript):
+            if _base_name(ty) in ("list", "set", "deque", "frozenset"):
+                return ty.slice
+            if _base_name(ty) == "dict" and isinstance(ty.slice, ast.Tuple):
+                return ty.slice.elts[0]
+            if _base_name(ty) == "tuple" and isinstance(ty.slice, ast.Tuple):
+                kinds = {ast.dump(e) for e in ty.slice.elts}
+                return ty.slice.elts[0] if len(kinds) == 1 else None
+        return _iterated(self._method_result(ty, "__iter__"))
+
+    def _guess_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.DictComp
+    ) -> ast.expr | None:
+        saved = dict(self.names)
+        try:
+            for g in node.generators:
+                self._bind_target(g.target, self._elements(g.iter))
+            if isinstance(node, ast.DictComp):
+                key, value = self.guess(node.key), self.guess(node.value)
+                if key is None or value is None:
+                    return None
+                return ast.Subscript(_name("dict"), ast.Tuple([key, value], ast.Load()), ast.Load())
+            elem = self.guess(node.elt)
+        finally:
+            self.names = saved
+        base = "list" if isinstance(node, ast.ListComp) else "set"
+        return None if elem is None else ast.Subscript(_name(base), elem, ast.Load())
+
+    def _bind_target(self, target: ast.expr, ty: ast.expr | None) -> None:
+        if isinstance(target, ast.Name):
+            self.names.pop(target.id, None)
+            if ty is not None:
+                self.names[target.id] = ty
+        elif isinstance(target, ast.Tuple):
+            same = ty.slice if isinstance(ty, ast.Subscript) else None
+            for i, t in enumerate(target.elts):
+                part = None
+                if _base_name(ty) == "tuple" and isinstance(same, ast.Tuple):
+                    part = same.elts[i] if i < len(same.elts) else None
+                elif _base_name(ty) == "list":
+                    part = same
+                self._bind_target(t, part)
+
     def guess(self, node: ast.expr) -> ast.expr | None:
         if isinstance(node, ast.Constant) and node.value is not None:
             return _name(type(node.value).__name__)
@@ -854,9 +973,8 @@ class _FieldTypes:
             elem = self.guess(node.elts[0])
             base = "list" if isinstance(node, ast.List) else "set"
             return None if elem is None else ast.Subscript(_name(base), elem, ast.Load())
-        if isinstance(node, ast.ListComp):
-            elem = self.guess(node.elt)
-            return None if elem is None else ast.Subscript(_name("list"), elem, ast.Load())
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            return self._guess_comprehension(node)
         if isinstance(node, ast.Tuple) and node.elts:
             elems = [self.guess(e) for e in node.elts]
             if None in elems:
@@ -868,8 +986,30 @@ class _FieldTypes:
             if key is None or value is None:
                 return None
             return ast.Subscript(_name("dict"), ast.Tuple([key, value], ast.Load()), ast.Load())
+        if isinstance(node, ast.Subscript):
+            source = self.guess(node.value)
+            if isinstance(node.slice, ast.Slice):
+                return source if _base_name(source) in ("list", "str") else None
+            if isinstance(source, ast.Subscript) and _base_name(source) == "list":
+                return source.slice
+            return _name("str") if _base_name(source) == "str" else None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            source = self.guess(node.func.value)
+            if node.func.attr == "copy" and _base_name(source) in ("list", "dict", "set"):
+                return source
+            if _base_name(source) == "str" and node.func.attr in _STR_TO_STR:
+                return _name("str")
+            if _base_name(source) == "str" and node.func.attr in ("split", "splitlines"):
+                return ast.Subscript(_name("list"), _name("str"), ast.Load())
+            if node.func.attr in ("keys", "values", "items"):
+                return self._elements(node)
+            returned = self._method_result(source, node.func.attr)
+            return None if returned is None or _iterated(returned) is not None else returned
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             name = node.func.id
+            if name == "dict" and len(node.args) == 1 and not node.keywords:
+                source = self.guess(node.args[0])
+                return source if _base_name(source) == "dict" else None
             if name in ("int", "float", "str", "bool") or name in self.classes:
                 return _name(name)
             if name in self.returns:
@@ -884,6 +1024,10 @@ class _FieldTypes:
             if name in ("len", "ord"):
                 return _name("int")
             if name in ("list", "sorted", "set") and len(node.args) == 1:
+                elem = self._elements(node.args[0])
+                if elem is not None:
+                    base = "set" if name == "set" else "list"
+                    return ast.Subscript(_name(base), elem, ast.Load())
                 source = self.guess(node.args[0])
                 if isinstance(source, ast.Subscript) and isinstance(source.value, ast.Name):
                     base = "set" if name == "set" else "list"
@@ -893,6 +1037,28 @@ class _FieldTypes:
                     if ast.unparse(node.args[0].func) == "range":
                         return ast.Subscript(_name("list"), _name("int"), ast.Load())
         return None
+
+
+_STR_TO_STR = frozenset(
+    "upper lower strip lstrip rstrip title capitalize replace join swapcase casefold".split()
+)
+
+
+def _base_name(ann: ast.expr | None) -> str | None:
+    """`list` for the annotation `list[int]`, `str` for `str`."""
+    base = ann.value if isinstance(ann, ast.Subscript) else ann
+    return base.id if isinstance(base, ast.Name) else None
+
+
+def _iterated(ann: ast.expr | None) -> ast.expr | None:
+    """`T` for the annotation `Iterator[T]`."""
+    if isinstance(ann, ast.Subscript):
+        name = ann.value.attr if isinstance(ann.value, ast.Attribute) else _base_name(ann)
+        if name in ("Iterator", "Iterable"):
+            return ann.slice
+        if name == "Generator" and isinstance(ann.slice, ast.Tuple):
+            return ann.slice.elts[0]
+    return None
 
 
 def replace_class_constants(node: ast.stmt, classes: ClassRewriter) -> ast.stmt:

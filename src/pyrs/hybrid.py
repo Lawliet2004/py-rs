@@ -21,7 +21,8 @@ from typing import Any
 
 from pyrs.errors import PyrsBuildError, PyrsCompileError
 from pyrs.frontend.decorators import cache_of
-from pyrs.frontend.library import imported_names
+from pyrs.frontend.function_values import callable_aliases
+from pyrs.frontend.library import imported_names, is_template
 from pyrs.frontend.linker import Linker, Origin, first_line, origin_of
 from pyrs.frontend.names import (
     DEFINITIONS,
@@ -187,9 +188,14 @@ def _plan(
         if name not in rebound | patched and not is_exception(n, classes)
     }
     exceptions: list[ast.stmt] = []
+    aliases = callable_aliases(body)
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if isinstance(node, ast.FunctionDef) and node.type_params and node.name not in rebound:
+            if (
+                isinstance(node, ast.FunctionDef)
+                and is_template(node, aliases)
+                and node.name not in rebound
+            ):
                 shared.append(node)
             all_functions.append(node)
             continue
@@ -224,8 +230,8 @@ def _plan(
             reasons[fn.name] = "Async functions are not supported"
         elif "*" in times_bound:
             reasons[fn.name] = "A star import may redefine any name in this module"
-        elif fn.type_params:
-            reasons[fn.name] = "Generic: compiled into the functions that call it"
+        elif is_template(fn, aliases):
+            reasons[fn.name] = "Compiled into the functions that call it"
         elif fn.decorator_list and not _is_cached(fn, imported):
             reasons[fn.name] = "Decorated functions are left unchanged"
         elif fn.name in inspected:

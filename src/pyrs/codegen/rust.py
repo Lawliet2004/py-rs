@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from pyrs.codegen.builtins import _BuiltinsMixin
-from pyrs.codegen.classes import _ClassesMixin, _opaque_repr
+from pyrs.codegen.classes import GENERATOR_CLASS, _ClassesMixin, _opaque_repr
 from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
     ARRAY_HELPER_DEFS,
@@ -24,6 +24,7 @@ from pyrs.codegen.helpers import (
 from pyrs.codegen.methods import _MethodsMixin
 from pyrs.codegen.runtime_source import inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
+from pyrs.frontend.effects import field_effects, iteration_changes
 from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
     ArrayType,
@@ -64,7 +65,6 @@ from pyrs.ir import (
     contains_float,
     find_mutations,
     is_mutable,
-    iteration_changes,
     place_root,
     py_class_ident,
     walk,
@@ -112,11 +112,14 @@ class _RustEmitter(
         self._use_runtime_crate = use_runtime_crate
         self._source_locations = source_locations
         self._func_map: dict[str, FunctionIR] = {fn.name: fn for fn in module.functions}
+        self._effects = field_effects(module.functions, self._call_modes)
         self._exc_map = {e.name: e for e in module.exceptions}
         self._class_map: dict[str, ClassIR] = {c.name: c for c in module.classes}
         self._union_types: dict[str, UnionType] = {}
         self._expr_mutated: set[str] = set()
         self._cur_param_modes: dict[str, ParamMode] = {}
+        # An argument whose place is about to get a new value, and the variable it is part of.
+        self._given: tuple[Expr, str] | None = None
         self._loop_break_flag: str | None = None
         self._loop_label: str | None = None
         self._loop_depth: int = 0
@@ -237,7 +240,11 @@ class _RustEmitter(
         CPython evaluates the iterable once and keeps iterating over that same list object.
         """
         change = iteration_changes(
-            body, iterable, call_modes=self._call_modes, self_mut=self._is_self_mut
+            body,
+            iterable,
+            call_modes=self._call_modes,
+            self_mut=self._is_self_mut,
+            effects=self._effects,
         )
         if change.replaced:
             tmp = self._next_tmp("iter")
@@ -276,7 +283,10 @@ class _RustEmitter(
         if isinstance(expr, VarExpr):
             return self._emit_mut_ref_var(expr.name)
         if isinstance(expr, FieldAccessExpr) and not expr.is_property:
-            owner = self._emit_place_mut(expr.receiver, checked=checked)
+            if isinstance(expr.receiver, VarExpr):
+                owner = _rust_ident(expr.receiver.name)  # other fields can be borrowed as well
+            else:
+                owner = self._emit_place_mut(expr.receiver, checked=checked)
             deref = "*" if expr.is_boxed else ""
             return f"&mut {deref}({owner}).{_rust_ident(expr.field_name)}"
         if isinstance(expr, UnwrapOptExpr):
@@ -584,6 +594,8 @@ class _RustEmitter(
         const_lines = [self._emit_constant(c) for c in self.module.constants]
         exported = [cls for cls in self.module.classes if cls.exported]
         py_blocks = [self._emit_py_class(cls) for cls in exported]
+        if any(m.iterator for cls in exported for m in cls.methods):
+            py_blocks.insert(0, GENERATOR_CLASS)
         py_blocks += [self._emit_py_wrapper(f) for f in self.module.functions if not f.is_private]
         # Emitting bodies registers any union types they use.
         core_unions = [self._emit_core_union(u) for u in self._union_types.values()]
@@ -844,7 +856,6 @@ class _RustEmitter(
         self._cur_param_modes |= dict.fromkeys(fn.cursors, ParamMode.BORROW)
         self._clones = fn.clones
         self._cursors = fn.cursors
-        self._start_body(fn.body)
         param_parts: list[str] = []
         for p in fn.params:
             ident = _rust_ident(p.name)
@@ -939,6 +950,16 @@ class _RustEmitter(
             val_code = _strip_outer_parens(val_code)
         return [f"{pad}Ok({val_code})"]
 
+    def _emit_brief_ref(self, expr: Expr, *, checked: bool) -> str:
+        """A reference that is done with before anything else is evaluated."""
+        if self._can_borrow(expr, briefly=True) and not expr.ty.is_copy:
+            saved, self._expr_mutated = self._expr_mutated, set()
+            try:
+                return self._emit_ref_expr(expr, checked=checked)
+            finally:
+                self._expr_mutated = saved
+        return self._emit_ref_expr(expr, checked=checked)
+
     def _emit_ref_expr(self, expr: Expr, *, checked: bool) -> str:
         """Emit a borrowed reference (`&expr`) without unnecessary cloning for VarExpr."""
         if isinstance(expr, VarExpr):
@@ -984,15 +1005,28 @@ class _RustEmitter(
             return f"(if {test} {{ {body} }} else {{ {orelse} }})"
         return self._emit_expr(expr, checked=checked)
 
-    def _can_borrow(self, expr: Expr) -> bool:
-        """Whether an element can be borrowed in place instead of being cloned."""
+    def _can_borrow(self, expr: Expr, *, briefly: bool = False) -> bool:
+        """Whether an element can be borrowed in place instead of being cloned.
+
+        `briefly` says that nothing else is evaluated while the reference is in use.
+        """
         root = place_root(expr)
         node = expr
+        if briefly and root is not None and not self._calls_inside(expr):
+            return self._borrowable(expr)
         while isinstance(node, IndexExpr):
             node = node.value
         fixed = isinstance(node, ConstRefExpr) and node is not expr
         if not fixed and (root is None or root in self._expr_mutated):
             return False
+        return self._borrowable(expr)
+
+    @staticmethod
+    def _calls_inside(expr: Expr) -> bool:
+        return any(isinstance(n, (CallExpr, MethodCallExpr)) for n in walk(expr))
+
+    @staticmethod
+    def _borrowable(expr: Expr) -> bool:
         node = expr
         while not isinstance(node, (VarExpr, ConstRefExpr)):
             if isinstance(node, IndexExpr):
@@ -1036,10 +1070,10 @@ class _RustEmitter(
         idx = self._emit_expr(expr.index, checked=checked)
         return self._prop(f"{self._use_helper('py_list_get_ref')}({owner}, {idx})")
 
-    def _start_body(self, body: tuple[Stmt, ...]) -> None:
-        """Find variables that change in the middle of an expression, which rules out borrowing."""
+    def _changed_inside(self, body: object) -> set[str]:
+        """Variables that change in the middle of an expression, which rules out borrowing."""
         whole = {id(n.value) for n in walk(body) if isinstance(n, ExprStmt)}
-        self._expr_mutated = {
+        return {
             m.root
             for m in find_mutations(body, call_modes=self._call_modes, self_mut=self._is_self_mut)
             if isinstance(m.node, (MethodCallExpr, CallExpr))

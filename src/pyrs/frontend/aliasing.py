@@ -8,11 +8,14 @@ compile error, so that compiled code never silently disagrees with CPython.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pyrs.errors import PyrsCompileError
+from pyrs.frontend.effects import Effects, are_apart, iteration_changes
 from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.updating import updated_argument
 from pyrs.ir import (
     ArrayType,
     AssignStmt,
@@ -39,6 +42,7 @@ from pyrs.ir import (
     ForRangeStmt,
     ForZipStmt,
     FunctionIR,
+    GenReduceExpr,
     IfExpExpr,
     IfStmt,
     IndexAssignStmt,
@@ -49,11 +53,13 @@ from pyrs.ir import (
     ListType,
     MethodCallExpr,
     ModuleIR,
+    NoneExpr,
     OptionalType,
     ParamMode,
     PlaceAssignStmt,
     PyrsType,
     RaiseStmt,
+    ReplaceStmt,
     ReturnStmt,
     SetCompExpr,
     SetLitExpr,
@@ -75,7 +81,6 @@ from pyrs.ir import (
     element_types,
     find_mutations,
     is_mutable,
-    iteration_changes,
     place_root,
     walk,
 )
@@ -226,6 +231,12 @@ class _Change:
 _RETURNED = "(returned)"
 
 
+def _readable(text: str) -> str:
+    """Names of generated functions and variables, as the source shows them."""
+    text = re.sub(r"\b_generic_(\w+)\(\)", r"\1()", text)
+    return re.sub(r"'__pyrs_\w+'", "a value kept from a generator", text)
+
+
 class _Checker:
     def __init__(
         self,
@@ -240,7 +251,9 @@ class _Checker:
         in_place: frozenset[str] = frozenset(),
         fields: dict[str, tuple[PyrsType, ...]] | None = None,
         doubled_classes: frozenset[str] = frozenset(),
+        effects: Effects | None = None,
     ) -> None:
+        self.effects_of = effects or {}
         self.fields = fields or {}
         self.doubled_classes = doubled_classes
         self.state = _State()
@@ -347,6 +360,7 @@ class _Checker:
             (n.lineno for n in walk(node) if isinstance(n, VarExpr) and n.lineno is not None),
             None,
         )
+        message, hint = _readable(message), _readable(hint)
         lines = self.parsed.source.splitlines()
         return PyrsCompileError(
             message,
@@ -369,7 +383,8 @@ class _Checker:
         if isinstance(expr, (IndexExpr, FieldAccessExpr)):
             owner = expr.value if isinstance(expr, IndexExpr) else expr.receiver
             if isinstance(expr, FieldAccessExpr) and expr.is_property:
-                return self.call(self.method_key(expr.receiver, expr.field_name), (owner,), scope)
+                key = self.method_key(expr.receiver, expr.field_name)
+                return self.call(key, (owner,), expr.ty, scope)
             found, _ = self.sources(owner, scope)
             return found, bool(found)
         if isinstance(expr, (SomeExpr, UnwrapOptExpr, UnionWrapExpr, UnionUnwrapExpr)):
@@ -387,6 +402,12 @@ class _Checker:
         if isinstance(expr, (ListCompExpr, SetCompExpr)):
             inner = scope | {expr.target: self.contents(expr.iterable, scope)}
             return self.sources(expr.elt, inner)[0], False
+        if isinstance(expr, GenReduceExpr):
+            inner = scope | {expr.target: self.contents(expr.iterable, scope)}
+            found = self.sources(expr.elt, inner)[0]
+            if expr.default is not None:
+                found |= self.sources(expr.default, scope)[0]
+            return found, bool(found)
         if isinstance(expr, DictCompExpr):
             held = self.contents(expr.iterable, scope)
             inner = scope | {expr.key_target: held}
@@ -396,7 +417,7 @@ class _Checker:
         if isinstance(expr, MethodCallExpr):
             if isinstance(expr.receiver.ty, ClassType):
                 key = self.method_key(expr.receiver, expr.method)
-                return self.call(key, (expr.receiver, *expr.args), scope)
+                return self.call(key, (expr.receiver, *expr.args), expr.ty, scope)
             found = self.contents(expr.receiver, scope)
             for a in expr.args:
                 found |= self.sources(a, scope)[0]
@@ -412,10 +433,10 @@ class _Checker:
                 return (found - {root}) | others, kept
             return found, expr.method in ("get", "setdefault") and bool(found)
         if isinstance(expr, StaticMethodCallExpr):
-            return self.call(f"{expr.class_name}.{expr.method}", expr.args, scope)
+            return self.call(f"{expr.class_name}.{expr.method}", expr.args, expr.ty, scope)
         if isinstance(expr, CallExpr):
             if not expr.is_builtin:
-                return self.call(expr.func_name, expr.args, scope)
+                return self.call(expr.func_name, expr.args, expr.ty, scope)
             if expr.func_name in ("__or", "__and"):
                 found = set().union(*(self.sources(a, scope)[0] for a in expr.args))
                 return found, True
@@ -474,6 +495,11 @@ class _Checker:
             return self.whole(expr.left, scope, spread=True) | self.whole(
                 expr.right, scope, spread=True
             )
+        if isinstance(expr, GenReduceExpr):
+            inside = self.whole(expr.iterable, scope, spread=True)
+            if expr.default is not None:
+                inside |= self.whole(expr.default, scope, spread=spread)
+            return inside | self.whole(expr.elt, scope | {expr.target}, spread=spread)
         if isinstance(expr, (ListCompExpr, SetCompExpr)):
             inside = self.whole(expr.iterable, scope, spread=True)
             return inside | self.whole(expr.elt, scope | {expr.target})
@@ -539,6 +565,8 @@ class _Checker:
             return False
         if isinstance(expr, VarExpr):
             return expr.name in self.state.doubled
+        if isinstance(expr, GenReduceExpr):
+            return self.doubles(expr.iterable, scope) or self.doubles(expr.elt, scope)
         if isinstance(expr, (ListCompExpr, SetCompExpr, DictCompExpr)):
             elt = expr.val_expr if isinstance(expr, DictCompExpr) else expr.elt
             names = set(scope)
@@ -576,13 +604,18 @@ class _Checker:
         return f"{receiver.ty.name}.{method}"
 
     def call(
-        self, key: str, args: tuple[Expr, ...], scope: dict[str, set[str]]
+        self,
+        key: str,
+        args: tuple[Expr, ...],
+        ty: PyrsType,
+        scope: dict[str, set[str]],
     ) -> tuple[set[str], bool]:
         found: set[str] = set()
         for i in self.summaries.get(key, _Summary()).result:
             if i < len(args):
                 found |= self.sources(args[i], scope)[0]
-        return found, bool(found)
+        # A constructor's result holds its arguments, but cannot be a part of them.
+        return found, any(self.can_contain(self.type_of(n), ty) for n in found)
 
     # --- statements ---
 
@@ -654,6 +687,17 @@ class _Checker:
                 state.link(name, found - {root, name})
             state.hold(root, whole)
 
+    def replace(self, target: str, value: Expr, state: _State) -> None:
+        """`value` takes the place that `target` came from."""
+        self.state = state
+        found = self.sources(value, {})[0] - {target}
+        found -= state.holders(target)
+        for name in {target} | state.holders(target):
+            state.link(name, found - {name})
+        state.hold(target, self.whole(value, frozenset()) - {target})
+        if self.doubles(value):
+            self.mark_doubled(target, state)
+
     def mark_doubled(self, root: str, state: _State) -> None:
         for name in {root} | state.holders(root):
             state.doubled.add(name)
@@ -688,7 +732,7 @@ class _Checker:
                 place = n.place
                 ty = (place.value if isinstance(place, IndexExpr) else place.receiver).ty
             elif not isinstance(n, IndexFieldAssignStmt):
-                ty = self.types.get(m.root)
+                ty = n.target_ty if isinstance(n, ReplaceStmt) else self.types.get(m.root)
             yield _Change(m.root, ty, m.deep, n)
         for n in walk(node):
             target = self.callee(n)
@@ -718,6 +762,9 @@ class _Checker:
             if ty is not None and ty not in self.reachable(other.ty):
                 continue
             a, b = self.sources(args[i], {})[0], self.sources(other, {})[0]
+            if isinstance(node, CallExpr) and are_apart(node, i, j, self.effects_of):
+                if not a & self.state.doubled:
+                    continue
             linked = any(frozenset((x, y)) in self.state.edges for x in a for y in b)
             if linked or self.overlap(args[i], other):
                 raise self.fail(
@@ -756,8 +803,9 @@ class _Checker:
             visible = False
         if visible:
             self.changed |= {_ParamChange(self.index[o], c.ty, c.deep) for o in owners}
+        deep = c.deep or name in state.elements  # it is itself part of something else
         for other in state.neighbours(name) | state.holders(name):
-            if (other, name) not in state.holds and not (c.deep and self.affects(c, other)):
+            if (other, name) not in state.holds and not (deep and self.affects(c, other)):
                 continue
             if other.endswith(" (caller)"):
                 owner = other.removesuffix(" (caller)")
@@ -848,8 +896,25 @@ class _Checker:
             self.loops[-1].continues.append(state)
             return None
 
+        given = None
+        if isinstance(stmt, (FieldAssignStmt, PlaceAssignStmt)):
+            given = updated_argument(stmt)
+        root = place_root(given[0].args[given[1]]) if given is not None else None
+        outdated = root in state.stale
         self.effects(stmt, state)
-        if isinstance(stmt, AssignStmt):
+        for seen in self.observers:
+            seen.merge(state)  # a call may fail after it has changed something
+        if given is not None and root is not None:
+            # The call got this part of `root` and returns what takes its place.
+            if not outdated:
+                state.stale.pop(root, None)
+            call, index = given
+            rest = tuple(
+                NoneExpr(ty=OptionalType(a.ty)) if i == index else a
+                for i, a in enumerate(call.args)
+            )
+            self.store(root, replace(call, args=rest), state)
+        elif isinstance(stmt, AssignStmt):
             self.bind(stmt.target, stmt.target_ty, stmt.value, state)
         elif isinstance(stmt, TupleUnpackStmt):
             parts = getattr(stmt.value, "elements", None)
@@ -865,6 +930,8 @@ class _Checker:
                 self.types[t] = ty
         elif isinstance(stmt, (IndexAssignStmt, FieldAssignStmt, IndexFieldAssignStmt)):
             self.store(stmt.target, stmt.value, state)
+        elif isinstance(stmt, ReplaceStmt):
+            self.replace(stmt.target, stmt.value, state)
         elif isinstance(stmt, PlaceAssignStmt):
             root = place_root(stmt.place)
             if root is not None:
@@ -974,6 +1041,54 @@ class _Checker:
                 out.merge(s)
         return out
 
+    def check_iterated_field(self, stmt: _LoopStmt, source: Expr, key: str) -> None:
+        """The same for a dict or set in a field, where only assigning to current keys is fine."""
+
+        def sets_key(s: object) -> bool:
+            return (
+                isinstance(s, PlaceAssignStmt)
+                and isinstance(s.place, IndexExpr)
+                and s.place.value == source
+                and isinstance(s.place.index, VarExpr)
+                and s.place.index.name == key
+            )
+
+        def scan(body: tuple[Stmt, ...], leaves: bool) -> None:
+            exits = leaves or (
+                bool(body) and isinstance(body[-1], (BreakStmt, ReturnStmt, RaiseStmt))
+            )
+            for s in body:
+                nested = [b for b in _nested_bodies(s) if b]
+                for b in nested:
+                    scan(b, exits and not isinstance(s, _LOOPS))
+                checked: object = s
+                if nested:
+                    checked = tuple(getattr(s, a, None) for a in ("test", "iterable", "dict_expr"))
+                if exits or sets_key(s):
+                    continue
+                nodes = [
+                    m.node
+                    for m in find_mutations(
+                        checked, call_modes=self.call_modes, self_mut=self.self_mut
+                    )
+                    if not all(_inside_element(p, source) for p in _changed_places(m.node))
+                ]
+                change = iteration_changes(
+                    tuple(nodes),
+                    source,
+                    call_modes=self.call_modes,
+                    self_mut=self.self_mut,
+                    effects=self.effects_of,
+                )
+                if change.in_place:
+                    raise self.fail(
+                        s,
+                        "The dict or set may change size while it is being iterated",
+                        "Iterate over a copy: list(...)",
+                    )
+
+        scan(stmt.body, False)
+
     def check_iterated(self, stmt: _LoopStmt) -> None:
         """CPython raises when a dict or set changes size while it is being iterated."""
         for it in (
@@ -981,7 +1096,11 @@ class _Checker:
             *([stmt.iterable] if isinstance(stmt, (ForEachStmt, ForEnumerateStmt)) else []),
         ):
             change = iteration_changes(
-                stmt.body, it, call_modes=self.call_modes, self_mut=self.self_mut
+                stmt.body,
+                it,
+                call_modes=self.call_modes,
+                self_mut=self.self_mut,
+                effects=self.effects_of,
             )
             if change.replaced and change.in_place and isinstance(it.ty, ListType):
                 raise self.fail(
@@ -999,9 +1118,10 @@ class _Checker:
             source = source.receiver
         if isinstance(source, CallExpr) and source.func_name == "__deque_list":
             source = source.args[0]
-        if not isinstance(source, VarExpr) or not isinstance(
-            source.ty, (DictType, SetType, DequeType)
-        ):
+        if not isinstance(source.ty, (DictType, SetType, DequeType)):
+            return
+        if not isinstance(source, VarExpr):
+            self.check_iterated_field(stmt, source, key)
             return
 
         def scan(body: tuple[Stmt, ...], leaves: bool) -> None:
@@ -1009,16 +1129,7 @@ class _Checker:
                 bool(body) and isinstance(body[-1], (BreakStmt, ReturnStmt, RaiseStmt))
             )
             for s in body:
-                nested = [
-                    b
-                    for b in (
-                        getattr(s, "body", ()),
-                        getattr(s, "orelse", ()),
-                        getattr(s, "finalbody", ()),
-                        *(h.body for h in getattr(s, "handlers", ())),
-                    )
-                    if b
-                ]
+                nested = [b for b in _nested_bodies(s) if b]
                 for b in nested:
                     scan(b, exits and not isinstance(s, _LOOPS))
                 if nested or exits:
@@ -1043,6 +1154,40 @@ class _Checker:
         scan(stmt.body, False)
 
 
+def _nested_bodies(s: Stmt) -> tuple[tuple[Stmt, ...], ...]:
+    return (
+        getattr(s, "body", ()),
+        getattr(s, "orelse", ()),
+        getattr(s, "finalbody", ()),
+        *(h.body for h in getattr(s, "handlers", ())),
+    )
+
+
+def _changed_places(node: object) -> list[Expr | None]:
+    """The containers that a statement or call changes, None if unknown."""
+    if isinstance(node, PlaceAssignStmt):
+        place = node.place
+        return [place.value if isinstance(place, IndexExpr) else place.receiver]
+    if isinstance(node, MethodCallExpr):
+        return [node.receiver]
+    return [None]
+
+
+def _inside_element(place: Expr | None, source: Expr) -> bool:
+    """Whether `place` is an element of the container `source`, or a part of one."""
+    while place is not None:
+        if isinstance(place, IndexExpr) and place.value == source:
+            return True
+        place = getattr(place, "receiver", None) or getattr(place, "value", None)
+    return False
+
+
+def _is_helper(fn: FunctionIR) -> bool:
+    """A method that is private by name; Python code cannot call it if that would be wrong."""
+    name = (fn.method or "").rpartition(".")[2]
+    return name.startswith("_") and not name.endswith("__")
+
+
 def check_aliasing(
     module: ModuleIR,
     parsed: ParsedSource,
@@ -1050,6 +1195,7 @@ def check_aliasing(
     call_modes: Callable[[CallExpr], tuple[ParamMode, ...]],
     self_mut: Callable[[str, str], bool],
     in_place: set[tuple[str, str]],
+    effects: Effects,
 ) -> set[tuple[str, str]]:
     """Raise a compile error for code whose meaning depends on shared mutable objects.
 
@@ -1077,13 +1223,14 @@ def check_aliasing(
                 parsed,
                 params[key],
                 fn.body,
-                is_public=not fn.is_private or fn.from_python,
+                is_public=not fn.is_private or (fn.from_python and not _is_helper(fn)),
                 summaries=summaries,
                 call_modes=call_modes,
                 self_mut=self_mut,
                 in_place=frozenset(p for f, p in in_place if f == key),
                 fields=fields,
                 doubled_classes=doubled,
+                effects=effects,
             ).run()
             for key, fn in units
         }

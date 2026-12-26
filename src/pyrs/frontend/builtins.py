@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.generators import UsesGenerator
 from pyrs.frontend.types import (
     FORBIDDEN_CALLS,
     INT_ONLY_MATH,
@@ -32,11 +33,13 @@ from pyrs.ir import (
     ListType,
     MathCallExpr,
     MethodCallExpr,
+    NoneExpr,
     OptionalType,
     PyrsType,
     SetLitExpr,
     SetType,
     SliceExpr,
+    SomeExpr,
     SortedCallExpr,
     StaticMethodCallExpr,
     TupleType,
@@ -44,6 +47,7 @@ from pyrs.ir import (
     UnionType,
     UnwrapOptExpr,
     is_orderable,
+    walk,
 )
 
 _CONTAINERS: dict[str, type] = {
@@ -52,6 +56,12 @@ _CONTAINERS: dict[str, type] = {
     "set": SetType,
     "tuple": TupleType,
 }
+
+
+# Builtins that go through the values of their arguments.
+_TAKES_VALUES = frozenset(
+    "sum min max sorted list tuple set frozenset any all enumerate zip map filter reversed".split()
+)
 
 
 class _BuiltinsMixin:
@@ -306,8 +316,8 @@ class _BuiltinsMixin:
 
         # Generator-expression reductions: any(...), all(...), sum(...)
         if (
-            name in ("any", "all", "sum")
-            and len(node.args) == 1
+            name in ("any", "all", "sum", "next")
+            and len(node.args) in ((1, 2) if name == "next" else (1,))
             and isinstance(node.args[0], ast.GeneratorExp)
         ):
             ge = node.args[0]
@@ -332,6 +342,9 @@ class _BuiltinsMixin:
                 if name in ("any", "all"):
                     elt_ir = self._lower_bool_condition(ge.elt, g_init)
                     out_ty: PyrsType = Type.BOOL
+                elif name == "next":
+                    elt_ir = self._lower_expr(ge.elt, g_init)
+                    out_ty = elt_ir.ty
                 else:
                     elt_ir = self._as_int(self._lower_expr(ge.elt, g_init))
                     if not elt_ir.ty.is_numeric:
@@ -346,7 +359,24 @@ class _BuiltinsMixin:
                     self.var_types[target] = prev_ty
                 if prev_narrowed is not None:
                     self.narrowed[target] = prev_narrowed
+            default: Expr | None = None
+            if len(node.args) == 2:
+                raw = node.args[1]
+                if isinstance(raw, ast.Constant) and raw.value is None:
+                    if not isinstance(out_ty, OptionalType):
+                        elt_ir = SomeExpr(value=elt_ir, ty=OptionalType(out_ty))
+                    out_ty = elt_ir.ty
+                    default = NoneExpr(ty=out_ty)
+                else:
+                    default = self._lower_expr(raw, cur_init, expected_ty=out_ty)
+                    if isinstance(default.ty, OptionalType) and default.ty.inner == out_ty:
+                        elt_ir = SomeExpr(value=elt_ir, ty=default.ty)
+                        out_ty = default.ty
+                    default = self._coerce_assign(default, out_ty, raw)
+                    if any(isinstance(n, (CallExpr, MethodCallExpr)) for n in walk(default)):
+                        raise self._err(raw, "Store the default of next() in a variable first")
             return GenReduceExpr(
+                default=default,
                 func=name,
                 target=target,
                 target_ty=elem_ty,
@@ -387,6 +417,11 @@ class _BuiltinsMixin:
             return self._lower_sibling_call(self.module_sigs[name], node, cur_init)
 
         args = tuple(self._lower_expr(a, cur_init) for a in node.args)
+        if name in _TAKES_VALUES:
+            for a, arg in zip(node.args, args, strict=True):
+                function = self._generator_method(arg.ty, "__iter__")
+                if function is not None:
+                    raise UsesGenerator(a, function)
         if name not in ("len", "bool", "str", "repr", "isinstance"):
             args = tuple(map(self._as_list, args))
 

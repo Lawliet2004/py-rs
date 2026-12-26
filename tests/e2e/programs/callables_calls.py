@@ -1,0 +1,17 @@
+CALLS = [
+    ("basics", ([1, 2, 3], 5)),
+    ("folding", ([3, 1, 2],)),
+    ("reducing", ([4, 6, 8], ["a", "ccc", "bb"])),
+    ("reducing", ([], [])),
+    ("reducing", ([1], [])),
+    ("transforming", ([1.0, 2.25, 9.0],)),
+    ("transforming", ([-1.0],)),
+    ("words", (["ab", "xyz"],)),
+    ("repeated", (3, 2)),
+    ("area", (50,)),
+    ("collecting", ([1, 2, 1],)),
+    ("choose", (0, 1.5, 2.5)),
+    ("choose", (1, 1.5, 2.5)),
+    ("choose", (2, 1.5, 2.5)),
+    ("failing", ([1, 2, 0],)),
+]

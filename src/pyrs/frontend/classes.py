@@ -23,7 +23,7 @@ from pyrs.ir import (
 )
 
 ALLOWED_DUNDERS = frozenset(
-    "__eq__ __lt__ __le__ __gt__ __ge__ __repr__ __str__ __len__ __bool__ __contains__ "
+    "__next__ __eq__ __lt__ __le__ __gt__ __ge__ __repr__ __str__ __len__ __bool__ __contains__ "
     "__getitem__ __setitem__ __add__ __radd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ "
     "__floordiv__ __mod__ __and__ __or__ __xor__ __neg__ __hash__ __call__ __post_init__ "
     "__rtruediv__ __rfloordiv__ __rmod__ __rand__ __ror__ __rxor__ __pow__ __rpow__ __matmul__ "

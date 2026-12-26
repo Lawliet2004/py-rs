@@ -17,6 +17,7 @@ from pyrs.frontend.library import (
 from pyrs.frontend.scopes import free_names, nested_functions
 from pyrs.frontend.types import FuncSig, _make_compile_error
 from pyrs.ir import (
+    CallableType,
     CallExpr,
     ConstExpr,
     DequeType,
@@ -38,7 +39,7 @@ class Nested:
     """A function defined inside another one."""
 
     node: ast.FunctionDef
-    sig: FuncSig  # as written, without captured variables
+    sig: FuncSig | None  # as written, without captured variables; None for a lambda
     owner: str
     captured: tuple[str, ...]
     calls: frozenset[str]  # sibling nested functions it refers to
@@ -91,7 +92,10 @@ class _CallsMixin:
             raise self._err(node, f"'{node.name}' is defined more than once in this function")
         if node.decorator_list:
             raise self._err(node, "Decorated nested functions are not supported")
-        sig = self.extract_signature(node, parsed=self.parsed)
+        untyped = getattr(node, "pyrs_untyped", False)
+        sig = None
+        if not untyped:
+            sig = self.extract_signature(node, parsed=self.parsed, type_env=self.type_env)
         siblings = nested_functions(self.func).keys()
         self.nested[node.name] = Nested(
             node=node,
@@ -102,9 +106,11 @@ class _CallsMixin:
         )
         self.defined.add(node.name)
 
-    def _lower_nested_call(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
-        fn = self.nested[name]
-        todo, seen = [name], set()
+    def _captured_types(
+        self, fn: Nested, name: str, node: ast.AST, cur_init: set[str]
+    ) -> tuple[tuple[str, PyrsType], ...]:
+        """Variables of this function that `fn` uses, which must have values by now."""
+        todo, seen = sorted(fn.calls), {name}
         while todo:
             cur = todo.pop()
             if cur in seen:
@@ -115,12 +121,25 @@ class _CallsMixin:
                 raise self._err(node, f"Function '{cur}' is used before it is defined")
             todo += known.calls
         captured: list[tuple[str, PyrsType]] = []
+        needed: list[str] = []
         for var in fn.captured:
+            value = self.func_values.get(var)
+            needed += [var] if value is None else [n for n, _ in value.captured]
+        for var in dict.fromkeys(needed):
             if var not in cur_init or var not in self.var_types:
                 raise self._err(
                     node, f"'{name}' uses '{var}', which may not have a value at this call"
                 )
             captured.append((var, self.var_types[var]))
+        return tuple(captured)
+
+    def _lifted_nested(
+        self, name: str, node: ast.AST, cur_init: set[str]
+    ) -> tuple[str, tuple[tuple[str, PyrsType], ...]]:
+        """The compiled version of a nested function for the current types of its variables."""
+        fn = self.nested[name]
+        assert fn.sig is not None
+        captured = self._captured_types(fn, name, node, cur_init)
         types = tuple(ty for _, ty in captured)
         key = (fn.owner, name, types)
         lifted = self.instances.names.get(key)
@@ -133,7 +152,21 @@ class _CallsMixin:
                 defaults=fn.sig.defaults,
                 kinds=fn.sig.kinds,
             )
-            self._instantiate(key, fn.node, sig, captured_names=frozenset(fn.captured))
+            self._instantiate(
+                key,
+                fn.node,
+                sig,
+                captured_names=frozenset(n for n, _ in captured),
+                func_values=self.func_values,
+                type_env=self.type_env,
+            )
+        return lifted, captured
+
+    def _lower_nested_call(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        fn = self.nested[name]
+        if fn.sig is None:
+            return self._call_untyped(name, node, cur_init)
+        lifted, captured = self._lifted_nested(name, node, cur_init)
         call = self._lower_sibling_call(replace(fn.sig, name=name), node, cur_init)
         extra = tuple(VarExpr(var, ty, lineno=node.lineno) for var, ty in captured)
         return CallExpr(lifted, (*extra, *call.args), call.ty, is_builtin=False)
@@ -159,6 +192,7 @@ class _CallsMixin:
     def _lower_generic_call(self, fn: Generic, node: ast.Call, cur_init: set[str]) -> Expr:
         params = fn.type_params
         env_vars: dict[str, Any] = {p: TypeVarType(p) for p in params}
+        env_vars["Callable"] = Type.VOID  # allows such parameters
         pattern = self.extract_signature(fn.node, parsed=fn.parsed, type_env=env_vars)
         where = f"{fn.module}.{fn.node.name}" if fn.module else fn.node.name
         if any(isinstance(a, ast.Starred) for a in node.args) or any(
@@ -166,7 +200,7 @@ class _CallsMixin:
         ):
             raise self._err(node, "Argument unpacking (*args) is not supported")
         positional = [p for p, _ in pattern.params if pattern.kinds.get(p) != "kwonly"]
-        if fn.module in ("collections", "itertools"):
+        if fn.module in ("collections", "itertools", "functools"):
             types_of = dict(pattern.params)
             args = [
                 self._listed(a, cur_init) if isinstance(types_of[p], ListType) else a
@@ -178,8 +212,9 @@ class _CallsMixin:
         given.update({k.arg: k.value for k in node.keywords if k.arg})
         env: dict[str, PyrsType] = {}
         for p, ty in pattern.params:
-            if p in given and params:
+            if p in given and params and not isinstance(ty, CallableType):
                 unify(ty, self._lower_expr(given[p], cur_init).ty, env)
+        functions = self._bind_callables(fn, pattern, node, given, env, cur_init)
         missing = [p for p in params if p not in env or has_unknown(env[p])]
         if missing:
             raise self._err(
@@ -188,11 +223,30 @@ class _CallsMixin:
                 hint="Annotate the variable passed to it, e.g. 'heap: list[int] = []'",
             )
         types = tuple(env[p] for p in params)
-        key = (f"{fn.module}:generic", fn.node.name, types)
+        # Numbered rather than named, so that a recursive call finds the copy it is in.
+        used = tuple(
+            (f.target, tuple(ty for _, ty in f.captured), f.result) for f in functions.values()
+        )
+        key = (f"{fn.module}:generic", fn.node.name, (*types, *used))
+        extra = [
+            (f"{p}__{i}", VarExpr(var, ty, lineno=node.lineno))
+            for p, f in functions.items()
+            for i, (var, ty) in enumerate(f.captured)
+        ]
         name = self.instances.names.get(key)
         if name is None:
             name = self.instances.reserve(f"_{fn.module or 'generic'}_{fn.node.name.lstrip('_')}")
-            sig = self.extract_signature(fn.node, parsed=fn.parsed, type_env=env)
+            sig = self.extract_signature(
+                fn.node, parsed=fn.parsed, type_env={**env, "Callable": Type.VOID}
+            )
+            own = tuple(p for p in sig.params if p[0] not in functions)
+            sig = replace(sig, params=(*((n, v.ty) for n, v in extra), *own))
+            inside = {
+                p: replace(
+                    f, captured=tuple((f"{p}__{i}", ty) for i, (_, ty) in enumerate(f.captured))
+                )
+                for p, f in functions.items()
+            }
             try:
                 self._instantiate(
                     key,
@@ -200,16 +254,22 @@ class _CallsMixin:
                     replace(sig, name=name),
                     parsed=fn.parsed,
                     type_env=env,
+                    func_values=inside,
                     library=load_library(fn.module) if fn.module else None,
                 )
             except PyrsCompileError as exc:
                 shown = ", ".join(str(t) for t in types)
-                raise self._err(
-                    node, f"{where}() does not support '{shown}' here: {exc.message}"
-                ) from exc
+                what = f"does not support '{shown}' here" if types else "cannot be compiled here"
+                raise self._err(node, f"{where}() {what}: {exc.message}") from exc
         sig = self.instances.sigs[name]
+        if functions:
+            sig = replace(sig, params=sig.params[len(extra) :])
+            args = [a for p, a in zip(positional, node.args, strict=False) if p not in functions]
+            args += node.args[len(positional) :]
+            keywords = [k for k in node.keywords if k.arg not in functions]
+            node = ast.copy_location(ast.Call(node.func, args, keywords), node)
         call = self._lower_sibling_call(replace(sig, name=where), node, cur_init)
-        return replace(call, func_name=name)
+        return replace(call, func_name=name, args=(*(v for _, v in extra), *call.args))
 
     def _listed(self, node: ast.expr, cur_init: set[str]) -> ast.expr:
         """`node`, or `list(node)` for the strings, sets, ranges and other iterables."""
@@ -325,6 +385,9 @@ class _CallsMixin:
         """Lower calls the builtin tables do not cover; None when `node` is an ordinary call."""
         func = node.func
         if isinstance(func, ast.Name) and func.id not in self.var_types:
+            if func.id in self.func_values:
+                value = self.func_values[func.id]
+                return self._call_function_value(value, func.id, node, cur_init)
             if func.id in self.nested:
                 return self._lower_nested_call(func.id, node, cur_init)
             if func.id in self.generics:
@@ -345,6 +408,9 @@ class _CallsMixin:
             return self._lower_generic_call(load_library(module)[name], node, cur_init)
         if (module, name) == ("collections", "deque"):
             return self._lower_deque(node, cur_init, expected_ty)
+        if (module, name) == ("functools", "reduce") and len(node.args) == 2:
+            name = f"_{name}"
+            return self._lower_generic_call(load_library(module)[name], node, cur_init)
         fn = load_library(module).get(name)
         if fn is not None and not name.startswith("_"):
             return self._lower_generic_call(fn, node, cur_init)

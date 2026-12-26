@@ -23,7 +23,15 @@ from pyrs.frontend.constants import infer_type, is_immutable, literal, unsafe_us
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.desugar import desugar_function
 from pyrs.frontend.exprs import _ExprsMixin
-from pyrs.frontend.library import Generic, exported_names, imported_names, library_modules
+from pyrs.frontend.function_values import FuncValue, _FunctionValuesMixin
+from pyrs.frontend.generators import Generators, UsesGenerator
+from pyrs.frontend.library import (
+    Generic,
+    exported_names,
+    imported_names,
+    is_template,
+    library_modules,
+)
 from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
@@ -86,6 +94,7 @@ class _FunctionLowerer(
     _MoreMethodsMixin,
     _ObjectsMixin,
     _CallsMixin,
+    _FunctionValuesMixin,
 ):
     """Type-checks and lowers a single Python function into FunctionIR."""
 
@@ -114,6 +123,8 @@ class _FunctionLowerer(
         lower_other: Callable[..., FunctionIR] | None = None,
         extract_signature: Callable[..., FuncSig] | None = None,
         attribute_writes: dict[str, frozenset[str]] | None = None,
+        func_values: dict[str, FuncValue] | None = None,
+        generators: Generators | None = None,
     ) -> None:
         self.func = func
         self.attribute_writes = attribute_writes or {}
@@ -139,6 +150,9 @@ class _FunctionLowerer(
         self.library_modules = library_modules or {}
         self.nested: dict[str, Nested] = dict(nested or {})
         self.captured_names = captured_names
+        self.func_values = func_values or {}
+        self.generators = generators
+        self.type_env = type_env
         self.captures = captures(func, captured_names)
         self.defined: set[str] = set()  # functions nested here whose `def` has been executed
         self.lower_other = partial(lower_other, nested=self.nested) if lower_other else None
@@ -321,6 +335,13 @@ def _lower_function(func: ast.FunctionDef, sig: FuncSig, **options: Any) -> _Low
         )
         try:
             return _LoweredFunction(lowerer.lower(), lowerer)
+        except UsesGenerator as found:
+            owner: Generators | None = options["generators"]
+            assert owner is not None
+            func = owner.resolve(func, found)
+            for name, node in owner.definitions.items():
+                options["generics"].setdefault(name, Generic(node, source_of(node, parsed), ""))
+            core = desugar_function(func, parsed, not_lists=not_lists)
         except NotAList as found:
             not_lists |= {found.place}
             core = desugar_function(func, parsed, not_lists=not_lists)
@@ -692,7 +713,7 @@ def lower_module(
     prepared = prepare(_hoist_imports(parsed.module.body), fail)
     for node in map(_implicit_final(parsed.module), prepared.body):
         if isinstance(node, ast.FunctionDef):
-            if node.type_params:
+            if is_template(node):
                 if cache_of(node, imported, fail) is not None:
                     raise fail(node, "Generic functions cannot be cached", None)
                 generics[node.name] = Generic(node, source_of(node, parsed), "")
@@ -1023,6 +1044,8 @@ def lower_module(
             frozen=frozen,
             order=order,
             init=getattr(cls_node, "pyrs_init", None),
+            generators=getattr(cls_node, "pyrs_generators", {}),
+            members=len({m[0] for m in getattr(cls_node, "pyrs_members", {}).values()}),
             identity=not flags["eq"] and "__eq__" not in methods_map,
             shows_fields=flags["repr"],
         )
@@ -1099,6 +1122,7 @@ def lower_module(
         lower_other=lower_other,
         extract_signature=extract,
         attribute_writes=_attribute_writes(func_nodes, cls_method_nodes),
+        generators=prepared.generators,
     )
 
     # Pass 3: lower dataclass methods
@@ -1141,6 +1165,7 @@ def lower_module(
                     body=fn_ir.body,
                     kind=msig.kind,
                     self_mut=actual_self_mut,
+                    iterator=getattr(m_node, "pyrs_iterator", ""),
                     checked_overflow=checked_overflow,
                 )
             )
@@ -1159,6 +1184,7 @@ def lower_module(
                 like_tuple=getattr(cls_node, "pyrs_like_tuple", False),
                 identity=cmeta.identity,
                 shows_fields=cmeta.shows_fields,
+                own_iterator=getattr(cls_node, "pyrs_own_iterator", False),
             )
         )
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 import copy
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 FunctionNode = ast.FunctionDef
 
@@ -195,3 +195,42 @@ def box_nonlocals(func: FunctionNode) -> FunctionNode | str:
         return sorted(pending)[0]
     func.body = out
     return ast.fix_missing_locations(func)
+
+
+def target_names(target: ast.AST) -> list[str]:
+    return [n.id for n in ast.walk(target) if isinstance(n, ast.Name)]
+
+
+class Substitute(ast.NodeTransformer):
+    """Replace loads of names by expressions, respecting comprehension and lambda scopes."""
+
+    def __init__(self, mapping: dict[str, ast.expr]) -> None:
+        self.mapping = mapping
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        if isinstance(node.ctx, ast.Load) and node.id in self.mapping:
+            return ast.copy_location(copy.deepcopy(self.mapping[node.id]), node)
+        return node
+
+    def _without(self, names: Iterable[str]) -> Substitute:
+        hidden = set(names)
+        return Substitute({k: v for k, v in self.mapping.items() if k not in hidden})
+
+    def visit_Lambda(self, node: ast.Lambda) -> ast.expr:
+        node.body = self._without(a.arg for a in node.args.args).visit(node.body)
+        return node
+
+    def _visit_comp(self, node: ast.expr) -> ast.expr:
+        gens: list[ast.comprehension] = node.generators  # type: ignore[attr-defined]
+        gens[0].iter = self.visit(gens[0].iter)
+        inner = self._without(n for g in gens for n in target_names(g.target))
+        for i, g in enumerate(gens):
+            if i:
+                g.iter = inner.visit(g.iter)
+            g.ifs = [inner.visit(c) for c in g.ifs]
+        for attr in ("elt", "key", "value"):
+            if hasattr(node, attr):
+                setattr(node, attr, inner.visit(getattr(node, attr)))
+        return node
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comp

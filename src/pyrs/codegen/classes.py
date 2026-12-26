@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from pyrs.codegen.helpers import (
     _rust_ident,
 )
 from pyrs.frontend.classes import SETTER_PREFIX
 from pyrs.ir import (
     ArrayType,
+    CallExpr,
     ClassIR,
     ClassType,
     ConstExpr,
     DequeType,
+    ListType,
+    MethodCallExpr,
     MethodIR,
     NoneExpr,
     OptionalType,
@@ -32,8 +37,7 @@ def _opaque_repr(ty: PyrsType) -> bool:
 
 # Methods that Python code does not see: it has its own way of calling them, which differs.
 _COMPILED_ONLY = frozenset(
-    "__eq__ __iter__ __enter__ __exit__ __iadd__ __isub__ __imul__ __itruediv__ __pow__ "
-    "__rpow__".split()
+    "__eq__ __enter__ __exit__ __iadd__ __isub__ __imul__ __itruediv__ __pow__ __rpow__".split()
 )
 _ORDER_METHODS = frozenset({"__lt__", "__le__", "__gt__", "__ge__"})
 
@@ -88,15 +92,16 @@ class _ClassesMixin:
         """Runtime type of a field that contains its own class."""
         return self._use_helper("Link" if isinstance(ty, OptionalType) else "Boxed")
 
-    def _is_comparable(self, cls: ClassIR) -> bool:
+    def _is_comparable(self, cls: ClassIR, seen: frozenset[str] = frozenset()) -> bool:
         """Whether `==` on instances compares values; other classes get no `PartialEq`."""
         if any(m.name == "__eq__" for m in cls.methods):
             return True
         if cls.identity:
             return False
         inner = [n for f in cls.fields for n in walk(f.ty) if isinstance(n, ClassType)]
-        others = {n.name for n in inner} - {cls.name}
-        return all(self._is_comparable(self._class_map[n]) for n in others)
+        seen |= {cls.name}
+        others = {n.name for n in inner} - seen
+        return all(self._is_comparable(self._class_map[n], seen) for n in others)
 
     def _method_signature(self, m: MethodIR) -> list[str]:
         if all(p.default is None for p in m.params):
@@ -186,12 +191,18 @@ class _ClassesMixin:
         fn = self._func_map[m.function]
         params: list[str] = []
         args: list[str] = []
+        if m.kind != "staticmethod" and not any(p.name == "self" for p in fn.params):
+            params.append("&self")  # see drop_unused_self
         for p in fn.params:
             if p.name == "self":
                 params.append("&mut self" if p.mode == ParamMode.BORROW_MUT else "&self")
                 args.append("self.clone()" if p.mode == ParamMode.OWNED else "self")
                 continue
             ident = _rust_ident(p.name)
+            if p.name == "__pyrs_out":  # see _emit_py_generator
+                params.append(f"{ident}: &mut {p.ty.rust_type()}")
+                args.append(ident)
+                continue
             changes = p.mode == ParamMode.BORROW_MUT
             params.append(f"{'mut ' if changes else ''}{ident}: {p.ty.rust_type()}")
             if isinstance(p.ty, ArrayType):
@@ -209,13 +220,74 @@ class _ClassesMixin:
 
     def _changed_arguments(self, m: MethodIR, title: str) -> list[str]:
         """Refuse calls from Python whose argument would have to change in place."""
+        fn = self._func_map[m.function]
         return [
             "            return Err(PyTypeError::new_err("
-            f"\"{title}() changes its argument '{p.name}' in place, which only works when "
-            'compiled code calls it"));'
-            for p in self._func_map[m.function].params
-            if p.name != "self" and p.mode == ParamMode.BORROW_MUT
+            f"\"{title}() changes its argument '{p.name}' in place, "
+            'which only works when compiled code calls it"));'
+            for p in fn.params
+            if p.name not in ("self", "__pyrs_out")
+            and (p.mode == ParamMode.BORROW_MUT or p.name in fn.unshared)
         ][:1]
+
+    def _emit_py_generator(self, cls: ClassIR, m: MethodIR) -> list[str]:
+        """A generator method for Python: all values are computed when it is called."""
+        out, *params = m.params
+        shown = replace(m, params=tuple(params))
+        given = ["&mut self" if m.self_mut else "&self", "__py: Python<'_>"]
+        given += [f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in params]
+        title = f"{cls.name}.{m.name}"
+        why = ""
+        if m.iterator == "endless":
+            why = "never ends"
+        elif m.self_mut:
+            why = "changes the object while it runs"
+        elif "__print" in self._builtins_used(m.function):
+            why = "prints while it runs"
+        lines = [
+            *self._method_signature(shown),
+            f"        fn {_rust_ident(m.name)}({', '.join(given)}) -> PyResult<PyrsGenerator> {{",
+        ]
+        if why or (refuses := self._changed_arguments(shown, title)):
+            text = f"the generator {title}() {why}, so only compiled code can use it"
+            error = f'            return Err(PyTypeError::new_err("{text}"));'
+            return [*lines, *([error] if why else refuses), "        }"]
+        args = [self._py_to_core(p.ty, _rust_ident(p.name)) for p in params]
+        call = f"self.inner.{_rust_ident(m.name)}({', '.join(['&mut __out', *args])})"
+        assert isinstance(out.ty, ListType)
+        return [
+            *lines,
+            f"            let mut __out: {out.ty.rust_type()} = Vec::new();",
+            f"            let __end = __py.detach(|| {call}).map_err(map_err).err();",
+            f"            let __all = {self._core_to_py(out.ty, '__out')};",
+            "            let __list = pyo3::types::PyList::new(__py, __all)?;",
+            "            let values = __list.try_iter()?.unbind();",
+            "            Ok(PyrsGenerator { values, end: __end })",
+            "        }",
+        ]
+
+    def _builtins_used(self, function: str) -> set[str]:
+        """Built-in operations of a compiled function and of everything it calls."""
+        used: set[str] = set()
+        seen: set[str] = set()
+        todo = [function]
+        while todo:
+            name = todo.pop()
+            if name in seen or name not in self._func_map:
+                continue
+            seen.add(name)
+            for n in walk(self._func_map[name].body):
+                if isinstance(n, CallExpr):
+                    (used.add if n.is_builtin else todo.append)(n.func_name)
+                elif isinstance(n, MethodCallExpr) and isinstance(n.receiver.ty, ClassType):
+                    todo += [
+                        x.function
+                        for c in self.module.classes
+                        if c.name == n.receiver.ty.name
+                        for x in c.methods
+                        if x.name == n.method
+                    ]
+        return used
 
     def _emit_core_repr(self, cls: ClassIR) -> list[str]:
         """`impl PyRepr`, so that a dataclass prints like CPython's even inside containers."""
@@ -377,6 +449,14 @@ class _ClassesMixin:
             lines.append("            self.inner.__pyrs_repr()")
             lines.append("        }")
 
+        if cls.own_iterator:
+            itself = "PyRef<'_, Self>"
+            lines += [
+                f"        fn __iter__(slf: {itself}) -> {itself} {{",
+                "            slf",
+                "        }",
+            ]
+
         # User-defined methods
         for m in cls.methods:
             mname = _rust_ident(m.name)
@@ -397,11 +477,17 @@ class _ClassesMixin:
                 ]
                 continue
             if m.name == "__len__":
-                lines.append("        fn __len__(&self) -> PyResult<usize> {")
-                lines.append(
-                    "            self.inner.__len__().map(|v| v as usize).map_err(map_err)"
-                )
-                lines.append("        }")
+                lines += [
+                    "        fn __len__(&self) -> PyResult<usize> {",
+                    "            let n = self.inner.__len__().map_err(map_err)?;",
+                    "            usize::try_from(n).map_err(|_| {",
+                    '                PyValueError::new_err("__len__() should return >= 0")',
+                    "            })",
+                    "        }",
+                ]
+                continue
+            if m.iterator:
+                lines += self._emit_py_generator(cls, m)
                 continue
             if m.kind == "property":
                 lines.append("        #[getter]")
@@ -443,7 +529,8 @@ class _ClassesMixin:
                     f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params
                 ]
                 c_args = ", ".join(self._py_to_core(p.ty, _rust_ident(p.name)) for p in m.params)
-                lines.append(f"        fn {mname}({', '.join(p_list)}) -> PyResult<{ret_rust}> {{")
+                given = ", ".join(p_list)
+                lines.append(f"        fn {mname}({given}) -> PyResult<{ret_rust}> {{")
                 if refuses := self._changed_arguments(m, f"{cls.name}.{m.name}"):
                     lines += [*refuses, "        }"]
                     continue
@@ -458,3 +545,24 @@ class _ClassesMixin:
 
         lines.append("    }")
         return "\n".join(lines)
+
+
+GENERATOR_CLASS = """
+    #[pyclass(name = "generator")]
+    struct PyrsGenerator {
+        values: Py<pyo3::types::PyIterator>,
+        end: Option<PyErr>,
+    }
+
+    #[pymethods]
+    impl PyrsGenerator {
+        fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+            slf
+        }
+        fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            match self.values.bind(py).clone().next() {
+                Some(value) => value.map(|v| Some(v.unbind())),
+                None => self.end.take().map_or(Ok(None), Err),
+            }
+        }
+    }"""

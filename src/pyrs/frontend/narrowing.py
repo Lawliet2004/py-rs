@@ -56,6 +56,28 @@ def assigned_attributes(functions: Iterable[ast.FunctionDef]) -> dict[str, froze
     return {name: frozenset(stored) for name, stored in own.items() if stored}
 
 
+def _member_test(test: ast.expr) -> tuple[ast.expr, frozenset[str]] | None:
+    """The place and the enum members of `x == Color.RED or x == Color.BLUE`, in the form that
+    plain_classes.py gives them."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        parts = [_member_test(v) for v in test.values]
+        if None in parts or len({ast.dump(p[0]) for p in parts if p is not None}) != 1:
+            return None
+        found = [p for p in parts if p is not None]
+        return found[0][0], frozenset().union(*(p[1] for p in found))
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+        return None
+    member = test.comparators[0]
+    if (
+        isinstance(test.ops[0], ast.Eq)
+        and isinstance(member, ast.Call)
+        and len(member.args) == 2
+        and all(isinstance(a, ast.Constant) for a in member.args)
+    ):
+        return test.left, frozenset((ast.dump(member),))
+    return None
+
+
 class _NarrowingMixin:
     """Flow-sensitive type narrowing helpers."""
 
@@ -151,6 +173,37 @@ class _NarrowingMixin:
 
         # Without a None check, a value that is none of these types may still be None.
         return known(when_true), {} if maybe_none else known(when_false)
+
+    def _covers_the_rest(self, test: ast.expr) -> bool:
+        """Whether the last test of an if/elif chain holds because all others were ruled out."""
+        if isinstance(test, ast.Call):
+            when_true, _ = self._isinstance_facts(test)
+            if not when_true:
+                return False
+            ((key, found),) = when_true.items()
+            left = self.narrowed.get(key) or self._declared_type(test.args[0])
+            return found == left
+        seen = _member_test(test)
+        if seen is None:
+            return False
+        place, members = seen
+        ty = self._declared_type(place)
+        if not isinstance(ty, ClassType) or ty.name not in self.module_classes:
+            return False
+        key = place_key(place)
+        others = getattr(test, "pyrs_ruled_out", {}).get(key, frozenset())
+        return len(others | members) == self.module_classes[ty.name].members > 0
+
+    def _note_member(self, node: ast.If) -> None:
+        """Tell an `elif` which enum members the tests before it have ruled out."""
+        seen = _member_test(node.test)
+        rest = node.orelse[0] if len(node.orelse) == 1 else None
+        if not isinstance(rest, ast.If):
+            return
+        ruled_out = dict(getattr(node.test, "pyrs_ruled_out", {}))
+        if seen is not None and (key := place_key(seen[0])) is not None:
+            ruled_out[key] = ruled_out.get(key, frozenset()) | seen[1]
+        rest.test.pyrs_ruled_out = ruled_out  # type: ignore[attr-defined]
 
     def _named_type(self, node: ast.expr) -> PyrsType | None:
         if isinstance(node, ast.Name):

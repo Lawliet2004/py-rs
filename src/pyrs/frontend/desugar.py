@@ -11,14 +11,14 @@ import ast
 import copy
 import re
 import string
-from collections.abc import Iterable
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.decorators import rewrite_nested_caches
 from pyrs.frontend.default_dicts import rewrite_default_dicts
+from pyrs.frontend.function_values import LambdaHoister
 from pyrs.frontend.library import imported_names
 from pyrs.frontend.parser import ParsedSource
-from pyrs.frontend.scopes import box_nonlocals
+from pyrs.frontend.scopes import Substitute, box_nonlocals, target_names
 from pyrs.frontend.types import _make_compile_error
 
 RESERVED_PREFIX = "__pyrs_"
@@ -77,10 +77,6 @@ def _is_pure(node: ast.AST) -> bool:
     return True
 
 
-def _target_names(target: ast.AST) -> list[str]:
-    return [n.id for n in ast.walk(target) if isinstance(n, ast.Name)]
-
-
 def has_own_break(body: list[ast.stmt]) -> bool:
     """Whether `body` contains a `break` that leaves the enclosing loop."""
     for s in body:
@@ -101,41 +97,6 @@ def has_own_break(body: list[ast.stmt]) -> bool:
 
 # Builtin types whose class pattern `int(n)` captures the subject itself.
 _SELF_MATCHING = frozenset({"int", "float", "bool", "str", "list", "dict", "set", "tuple"})
-
-
-class _Substitute(ast.NodeTransformer):
-    """Replace loads of names by expressions, respecting comprehension and lambda scopes."""
-
-    def __init__(self, mapping: dict[str, ast.expr]) -> None:
-        self.mapping = mapping
-
-    def visit_Name(self, node: ast.Name) -> ast.expr:
-        if isinstance(node.ctx, ast.Load) and node.id in self.mapping:
-            return ast.copy_location(copy.deepcopy(self.mapping[node.id]), node)
-        return node
-
-    def _without(self, names: Iterable[str]) -> _Substitute:
-        hidden = set(names)
-        return _Substitute({k: v for k, v in self.mapping.items() if k not in hidden})
-
-    def visit_Lambda(self, node: ast.Lambda) -> ast.expr:
-        node.body = self._without(a.arg for a in node.args.args).visit(node.body)
-        return node
-
-    def _visit_comp(self, node: ast.expr) -> ast.expr:
-        gens: list[ast.comprehension] = node.generators  # type: ignore[attr-defined]
-        gens[0].iter = self.visit(gens[0].iter)
-        inner = self._without(n for g in gens for n in _target_names(g.target))
-        for i, g in enumerate(gens):
-            if i:
-                g.iter = inner.visit(g.iter)
-            g.ifs = [inner.visit(c) for c in g.ifs]
-        for attr in ("elt", "key", "value"):
-            if hasattr(node, attr):
-                setattr(node, attr, inner.visit(getattr(node, attr)))
-        return node
-
-    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comp
 
 
 class _ExprRewriter(ast.NodeTransformer):
@@ -171,7 +132,7 @@ class _ExprRewriter(ast.NodeTransformer):
 
         bind(gen.target, _name(tmp))
         gen.target = ast.copy_location(_name(tmp, store=True), gen.target)
-        sub = _Substitute(mapping)
+        sub = Substitute(mapping)
         gen.ifs = [sub.visit(c) for c in gen.ifs]
         return [sub.visit(u) for u in uses]
 
@@ -252,6 +213,20 @@ class _ExprRewriter(ast.NodeTransformer):
         self.generic_visit(node)
         func = node.func
         node.args = [self._lazy_map(a) for a in node.args]
+        if isinstance(func, ast.Name) and func.id == "next" and len(node.args) in (1, 2):
+            first = node.args[0]
+            if (
+                isinstance(first, ast.Call)
+                and isinstance(first.func, ast.Name)
+                and first.func.id == "iter"
+                and len(first.args) == 1
+            ):
+                tmp = self.owner.fresh("n")
+                loop = ast.comprehension(_name(tmp, store=True), first.args[0], [], is_async=0)
+                values = ast.GeneratorExp(elt=_name(tmp), generators=[loop])
+                node.args[0] = ast.fix_missing_locations(ast.copy_location(values, first))
+            if isinstance(node.args[0], ast.GeneratorExp):
+                self._simplify(node.args[0])
         if isinstance(func, ast.Name) and node.args:
             gen = node.args[0]
             if isinstance(gen, ast.GeneratorExp):
@@ -383,12 +358,12 @@ class _ExprRewriter(ast.NodeTransformer):
         var = self.owner.fresh("m")
         value: ast.expr
         if isinstance(func, ast.Lambda) and len(func.args.args) == 1 and not func.args.defaults:
-            value = _Substitute({func.args.args[0].arg: _name(var)}).visit(copy.deepcopy(func.body))
+            value = Substitute({func.args.args[0].arg: _name(var)}).visit(copy.deepcopy(func.body))
         elif isinstance(func, ast.Constant) and func.value is None and node.func.id == "filter":
             value = _name(var)
         elif isinstance(func, (ast.Name, ast.Attribute)):
             value = self._key_lambda(func).body
-            value = _Substitute({self._key_param: _name(var)}).visit(value)
+            value = Substitute({self._key_param: _name(var)}).visit(value)
         else:
             return node
         gen = ast.comprehension(target=_name(var, store=True), iter=source, ifs=[], is_async=0)
@@ -590,6 +565,7 @@ class Desugarer:
         def fail(node: ast.AST, message: str, hint: str | None) -> Exception:
             return self.err(node, message, hint=hint)
 
+        LambdaHoister(func, RESERVED_PREFIX).run()
         imported = imported_names(self.parsed.module)
         rewrite_nested_caches(func, imported, fail)
         rewrite_default_dicts(func, imported, fail)
@@ -612,7 +588,7 @@ class Desugarer:
         loops = [n for n in ast.walk(func) if isinstance(n, ast.For)]
         rebinding: dict[str, list[ast.For]] = {}
         for loop in loops:
-            for name in _target_names(loop.target):
+            for name in target_names(loop.target):
                 rebinding.setdefault(name, []).append(loop)
 
         # `i += 1` reads `i` although its target is a store.
@@ -978,14 +954,14 @@ class Desugarer:
         if isinstance(source.target, ast.Name):
             mapping[source.target.id] = _name(tmp)
         else:
-            fresh = {n: self.fresh("g") for n in _target_names(source.target)}
+            fresh = {n: self.fresh("g") for n in target_names(source.target)}
             target = copy.deepcopy(source.target)
             for n in ast.walk(target):
                 if isinstance(n, ast.Name):
                     n.id = fresh[n.id]
             prefix.append(ast.Assign(targets=[target], value=_name(tmp)))
             mapping = {n: _name(f) for n, f in fresh.items()}
-        sub = _Substitute(mapping)
+        sub = Substitute(mapping)
         for cond in source.ifs:
             test = ast.UnaryOp(op=ast.Not(), operand=sub.visit(cond))
             prefix.append(ast.If(test=test, body=[ast.Continue()], orelse=[]))
@@ -1055,7 +1031,7 @@ class Desugarer:
             binds: dict[str, ast.expr] = {}
             tests = self._pattern(case.pattern, subject, subjects, binds)
             if case.guard is not None:
-                tests.append(_Substitute(binds).visit(case.guard))
+                tests.append(Substitute(binds).visit(case.guard))
             body: list[ast.stmt] = [
                 ast.Assign(targets=[_name(n, store=True)], value=copy.deepcopy(v))
                 for n, v in binds.items()
