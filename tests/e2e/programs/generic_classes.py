@@ -1,16 +1,10 @@
 """Classes with type parameters, compiled once for each set of type arguments."""
 
 from __future__ import annotations
-import math
-import itertools
-import functools
-import operator
-from collections import deque, defaultdict, Counter
-from collections.abc import Callable, Iterator, Iterable, Sequence
-from dataclasses import dataclass, field, replace, asdict, astuple
-from enum import Enum
-from typing import NamedTuple, Protocol, TypeVar, Generic, Optional
+
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Generic, Protocol, TypeVar
 
 
 class Stack1[T]:

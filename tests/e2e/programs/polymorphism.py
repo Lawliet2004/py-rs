@@ -1,16 +1,10 @@
 """Base classes, protocols and unions of classes whose methods are chosen at run time."""
 
 from __future__ import annotations
-import math
-import itertools
-import functools
-import operator
-from collections import deque, defaultdict, Counter
-from collections.abc import Callable, Iterator, Iterable, Sequence
-from dataclasses import dataclass, field, replace, asdict, astuple
-from enum import Enum
-from typing import NamedTuple, Protocol, TypeVar, Generic, Optional
+
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Protocol
 
 
 class Shape1(ABC):
@@ -98,10 +92,10 @@ class Var3(Expr3):
 @dataclass
 class Bin3(Expr3):
     op: str
-    l: Expr3
+    left: Expr3
     r: Expr3
     def ev(self, env: dict[str, float]) -> float:
-        a, b = self.l.ev(env), self.r.ev(env)
+        a, b = self.left.ev(env), self.r.ev(env)
         if self.op == "+":
             return a + b
         if self.op == "*":
