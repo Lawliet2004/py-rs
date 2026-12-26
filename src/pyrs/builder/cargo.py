@@ -123,6 +123,14 @@ def _render_cargo_toml(
     )
 
 
+# maturin passes these flags itself; a plain `cargo build` of an extension module needs them.
+_MACOS_BUILD_SCRIPT = """fn main() {
+    println!("cargo::rustc-cdylib-link-arg=-undefined");
+    println!("cargo::rustc-cdylib-link-arg=dynamic_lookup");
+}
+"""
+
+
 def _write_template_lockfile(crate_dir: Path, crate_name: str) -> bool:
     template_lock = RUNTIME_DIR / "pyrs_template" / "Cargo.lock"
     if not template_lock.is_file():
@@ -150,7 +158,9 @@ def _run_cargo_build(
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["PYO3_PYTHON"] = sys.executable
 
-    return subprocess.run(cmd, env=env, capture_output=True, text=True)
+    return subprocess.run(
+        cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
 
 
 @contextmanager
@@ -277,6 +287,8 @@ def compile_module_ir(
             encoding="utf-8",
         )
         (src_dir / "lib.rs").write_text(rust_source, encoding="utf-8")
+        if sys.platform == "darwin":
+            (crate_dir / "build.rs").write_text(_MACOS_BUILD_SCRIPT, encoding="utf-8")
         has_lock = _write_template_lockfile(crate_dir, crate_name)
 
         proc = _run_cargo_build(crate_dir, paths.target_dir, release=release, offline=has_lock)

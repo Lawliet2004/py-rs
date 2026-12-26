@@ -87,8 +87,11 @@ def build_wheel(
     abi3: bool = True,
 ) -> Path:
     """Build a distributable `.whl` using maturin and return the wheel path."""
-    maturin_bin = shutil.which("maturin") or str(Path(sys.executable).parent / "maturin")
-    if not Path(maturin_bin).is_file() and shutil.which(maturin_bin) is None:
+    # A virtual environment's scripts may not be on PATH when `python -m pyrs` is used.
+    maturin_bin = shutil.which("maturin") or shutil.which(
+        "maturin", path=str(Path(sys.executable).parent)
+    )
+    if maturin_bin is None:
         raise PyrsBuildError(
             "maturin is required for 'pyrs wheel' (install with: pip install maturin)"
         )
@@ -117,7 +120,9 @@ def build_wheel(
         env["CARGO_TARGET_DIR"] = str(cache_paths.target_dir)
         env["PYO3_PYTHON"] = sys.executable
 
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
         if proc.returncode != 0:
             raise PyrsBuildError(
                 f"maturin wheel build failed for '{module_ir.name}'",
