@@ -91,7 +91,7 @@ class _CallsMixin:
             raise self._err(node, f"'{node.name}' is defined more than once in this function")
         if node.decorator_list:
             raise self._err(node, "Decorated nested functions are not supported")
-        sig = self.extract_signature(node)
+        sig = self.extract_signature(node, parsed=self.parsed)
         siblings = nested_functions(self.func).keys()
         self.nested[node.name] = Nested(
             node=node,
@@ -145,6 +145,7 @@ class _CallsMixin:
         sig: FuncSig,
         **options: Any,
     ) -> None:
+        options.setdefault("parsed", self.parsed)
         self.instances.names[key] = sig.name
         self.instances.sigs[sig.name] = sig
         try:

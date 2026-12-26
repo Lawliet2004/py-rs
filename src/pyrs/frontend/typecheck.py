@@ -29,7 +29,7 @@ from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
 from pyrs.frontend.narrowing import _NarrowingMixin
 from pyrs.frontend.objects import _ObjectsMixin
-from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.frontend.prepare import ConstantValue, prepare
 from pyrs.frontend.scopes import captures, local_names
 from pyrs.frontend.stmts import OuterRetype, Retype, _StmtsMixin
@@ -55,6 +55,7 @@ from pyrs.ir import (
     ClassType,
     ConstDeclIR,
     ConstExpr,
+    ConstructExpr,
     CustomExceptionIR,
     Expr,
     FieldIR,
@@ -277,6 +278,17 @@ class _LoweredFunction:
     lowerer: _FunctionLowerer
 
 
+def _is_enum_member(node: ast.expr, ty: ClassType) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == ty.name
+        and len(node.args) == 2
+        and all(isinstance(a, ast.Constant) for a in node.args)
+        and not node.keywords
+    )
+
+
 def _extract_signature(
     func: ast.FunctionDef,
     parsed: ParsedSource,
@@ -342,6 +354,15 @@ def _extract_signature(
                 known = module_consts[raw.id].value
                 if isinstance(known, ConstExpr):
                     raw = ast.copy_location(ast.Constant(known.value), raw)
+            if isinstance(ty, ClassType) and _is_enum_member(raw, ty):
+                # A member is a constructor call of literals by now, see plain_classes.py.
+                literals = tuple(
+                    _parse_field_default(a, infer_type(a.value) or Type.STR, parsed)[0]
+                    for a in raw.args
+                )
+                if None not in literals:
+                    defaults[arg.arg] = ConstructExpr(ty.name, literals, ty)
+                    continue
             default, factory = _parse_field_default(raw, ty, parsed)
             if default is None or factory is not None:
                 raise err(raw, "Default values must be immutable literals")
@@ -573,10 +594,12 @@ def lower_module(
     module_name: str,
     checked_overflow: bool = True,
     exports: frozenset[str] | None = None,
+    home: str | None = None,
 ) -> ModuleIR:
     """Validate, type-check, and lower all functions in a parsed Python module.
 
     `exports` names the functions callable from Python; by default, those without a leading `_`.
+    `home` is the Python module whose exceptions are raised, instead of compiled copies of them.
     """
     func_nodes: list[ast.FunctionDef] = []
     generics: dict[str, Generic] = {}
@@ -599,7 +622,7 @@ def lower_module(
             if node.type_params:
                 if cache_of(node, imported, fail) is not None:
                     raise fail(node, "Generic functions cannot be cached", None)
-                generics[node.name] = Generic(node, parsed, "")
+                generics[node.name] = Generic(node, source_of(node, parsed), "")
             else:
                 func_nodes.append(node)
         elif isinstance(node, ast.Import) and all(a.name in library_modules() for a in node.names):
@@ -655,8 +678,15 @@ def lower_module(
                             parsed, node, f"Duplicate exception definition '{node.name}'"
                         )
                     exc_id = len(module_exceptions) + 1
+                    where = getattr(node, "pyrs_module", None) or home
+                    base = module_exceptions.get(base_node.id)
+                    if base is not None and base.home is not None and where is None:
+                        raise fail(node, f"'{base_node.id}' is defined in another file", None)
                     module_exceptions[node.name] = CustomExceptionIR(
-                        name=node.name, base=base_node.id, exc_id=exc_id
+                        name=getattr(node, "pyrs_name", node.name),
+                        base=base_node.id,
+                        exc_id=exc_id,
+                        home=where,
                     )
                 else:
                     raise _make_compile_error(
@@ -931,7 +961,10 @@ def lower_module(
         if func.name in sigs:
             raise _make_compile_error(parsed, func, f"Duplicate function definition '{func.name}'")
         sigs[func.name] = _extract_signature(
-            func, parsed, known_classes=known_classes, module_consts=module_consts
+            func,
+            source_of(func, parsed),
+            known_classes=known_classes,
+            module_consts=module_consts,
         )
 
     math_imports = MathImports(
@@ -1011,7 +1044,7 @@ def lower_module(
                 m_node,
                 full_sig,
                 allow_self_param=(msig.kind in ("instance", "property")),
-                **shared,
+                **{**shared, "parsed": source_of(cls_node, parsed)},
             )
             fn_ir = lowered.ir
             actual_self_mut = "self" in lowered.lowerer.mutated_vars
@@ -1057,10 +1090,14 @@ def lower_module(
     lowered_func_list: list[FunctionIR] = []
     module_uses_numpy = False
     for func in func_nodes:
-        lowered_fn = _lower_function(func, sigs[func.name], **shared)
+        lowered_fn = _lower_function(
+            func, sigs[func.name], **{**shared, "parsed": source_of(func, parsed)}
+        )
         fn_ir = lowered_fn.ir
         if exports is not None:
             fn_ir = replace(fn_ir, is_private=fn_ir.name not in exports)
+        elif source_of(func, parsed) is not parsed:
+            fn_ir = replace(fn_ir, is_private=True)
         cache = cache_of(func, imported, fail)
         if cache is not None and cache.limit != 0:
             _check_cached(func, fn_ir, fail)
@@ -1074,6 +1111,14 @@ def lower_module(
         # Only classes that Python code can get hold of need a Python type.
         visible = _reachable_classes(lowered_func_list, lowered_classes)
         lowered_classes = [replace(c, exported=c.name in visible) for c in lowered_classes]
+    elif linked := {c.name: c for c, *_ in dataclass_nodes if source_of(c, parsed) is not parsed}:
+        for name in sorted(_reachable_classes(lowered_func_list, lowered_classes) & linked.keys()):
+            raise fail(
+                linked[name],
+                f"'{name}' comes from another file, whose objects a compiled copy cannot stand for",
+                "Pass plain values between Python and compiled functions",
+            )
+        lowered_classes = [replace(c, exported=c.name not in linked) for c in lowered_classes]
     module_ir = ModuleIR(
         name=module_name,
         functions=tuple(lowered_func_list),

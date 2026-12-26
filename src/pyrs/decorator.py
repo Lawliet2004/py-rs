@@ -21,7 +21,8 @@ from pyrs.builder.loader import load_extension
 from pyrs.codegen.rust import emit_module
 from pyrs.context import check_classes, parse_decorated
 from pyrs.errors import PyrsBuildError, PyrsCompileError
-from pyrs.frontend.parser import ParsedSource, parse_file, parse_source
+from pyrs.frontend.linker import load_project_file
+from pyrs.frontend.parser import ParsedSource, parse_source
 from pyrs.frontend.typecheck import lower_module
 from pyrs.hybrid import functions_with_output, with_fallback
 from pyrs.ir import ModuleIR
@@ -78,7 +79,7 @@ def build_file(
             hint="Use a valid Python identifier for the file name or pass --name",
         )
 
-    parsed = parse_file(path)
+    parsed = load_project_file(path)
     module_ir = lower_module(parsed, module_name=mod_name, checked_overflow=effective_checked)
     rustc_ver = get_rustc_version()
     cache_key = compute_cache_key(
@@ -125,6 +126,7 @@ def _compile_decorated(
             release=release,
             source_locations=source_locations or _env_source_locations(),
             decorated=name,
+            home=fn.__module__,
         )
     except (PyrsCompileError, PyrsBuildError, OSError) as exc:
         if fallback:
@@ -158,6 +160,7 @@ def _build_and_load(
     release: bool,
     source_locations: bool,
     decorated: str | None = None,
+    home: str | None = None,
 ) -> tuple[ModuleType, ModuleIR, CompiledArtifact]:
     """Compile a parsed module into an extension named after its content and import it."""
     cache_key = compute_cache_key(
@@ -168,11 +171,15 @@ def _build_and_load(
         use_runtime_crate=_find_runtime_crate() is not None,
         source_locations=source_locations,
         source_name=parsed.filename,
-        exports=exports,
+        exports=exports if home is None else exports | {f"exceptions from {home}"},
     )
     module_name = f"pyrs_fn_{cache_key[:16]}"
     module_ir = lower_module(
-        parsed, module_name=module_name, checked_overflow=checked_overflow, exports=exports
+        parsed,
+        module_name=module_name,
+        checked_overflow=checked_overflow,
+        exports=exports,
+        home=home,
     )
     if decorated is not None:
         check_classes(module_ir, decorated, parsed.filename)
@@ -187,7 +194,11 @@ def _build_and_load(
 
 
 def build_parsed(
-    parsed: ParsedSource, *, exports: frozenset[str], cache_dir: str | Path | None = None
+    parsed: ParsedSource,
+    *,
+    exports: frozenset[str],
+    cache_dir: str | Path | None = None,
+    home: str | None = None,
 ) -> tuple[ModuleType, ModuleIR]:
     """Compile and load `parsed`, exposing the functions named in `exports`."""
     mod, module_ir, _ = _build_and_load(
@@ -197,6 +208,7 @@ def build_parsed(
         cache_dir=cache_dir,
         release=True,
         source_locations=_env_source_locations(),
+        home=home,
     )
     return mod, module_ir
 

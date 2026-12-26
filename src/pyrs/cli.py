@@ -12,7 +12,7 @@ from pyrs.builder.packaging import build_wheel, eject_crate
 from pyrs.codegen.rust import emit_module
 from pyrs.decorator import build_file
 from pyrs.errors import PyrsError
-from pyrs.frontend.parser import parse_file
+from pyrs.frontend.linker import load_project_file
 from pyrs.frontend.typecheck import lower_module
 from pyrs.hybrid import analyze_file
 from pyrs.ir import ModuleIR
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "emit":
-            parsed = parse_file(args.file)
+            parsed = load_project_file(args.file)
             mod_name = args.name or args.file.stem
             module_ir = lower_module(
                 parsed,
@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "check":
             t0 = time.perf_counter()
-            parsed = parse_file(args.file)
+            parsed = load_project_file(args.file)
             module_ir = lower_module(
                 parsed,
                 module_name=args.file.stem,
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "eject":
-            parsed = parse_file(args.file)
+            parsed = load_project_file(args.file)
             mod_name = args.name or args.file.stem
             module_ir = lower_module(
                 parsed,
@@ -204,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "wheel":
             t0 = time.perf_counter()
-            parsed = parse_file(args.file)
+            parsed = load_project_file(args.file)
             mod_name = args.name or args.file.stem
             module_ir = lower_module(
                 parsed,

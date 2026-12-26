@@ -150,11 +150,8 @@ def test_compiled_classes_used_from_python(tmp_path: Path) -> None:
     artifact = build_file(source, output_dir=tmp_path)
     m = load_extension(artifact.module_name, artifact.so_path)
     red, blue = m.Color.RED, m.Color.BLUE
-    assert (m.paint(red), m.pick(1) == red, m.tally([red, red, blue])) == (
-        "RED",
-        True,
-        {red: 2, blue: 1},
-    )
+    assert m.paint(red) == "RED" and m.pick(1) == red
+    assert m.tally([red, red, blue]) == {red: 2, blue: 1}
     x, y = m.shift(m.P(3))
     assert (x, y, m.P(1)[0], len(m.P(1)), tuple(m.P(1, 2.0))) == (4, 0.5, 1, 2, (1, 2.0))
     assert m.P(1) < m.P(2)
@@ -162,3 +159,56 @@ def test_compiled_classes_used_from_python(tmp_path: Path) -> None:
     assert (m.Box.MAX, b.area(), b.area(k=3), str(b), m.Box(3, w=7).w) == (4, 6, 18, "Box 3", 7)
     assert b < m.Box(4) and b == m.Box(3) and b != m.Box(4)
     assert sorted([m.Box(5), b])[0].v == 3
+
+
+def test_build_file_includes_other_files(tmp_path: Path) -> None:
+    package = tmp_path / "bank"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "rules.py").write_text(
+        textwrap.dedent(
+            """
+            FEE = 3
+
+
+            class Refused(ValueError):
+                pass
+
+
+            def fee(x: int) -> int:
+                if x > 100:
+                    raise Refused(f"too much: {x}")
+                return FEE
+
+
+            def _low() -> int:
+                return -5
+
+
+            def broken(x: int) -> int:
+                return undefined_name + x
+            """
+        )
+    )
+    main = package / "account.py"
+    main.write_text(
+        "from . import rules\nfrom .rules import fee as cost\n\n\n"
+        "def _low() -> int:\n    return 1\n\n\n"
+        "def pay(x: int) -> int:\n    return x + cost(x) + rules.fee(_low()) + rules._low()\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        artifact = build_file(main, output_dir=tmp_path)
+        m = load_extension(artifact.module_name, artifact.so_path)
+        assert m.pay(10) == 10 + 3 + 3 - 5
+        assert not hasattr(m, "fee")
+        from bank.rules import Refused  # type: ignore[import-not-found]
+
+        with pytest.raises(Refused, match="too much: 200"):
+            m.pay(200)
+    finally:
+        sys.path.remove(str(tmp_path))
+    main.write_text("from .rules import broken\n\n\ndef f(x: int) -> int:\n    return broken(x)\n")
+    with pytest.raises(PyrsCompileError) as info:
+        build_file(main, output_dir=tmp_path)
+    assert "rules.py:20:" in str(info.value) and "undefined_name" in str(info.value)

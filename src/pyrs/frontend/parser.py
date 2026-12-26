@@ -22,6 +22,14 @@ class ParsedSource:
     filename: str
     line_offset: int = 0
 
+    def __deepcopy__(self, memo: object) -> ParsedSource:
+        return self  # syntax trees of linked definitions refer to their file
+
+
+def source_of(node: ast.AST, default: ParsedSource) -> ParsedSource:
+    """The file a node comes from: another one for definitions brought in by the linker."""
+    return getattr(node, "pyrs_source", default)
+
 
 def parse_source(source: str, *, filename: str = "<string>", line_offset: int = 0) -> ParsedSource:
     """Parse Python source string into an AST module."""

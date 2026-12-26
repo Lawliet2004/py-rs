@@ -9,11 +9,8 @@ function behind each one for inputs that compiled code cannot represent.
 from __future__ import annotations
 
 import ast
-import builtins
-import copy
 import functools
 import inspect
-import re
 import sys
 import warnings
 from collections.abc import Callable
@@ -23,12 +20,21 @@ from types import FunctionType, ModuleType
 from typing import Any
 
 from pyrs.errors import PyrsBuildError, PyrsCompileError
-from pyrs.frontend.constants import unsafe_use
 from pyrs.frontend.decorators import cache_of
 from pyrs.frontend.library import imported_names
+from pyrs.frontend.linker import Linker, Origin, first_line, origin_of
+from pyrs.frontend.names import (
+    DEFINITIONS,
+    as_literal,
+    bound_names,
+    constant_is_safe,
+    is_exception,
+    reads,
+    split_import,
+    uses,
+)
 from pyrs.frontend.parser import ParsedSource, parse_file
-from pyrs.frontend.prepare import ConstantValue, prepare
-from pyrs.frontend.scopes import local_names
+from pyrs.frontend.prepare import prepare
 from pyrs.frontend.typecheck import lower_module
 from pyrs.ir import ArrayType, CallExpr, FunctionIR, ModuleIR, ParamMode, walk
 
@@ -71,34 +77,20 @@ class AccelerationReport:
         return "\n".join(lines)
 
 
-def bound_names(node: ast.stmt) -> set[str]:
-    """Module-level names that `node` may bind."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return {node.name}
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
-        return {(a.asname or a.name).split(".")[0] for a in node.names}
-    return {
-        n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-    } | {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
-
-
-def split_import(node: ast.stmt) -> list[ast.stmt]:
-    """One statement for each name, so that one unsupported import does not hide the others."""
-    if isinstance(node, ast.Import):
-        return [ast.copy_location(ast.Import(names=[a]), node) for a in node.names]
-    if isinstance(node, ast.ImportFrom):
-        return [
-            ast.copy_location(ast.ImportFrom(module=node.module, names=[a], level=node.level), node)
-            for a in node.names
-        ]
-    return [node]
-
-
 def _lower(
     parsed: ParsedSource, body: list[ast.stmt], exports: frozenset[str] | None = None
 ) -> ModuleIR | str:
     """The compiled form of `body` as a module, or the reason it does not compile."""
     module = ast.Module(body=body, type_ignores=[])
+    if exports is None and any(origin_of(node) for node in body):
+        # Definitions from other files are not callable from Python.
+        exports = frozenset(
+            node.name
+            for node in body
+            if isinstance(node, ast.FunctionDef)
+            and origin_of(node) is None
+            and not node.name.startswith("_")
+        )
     try:
         return lower_module(
             replace(parsed, module=module), module_name="pyrs_probe", exports=exports
@@ -115,54 +107,6 @@ def _accepts(parsed: ParsedSource, body: list[ast.stmt]) -> str | None:
     return result if isinstance(result, str) else None
 
 
-def reads(node: ast.AST) -> set[str]:
-    """Names used in a definition, including those in quoted annotations."""
-    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-    for ann in _annotations(node):
-        for n in ast.walk(ann):
-            if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                names |= set(re.findall(r"[^\W\d]\w*", n.value))
-    return names
-
-
-def _annotations(node: ast.AST) -> list[ast.expr]:
-    found: list[ast.expr | None] = []
-    for n in ast.walk(node):
-        if isinstance(n, (ast.arg, ast.AnnAssign)):
-            found.append(n.annotation)
-        elif isinstance(n, ast.FunctionDef):
-            found.append(n.returns)
-    return [a for a in found if a is not None]
-
-
-def uses(node: ast.FunctionDef | ast.ClassDef) -> set[str]:
-    """Module-level names a function or class depends on."""
-    if isinstance(node, ast.FunctionDef):
-        return reads(node) - _locals(node)
-    inside: set[str] = set()
-    names: set[str] = set()
-    for item in node.body:
-        if isinstance(item, ast.FunctionDef):
-            names |= reads(item) - _locals(item)
-        else:
-            names |= reads(item)
-            inside |= bound_names(item)
-    for part in (*node.bases, *node.decorator_list):
-        names |= reads(part)
-    return names - inside - {node.name}
-
-
-def is_exception(node: ast.ClassDef, classes: dict[str, ast.ClassDef]) -> bool:
-    for base in node.bases:
-        name = ast.unparse(base)
-        if name in classes and name != node.name and is_exception(classes[name], classes):
-            return True
-        known = getattr(builtins, name, None)
-        if isinstance(known, type) and issubclass(known, BaseException):
-            return True
-    return False
-
-
 @dataclass(frozen=True)
 class _Plan:
     report: AccelerationReport
@@ -172,6 +116,9 @@ class _Plan:
     constants: dict[str, Any] = field(default_factory=dict)
     inner: dict[str, str] = field(default_factory=dict)
     skipped_classes: dict[str, str] = field(default_factory=dict)
+    # What names of the module and definitions from other files stand for, to compare with reality.
+    aliases: dict[str, tuple[Path, str]] = field(default_factory=dict)
+    linked: list[ast.stmt] = field(default_factory=list)
 
     def closure(self, name: str) -> list[ast.stmt]:
         """`name` with every compiled definition it needs, plus shared constants and imports."""
@@ -185,7 +132,7 @@ class _Plan:
         # Constants and generic functions are only worth analysing where they are used.
         used = {name for f in needed for name in reads(self.functions[f])}
         for node in reversed(self.shared):
-            if isinstance(node, ast.FunctionDef) and node.name in used:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in used:
                 used |= reads(node)
         shared = [
             node
@@ -195,7 +142,13 @@ class _Plan:
         return [*shared, *(f for n, f in self.functions.items() if n in needed)]
 
 
-def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
+def _plan(
+    parsed: ParsedSource,
+    stale: frozenset[str] = frozenset(),
+    unusable: frozenset[tuple[Path, str]] = frozenset(),
+) -> _Plan:
+    linker = Linker(parsed, Path(parsed.filename).resolve(), unusable)
+    parsed = linker.link()
     prepared = prepare(parsed.module.body)
     body = [part for node in prepared.body for part in split_import(node)]
     times_bound: dict[str, int] = {}
@@ -214,7 +167,8 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
         node = as_literal(const)
         if name not in stale and constant_is_safe(parsed, name, node, probe):
             shared.append(node)
-            constants[name] = const.value
+            if origin_of(const.node) is None:
+                constants[name] = const.value
         else:
             opaque.add(name)
     all_functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
@@ -232,6 +186,7 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
         for name, n in classes.items()
         if name not in rebound | patched and not is_exception(n, classes)
     }
+    exceptions: list[ast.stmt] = []
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if isinstance(node, ast.FunctionDef) and node.type_params and node.name not in rebound:
@@ -242,14 +197,15 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             continue
         names = bound_names(node)
         usable = (
-            isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
-            and not names & rebound
-            and _accepts(parsed, [node, probe]) is None
+            isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.ClassDef))
+            and not names & (rebound | patched)
+            and _accepts(parsed, [*exceptions, node, probe]) is None
         )
         if usable:
             shared.append(node)
+            if isinstance(node, ast.ClassDef):
+                exceptions.append(node)
         else:
-            # Exceptions stay in Python: a compiled copy would be a different type.
             opaque |= names
 
     imported = imported_names(parsed.module)
@@ -279,7 +235,7 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
 
     generic = {n.name for n in shared if isinstance(n, ast.FunctionDef)}
     if "*" not in times_bound:
-        order = {n.name: i for i, n in enumerate(body) if isinstance(n, (*_DEFINITIONS,))}
+        order = {n.name: i for i, n in enumerate(body) if isinstance(n, DEFINITIONS)}
         candidates |= {n: classes[n] for n in usable_classes}
         candidates = dict(sorted(candidates.items(), key=lambda item: order[item[0]]))
     plan = _Plan(AccelerationReport(parsed.filename, ()), shared, candidates)
@@ -304,8 +260,8 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             changed = True
             break
     for name in candidates:
-        if name in classes:
-            plan.inner[name] = "Classes stay in Python"
+        if name in classes or origin_of(candidates[name]) is not None:
+            plan.inner[name] = "Stays in Python"
             continue
         ir = _lower(parsed, plan.closure(name), frozenset({name}))
         if isinstance(ir, str):
@@ -324,10 +280,18 @@ def _plan(parsed: ParsedSource, stale: frozenset[str] = frozenset()) -> _Plan:
             reasons.get(f.name) or plan.inner.get(f.name),
         )
         for f in all_functions
+        if origin_of(f) is None
     )
     report = AccelerationReport(parsed.filename, functions)
     skipped = {name: reason for name, reason in reasons.items() if name in classes}
-    return replace(plan, report=report, constants=constants, skipped_classes=skipped)
+    return replace(
+        plan,
+        report=report,
+        constants=constants,
+        skipped_classes=skipped,
+        aliases=linker.main.symbols,
+        linked=[node for node in parsed.module.body if origin_of(node) is not None],
+    )
 
 
 def _is_cached(fn: ast.FunctionDef, imported: dict[str, str]) -> bool:
@@ -342,60 +306,55 @@ def _is_cached(fn: ast.FunctionDef, imported: dict[str, str]) -> bool:
         return False
 
 
-def as_literal(const: ConstantValue) -> ast.stmt:
-    """The constant with its value written out, so that it does not depend on other constants."""
-    try:
-        value = ast.parse(repr(const.value), mode="eval").body
-    except (SyntaxError, RecursionError):
-        return const.node
-    if any(isinstance(n, ast.Name) and n.id in ("inf", "nan") for n in ast.walk(value)):
-        return const.node
-    for n in ast.walk(value):
-        if isinstance(n, ast.expr):
-            ast.copy_location(n, const.node)
-    node = copy.copy(const.node)
-    assert isinstance(node, (ast.Assign, ast.AnnAssign))
-    node.value = value
-    return node
+def _changed_links(plan: _Plan, module: ModuleType) -> set[tuple[Path, str]]:
+    """Definitions from other files that are no longer what their files say."""
+    homes = {
+        Path(m.__file__).resolve(): m
+        for m in list(sys.modules.values())
+        if isinstance(m, ModuleType) and isinstance(getattr(m, "__file__", None), str)
+    }
+    missing = object()
+
+    def is_changed(node: ast.stmt, origin: Origin) -> bool:
+        home = homes.get(origin.path)
+        live = getattr(home, origin.name, missing)
+        if home is None or live is missing:
+            return True
+        if getattr(node, "pyrs_module", home.__name__) != home.__name__:
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            return not _is_unchanged(live, node, home.__name__)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False
+        return origin.value is not None and not _same(live, origin.value)
+
+    changed = {
+        (origin.path, origin.name)
+        for node in plan.linked
+        if (origin := origin_of(node)) and is_changed(node, origin)
+    }
+    for alias, (path, name) in plan.aliases.items():
+        live = _original(getattr(module, alias, missing))
+        if path in homes and live is not _original(getattr(homes[path], name, missing)):
+            changed.add((path, name))
+    return changed
 
 
-def constant_is_safe(parsed: ParsedSource, name: str, node: ast.stmt, probe: ast.stmt) -> bool:
-    """Whether compiled code may keep its own copy of a module-level constant."""
-    module = ast.Module(body=[node, probe], type_ignores=[])
-    try:
-        ir = lower_module(replace(parsed, module=module), module_name="pyrs_probe")
-    except PyrsCompileError:
-        return False
-    found = next((c for c in ir.constants if c.name == name), None)
-    if found is None:
-        return False
-
-    def hides(fn: ast.AST) -> bool:
-        return isinstance(fn, ast.FunctionDef) and name in local_names(fn)
-
-    # The defining statement binds the name; every other statement may only read it.
-    rest = [n for n in parsed.module.body if name not in bound_names(n) or _is_function(n)]
-    body = ast.Module(body=rest, type_ignores=[])
-    return unsafe_use(body, name, found.ty, hides) is None
-
-
-_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-
-
-def _is_function(node: ast.stmt) -> bool:
-    return isinstance(node, _DEFINITIONS)
+def _original(live: Any) -> Any:
+    """The function behind the cache or compiled version that stands for it."""
+    while hasattr(live, "__pyrs_compiled__") or isinstance(live, functools._lru_cache_wrapper):
+        live = live.__wrapped__
+    return live
 
 
 def _is_unchanged(live: object, node: ast.FunctionDef | ast.ClassDef, module: str) -> bool:
     """Whether a function or class is still the one in the source file, not a replacement."""
     if isinstance(node, ast.FunctionDef):
-        if node.decorator_list and isinstance(live, functools._lru_cache_wrapper):
-            live = live.__wrapped__
+        live = _original(live)
         return (
             isinstance(live, FunctionType)
             and live.__module__ == module
-            and live.__code__.co_firstlineno
-            == min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            and live.__code__.co_firstlineno == first_line(node)
         )
     if not isinstance(live, type) or live.__module__ != module:
         return False
@@ -407,14 +366,6 @@ def _is_unchanged(live: object, node: ast.FunctionDef | ast.ClassDef, module: st
             if not isinstance(method, FunctionType) or method.__code__.co_firstlineno != first:
                 return False
     return True
-
-
-def _locals(fn: ast.FunctionDef) -> set[str]:
-    args = fn.args
-    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]}
-    return names | {
-        n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-    }
 
 
 def analyze_file(path: str | Path) -> AccelerationReport:
@@ -513,11 +464,16 @@ def accelerate(
     if stale:
         # Something changed these constants after they were defined.
         plan = _plan(parsed, frozenset(stale))
+    unusable: frozenset[tuple[Path, str]] = frozenset()
+    while changed := _changed_links(plan, module) - unusable:
+        unusable |= changed
+        plan = _plan(parsed, frozenset(stale), unusable)
     # Skip functions that were replaced at runtime, for example by monkeypatching.
     replaced = {
         name
         for name, node in plan.functions.items()
-        if not _is_unchanged(getattr(module, name, None), node, module.__name__)
+        if origin_of(node) is None
+        and not _is_unchanged(getattr(module, name, None), node, module.__name__)
     }
     while more := {
         n for n, node in plan.functions.items() if n not in replaced and uses(node) & replaced
@@ -536,7 +492,9 @@ def accelerate(
         body, names = bodies.pop()
         unit = replace(parsed, module=ast.Module(body=body, type_ignores=[]))
         try:
-            native, module_ir = build_parsed(unit, exports=frozenset(names), cache_dir=cache_dir)
+            native, module_ir = build_parsed(
+                unit, exports=frozenset(names), cache_dir=cache_dir, home=module.__name__
+            )
         except (PyrsCompileError, PyrsBuildError, OSError) as exc:
             if strict:
                 raise

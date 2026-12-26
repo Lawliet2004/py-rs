@@ -16,6 +16,7 @@ from pyrs.codegen.helpers import (
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
     IN_PLACE_SUPPORT,
+    PYTHON_ERROR,
     _rust_ident,
     _rust_str,
     _strip_outer_parens,
@@ -32,6 +33,7 @@ from pyrs.ir import (
     ConstDeclIR,
     ConstExpr,
     ConstRefExpr,
+    ConstructExpr,
     DequeType,
     DictType,
     Expr,
@@ -511,10 +513,10 @@ class _RustEmitter(
             else:
                 arms.append(f"            CoreError::{v}(msg) => {exc}::new_err(msg),")
         for ce in self.module.exceptions:
-            arms.append(
-                f"            CoreError::Custom({ce.exc_id}_u32, msg) => "
-                f"super::{_rust_ident(ce.name)}::new_err(msg),"
-            )
+            made = f"super::{_rust_ident(ce.name)}::new_err(msg)"
+            if ce.home is not None:
+                made = f'python_error("{ce.home}", "{ce.name}", msg)'
+            arms.append(f"            CoreError::Custom({ce.exc_id}_u32, msg) => {made},")
         if "Custom" in variants:
             arms.append(
                 "            CoreError::Custom(_, msg) => "
@@ -576,9 +578,10 @@ class _RustEmitter(
             lines += ["", block]
         lines.append("}")
 
-        if self.module.exceptions:
+        own_exceptions = [ce for ce in self.module.exceptions if ce.home is None]
+        if own_exceptions:
             lines.append("")
-            for ce in self.module.exceptions:
+            for ce in own_exceptions:
                 base_rust = EXC_TO_PYO3.get(ce.base, _rust_ident(ce.base))
                 lines.append(
                     f"pyo3::create_exception!({_rust_ident(self.module.name)}, "
@@ -601,7 +604,7 @@ class _RustEmitter(
         )
         if any(isinstance(f.return_ty, ArrayType) for f in self.module.functions):
             lines.append("    use numpy::IntoPyArray;")
-        for ce in self.module.exceptions:
+        for ce in own_exceptions:
             lines.append("    #[pymodule_export]")
             lines.append(f"    use super::{_rust_ident(ce.name)};")
         if self.module.constants:
@@ -625,6 +628,8 @@ class _RustEmitter(
             "    }",
         ]
         n_cls = len(exported)
+        if len(own_exceptions) < len(self.module.exceptions):
+            lines += ["", PYTHON_ERROR]
         if self._writes_back:
             lines += ["", IN_PLACE_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
@@ -664,7 +669,10 @@ class _RustEmitter(
             if p.default is None:
                 parts.append(ident)
             else:
-                parts.append(f"{ident}={self._emit_expr(p.default, checked=False)}")
+                default = self._emit_expr(p.default, checked=False)
+                if isinstance(p.default, ConstructExpr):
+                    default = self._core_to_py(p.ty, f"core_impl::{default}")
+                parts.append(f"{ident}={default}")
             prev = p.kind
         if prev == "posonly":
             parts.append("/")

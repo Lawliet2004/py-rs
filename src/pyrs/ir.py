@@ -1033,6 +1033,7 @@ class CustomExceptionIR:
     name: str
     base: str
     exc_id: int
+    home: str | None = None  # Python module that defines the class, if it is not compiled here
 
 
 @dataclass(frozen=True)

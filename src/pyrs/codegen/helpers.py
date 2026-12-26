@@ -427,3 +427,14 @@ EXC_TO_PYO3: dict[str, str] = {
     "LookupError": "pyo3::exceptions::PyLookupError",
     "ArithmeticError": "pyo3::exceptions::PyArithmeticError",
 }
+
+# An exception whose class lives in a Python module, looked up there as `raise` would.
+PYTHON_ERROR = """    fn python_error(module: &str, name: &str, msg: String) -> PyErr {
+        Python::attach(|py| {
+            let class = py.import(module).and_then(|m| m.getattr(name));
+            match class.and_then(|c| c.call1((msg,))) {
+                Ok(error) => PyErr::from_value(error),
+                Err(error) => error,
+            }
+        })
+    }"""

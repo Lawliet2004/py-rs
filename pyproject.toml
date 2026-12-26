@@ -45,7 +45,7 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.format]
-exclude = ["tests/e2e/programs/*", "tests/e2e/modules/*"]
+exclude = ["tests/e2e/programs/*", "tests/e2e/modules/*", "tests/e2e/projects/*"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -53,4 +53,5 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.ruff.lint.per-file-ignores]
 # These programs exist to be compiled exactly as written.
 "tests/e2e/programs/*" = ["B", "E501", "SIM", "UP"]
-"tests/e2e/modules/*" = ["B", "E501", "SIM", "UP"]
+"tests/e2e/modules/*" = ["B", "E501", "I", "SIM", "UP"]
+"tests/e2e/projects/*" = ["B", "E501", "I", "SIM", "UP"]

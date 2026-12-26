@@ -179,11 +179,13 @@ class _ExprsMixin:
         """Lower `node`, viewing a tuple of same-typed values as a list."""
         if isinstance(node, ast.Tuple) and node.elts:
             node = ast.copy_location(ast.List(elts=node.elts, ctx=ast.Load()), node)
-        it = self._lower_expr(node, cur_init)
+        return self._tuple_as_list(self._lower_expr(node, cur_init))
+
+    def _tuple_as_list(self, it: Expr) -> Expr:
         if (
             isinstance(it.ty, TupleType)
             and len(set(it.ty.elems)) == 1
-            and place_root(it) is not None
+            and (place_root(it) is not None or isinstance(it, ConstRefExpr))
             and not any(isinstance(n, (CallExpr, MethodCallExpr)) for n in walk(it))
         ):
             elem = it.ty.elems[0]
@@ -585,6 +587,8 @@ class _ExprsMixin:
                     as_list = ast.List(elts=raw_comp.elts, ctx=ast.Load())
                     raw_comp = ast.copy_location(as_list, raw_comp)
                 comp = self._lower_expr(raw_comp, cur_init)
+                if cmp_op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
+                    comp = self._tuple_as_list(comp)
                 if cmp_op in (CmpOpKind.IN, CmpOpKind.NOT_IN) and has_unknown(comp.ty):
                     # `x in seen` tells what an unannotated empty `seen` will hold.
                     if isinstance(comp.ty, DictType):

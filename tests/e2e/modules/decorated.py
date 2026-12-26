@@ -81,3 +81,25 @@ def add_n(x: int) -> int:
 
 
 print(everything([3, 1, 2]), helper(3), below(90), above(90), add_n(1))
+
+
+class Odd(ValueError):
+    """Raised by compiled code."""
+
+
+@rust
+def half(x: int) -> int:
+    if x % 2:
+        raise Odd(f"odd: {x}")
+    try:
+        if x > 100:
+            raise Odd("large")
+    except Odd as exc:
+        return len(str(exc))
+    return x // 2
+
+
+try:
+    half(3)
+except Odd as exc:
+    print(type(exc) is Odd, exc, half(4), half(102))

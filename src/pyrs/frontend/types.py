@@ -6,7 +6,7 @@ import ast
 from dataclasses import dataclass, field
 
 from pyrs.errors import PyrsCompileError
-from pyrs.frontend.parser import ParsedSource
+from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.ir import (
     ArrayType,
     BinOpKind,
@@ -243,6 +243,7 @@ def _make_compile_error(
     *,
     hint: str | None = None,
 ) -> PyrsCompileError:
+    parsed = source_of(node, parsed) if node is not None else parsed
     lineno = getattr(node, "lineno", None) if node is not None else None
     col = getattr(node, "col_offset", None) if node is not None else None
     end_col = getattr(node, "end_col_offset", None) if node is not None else None
