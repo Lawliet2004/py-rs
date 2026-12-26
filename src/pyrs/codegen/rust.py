@@ -9,6 +9,7 @@ from dataclasses import replace
 
 from pyrs.codegen.arrays import _ArraysMixin
 from pyrs.codegen.builtins import _BuiltinsMixin
+from pyrs.codegen.bytes import BYTES_SUPPORT, _BytesMixin
 from pyrs.codegen.classes import GENERATOR_CLASS, _ClassesMixin, _opaque_repr
 from pyrs.codegen.exprs import _ExprsMixin
 from pyrs.codegen.helpers import (
@@ -17,6 +18,7 @@ from pyrs.codegen.helpers import (
     EXC_PARENTS,
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
+    FROZEN_SET_SUPPORT,
     IN_PLACE_SUPPORT,
     PYTHON_ERROR,
     VAR_TUPLE_SUPPORT,
@@ -25,13 +27,15 @@ from pyrs.codegen.helpers import (
     _strip_outer_parens,
 )
 from pyrs.codegen.methods import _MethodsMixin
-from pyrs.codegen.runtime_source import array_module, inline_runtime
+from pyrs.codegen.runtime_source import array_module, byte_module, inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
 from pyrs.frontend.effects import field_effects, iteration_changes
 from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
     RUNS_PYTHON,
     ArrayType,
+    ByteArrayType,
+    BytesType,
     CallExpr,
     ClassIR,
     ClassType,
@@ -44,6 +48,7 @@ from pyrs.ir import (
     Expr,
     ExprStmt,
     FieldAccessExpr,
+    FrozenSetType,
     FunctionIR,
     IfExpExpr,
     IndexExpr,
@@ -106,6 +111,7 @@ def _has_var_tuple(ty: PyrsType) -> bool:
 
 class _RustEmitter(
     _ArraysMixin,
+    _BytesMixin,
     _ClassesMixin,
     _StmtsMixin,
     _ExprsMixin,
@@ -144,13 +150,17 @@ class _RustEmitter(
         self._tmp_counter = 0
         self._recursive_fns: set[str] = set()
         self._writes_back = False
+        self._python_frozen = False  # whether a `frozenset` goes to or comes from Python
+        self._python_bytes = False  # whether `bytes` go to or come from Python
         self._var_tuples = False  # whether a `tuple[T, ...]` goes to or comes from Python
         self._inner_arrays = False  # whether arrays go there inside of other values
         self._clones: frozenset[str] = frozenset()
         self._cursors: frozenset[str] = frozenset()
         self._calls_python = any(
             isinstance(n, CallExpr)
-            and n.func_name.startswith((*RUNS_PYTHON, "np:call:", "np:solid:", "np:join:"))
+            and n.func_name.startswith(
+                (*RUNS_PYTHON, "np:call:", "np:solid:", "np:join:", "bytes:decode")
+            )
             for n in walk((module.functions, module.classes))
         )
         # CPython 3.12 switched float sum() to compensated summation.
@@ -216,7 +226,7 @@ class _RustEmitter(
         for ce in self.module.exceptions:
             if self._exc_ancestors(ce.name) & target_set:
                 pats.append(f"CoreError::Custom({ce.exc_id}_u32, _)")
-        return " | ".join(pats) if pats else "_"
+        return " | ".join(pats)
 
     def _bail(self, err_code: str) -> str:
         """Diverging Rust expression that raises `err_code` from the current position."""
@@ -478,7 +488,7 @@ class _RustEmitter(
 
     def _contains_class(self, ty: PyrsType) -> bool:
         """Whether values look different on the Python side and need converting."""
-        if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType)):
+        if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType, FrozenSetType)):
             return True
         if isinstance(ty, (ListType, SetType)):
             return self._contains_class(ty.elem)
@@ -498,11 +508,19 @@ class _RustEmitter(
         if isinstance(ty, ArrayType):
             self._inner_arrays = True
             return f"PyArrayValue<{ty.rust_type()}>"
+        if isinstance(ty, BytesType):
+            self._use_helper("bytes")
+            self._python_bytes = True
+            return "PyByteList" if isinstance(ty, ByteArrayType) else "PyByteString"
         if isinstance(ty, VarTupleType):
             self._var_tuples = True
             return f"PyVarTuple<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, ListType):
             return f"Vec<{self._py_rust_type(ty.elem)}>"
+        if isinstance(ty, FrozenSetType):
+            self._python_frozen = True
+            self._use_helper("FrozenSet")
+            return f"PyFrozenValue<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, SetType):
             return f"std::collections::HashSet<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, DictType):
@@ -526,8 +544,13 @@ class _RustEmitter(
             return f"({expr}).into()"
         if isinstance(ty, ArrayType):
             return f"({expr}).0"
+        if isinstance(ty, BytesType):
+            return f"({expr}).0"
         if isinstance(ty, VarTupleType):
             return self._py_to_core(ListType(ty.elem), f"({expr}).0")
+        if isinstance(ty, FrozenSetType):
+            plain = self._py_to_core(SetType(ty.elem), f"({expr}).0")
+            return f"core_impl::FrozenSet({plain})"
         if isinstance(ty, SetType):
             inner = self._py_to_core(ty.elem, "__v")
             return f"({expr}).into_iter().map(|__v| {inner}).collect::<{ty.rust_type()}>()"
@@ -560,8 +583,12 @@ class _RustEmitter(
             return f"Py{ty.enum_name}::from({expr})"
         if isinstance(ty, ArrayType):
             return f"PyArrayValue({expr})"
+        if isinstance(ty, BytesType):
+            return f"{self._py_rust_type(ty)}({expr})"
         if isinstance(ty, VarTupleType):
             return f"PyVarTuple({self._core_to_py(ListType(ty.elem), expr)})"
+        if isinstance(ty, FrozenSetType):
+            return f"PyFrozenValue({self._core_to_py(SetType(ty.elem), f'({expr}).0')})"
         if isinstance(ty, SetType):
             inner = self._core_to_py(ty.elem, "__v")
             made = self._py_rust_type(ty)
@@ -591,7 +618,10 @@ class _RustEmitter(
         self._use_helper("PyRepr")
         if not _has_var_tuple(ty):
             return f"PyRepr::py_repr({ref})"
-        self._use_helper("VarTuple")
+        if any(isinstance(t, BytesType) for t in walk(ty)):
+            self._use_helper("bytes")
+        if any(isinstance(t, VarTupleType) and not isinstance(t, BytesType) for t in walk(ty)):
+            self._use_helper("VarTuple")
         return f"PyRepr::py_repr(&{self._with_tuples(ty, f'(*{ref}).clone()')})"
 
     def _with_tuples(self, ty: PyrsType, expr: str) -> str:
@@ -607,6 +637,9 @@ class _RustEmitter(
             key, value = self._with_tuples(ty.key, "__k"), self._with_tuples(ty.value, "__v")
             made = "indexmap::IndexMap<_, _>"
             return f"({expr}).into_iter().map(|(__k, __v)| ({key}, {value})).collect::<{made}>()"
+        if isinstance(ty, BytesType):
+            kind = "ByteList" if isinstance(ty, ByteArrayType) else "ByteString"
+            return f"bytes::{kind}({expr})"
         assert isinstance(ty, (ListType, SetType))
         inner = f"({expr}).into_iter().map(|__v| {self._with_tuples(ty.elem, '__v')})"
         if isinstance(ty, VarTupleType):
@@ -674,6 +707,14 @@ class _RustEmitter(
         class_blocks = [self._emit_core_class(cls) for cls in self.module.classes]
         func_blocks = [self._emit_core_function(fn) for fn in self.module.functions]
         const_lines = [self._emit_constant(c) for c in self.module.constants]
+        exported_constants: list[str] = []
+        for c in self.module.constants:
+            value = f"core_impl::{_rust_ident(c.name)}"
+            if not isinstance(c.ty, Type):
+                value = f"std::sync::LazyLock::force(&{value}).clone()"
+                value = self._core_to_py(c.ty, value)
+                self._py_rust_type(c.ty)  # tells what the module needs for such values
+            exported_constants.append(f'        m.add("{c.name}", {value})?;')
         exported = [cls for cls in self.module.classes if cls.exported]
         py_blocks = [self._emit_py_class(cls) for cls in exported]
         if any(m.iterator for cls in exported for m in cls.methods):
@@ -691,6 +732,8 @@ class _RustEmitter(
         array_helpers = [ARRAY_HELPER_DEFS[h] for h in self._helpers if h in ARRAY_HELPER_DEFS]
         if "arrays" in self._helpers:
             array_helpers.append(array_module())
+        if "bytes" in self._helpers:
+            array_helpers.append(byte_module())
         core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
         body = "\n".join([*core_blocks, *py_blocks])
 
@@ -755,11 +798,7 @@ class _RustEmitter(
             ]
             if asks_version:
                 lines.append("        core_impl::set_python_version(m.py().version_info().minor);")
-            for c in self.module.constants:
-                value = f"core_impl::{_rust_ident(c.name)}"
-                if not isinstance(c.ty, Type):
-                    value = f"std::sync::LazyLock::force(&{value}).clone()"
-                lines.append(f'        m.add("{c.name}", {value})?;')
+            lines += exported_constants
             lines += ["        Ok(())", "    }"]
         lines += [
             "",
@@ -778,6 +817,10 @@ class _RustEmitter(
             lines += ["", VAR_TUPLE_SUPPORT]
         if self._inner_arrays:
             lines += ["", ARRAY_VALUE_SUPPORT]
+        if self._python_frozen:
+            lines += ["", FROZEN_SET_SUPPORT]
+        if self._python_bytes:
+            lines += ["", BYTES_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
             lines += ["", block]
         lines += ["}", ""]

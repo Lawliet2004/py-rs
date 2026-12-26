@@ -1691,6 +1691,64 @@ impl<T: PyRepr> PyRepr for std::collections::HashSet<T> {
     }
 }
 
+/// Feeds the elements to `state` in a way that does not depend on their order.
+pub fn hash_unordered<T: std::hash::Hash, H: std::hash::Hasher>(
+    items: &std::collections::HashSet<T>,
+    state: &mut H,
+) {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut sum = items.len() as u64;
+    for x in items {
+        let mut one = DefaultHasher::new();
+        x.hash(&mut one);
+        sum = sum.wrapping_add(one.finish());
+    }
+    state.write_u64(sum);
+}
+
+/// `frozenset`: a set that cannot change and can be a key.
+#[derive(Debug, Clone)]
+pub struct FrozenSet<T>(pub std::collections::HashSet<T>);
+
+impl<T> std::ops::Deref for FrozenSet<T> {
+    type Target = std::collections::HashSet<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Eq + std::hash::Hash> PartialEq for FrozenSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: Eq + std::hash::Hash> Eq for FrozenSet<T> {}
+
+impl<T: std::hash::Hash> std::hash::Hash for FrozenSet<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        hash_unordered(&self.0, state);
+    }
+}
+
+impl<T: Eq + std::hash::Hash> FromIterator<T> for FrozenSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        FrozenSet(items.into_iter().collect())
+    }
+}
+
+impl<T: PyRepr> PyRepr for FrozenSet<T> {
+    fn py_repr(&self) -> String {
+        let shown = if self.0.is_empty() {
+            String::new()
+        } else {
+            self.0.py_repr()
+        };
+        format!("frozenset({shown})")
+    }
+}
+
 macro_rules! impl_py_repr_tuple {
     ($($name:ident . $idx:tt),+) => {
         impl<$($name: PyRepr),+> PyRepr for ($($name,)+) {

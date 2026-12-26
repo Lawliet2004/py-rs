@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.bytes import is_bytes
 from pyrs.frontend.generators import UsesGenerator
 from pyrs.frontend.library import load_library
 from pyrs.ir import (
     ArrayType,
     BoolOpExpr,
     BoolOpKind,
+    BytesType,
     CallExpr,
     ClassType,
     ConstExpr,
@@ -17,6 +19,7 @@ from pyrs.ir import (
     DequeType,
     DictType,
     Expr,
+    FrozenSetType,
     ListType,
     MethodCallExpr,
     OptionalType,
@@ -41,6 +44,17 @@ class NotAList(Exception):
     def __init__(self, place: str) -> None:
         super().__init__(place)
         self.place = place
+
+
+_SET_CHANGES = frozenset(
+    "add remove discard pop clear update difference_update intersection_update "
+    "symmetric_difference_update".split()
+)
+
+
+def same_elements(a: PyrsType, b: PyrsType) -> bool:
+    """Whether `a` and `b` are both sets, frozen or not, of the same type of elements."""
+    return isinstance(a, SetType) and isinstance(b, SetType) and a.elem == b.elem
 
 
 class _MethodsMixin:
@@ -122,6 +136,9 @@ class _MethodsMixin:
             if made is None or node.keywords:
                 raise self._err(node, "str.maketrans() needs one dict or two or three strings")
             return self._lower_generic_call(made, node, cur_init)
+        number = self._int_conversion(node, cur_init)
+        if number is not None:
+            return number
         receiver = self._lower_expr(inner, cur_init)
         if method == "translate" and receiver.ty == Type.STR and len(node.args) == 1:
             return self._translated(node, cur_init)
@@ -140,6 +157,13 @@ class _MethodsMixin:
             return self._lower_deque_method(receiver, node, cur_init)
         if isinstance(receiver.ty, ArrayType):
             return self._array_method(receiver, node, cur_init)
+        if isinstance(receiver.ty, FrozenSetType) and method in _SET_CHANGES:
+            raise self._err(node, f"'frozenset' object has no attribute '{method}'")
+        if is_bytes(receiver.ty):
+            return self._bytes_method(receiver, node, cur_init)
+        if method == "encode" and receiver.ty == Type.STR and self._is_utf8(node.args):
+            if not node.keywords:
+                return CallExpr("bytes:encode", (receiver,), BytesType(Type.INT), is_builtin=True)
         generator = self._generator_method(receiver.ty, method)
         if generator is not None:
             raise UsesGenerator(node, generator, method=True)
@@ -287,7 +311,7 @@ class _MethodsMixin:
                 if len(node.args) != 1:
                     raise self._err(node, f"set.{method}() expects 1 set argument")
                 other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
-                if other.ty != receiver.ty:
+                if not same_elements(other.ty, receiver.ty):
                     raise self._err(
                         node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
                     )
@@ -298,7 +322,7 @@ class _MethodsMixin:
                 if len(node.args) != 1:
                     raise self._err(node, f"set.{method}() expects 1 set argument")
                 other = self._lower_expr(node.args[0], cur_init, expected_ty=receiver.ty)
-                if other.ty != receiver.ty:
+                if not same_elements(other.ty, receiver.ty):
                     raise self._err(
                         node.args[0], f"set.{method}() expects '{receiver.ty}', got '{other.ty}'"
                     )

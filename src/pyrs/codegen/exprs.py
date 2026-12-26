@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import TypeGuard
 
 from pyrs.codegen.helpers import (
@@ -20,6 +21,8 @@ from pyrs.ir import (
     BinOpKind,
     BoolOpExpr,
     BoolOpKind,
+    ByteArrayType,
+    BytesType,
     CallExpr,
     CmpOpKind,
     CompareExpr,
@@ -32,6 +35,7 @@ from pyrs.ir import (
     DictType,
     Expr,
     FieldAccessExpr,
+    FrozenSetType,
     FStringExpr,
     GenReduceExpr,
     IfExpExpr,
@@ -166,6 +170,9 @@ class _ExprsMixin:
             inner = self._prop(f"({ref_v}).as_ref().ok_or_else(|| {self._none_error(expr)})")
             return f"(*({inner}))" if expr.ty.is_copy else f"({inner}).clone()"
 
+        if isinstance(expr, SetLitExpr) and isinstance(expr.ty, FrozenSetType):
+            plain = SetLitExpr(expr.elements, SetType(expr.ty.elem))
+            return self._frozen(self._emit_expr(plain, checked=checked))
         if isinstance(expr, SetLitExpr):
             if not expr.elements:
                 return "std::collections::HashSet::new()"
@@ -333,6 +340,10 @@ class _ExprsMixin:
                 helper = self._use_helper(helper)
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
                 idx = self._emit_expr(expr.index, checked=checked)
+                if isinstance(expr.value.ty, BytesType):
+                    self._use_helper("bytes")
+                    kind = "bytearray " if isinstance(expr.value.ty, ByteArrayType) else ""
+                    return self._prop(f'bytes::get({ref_val}, {idx}, "{kind}index out of range")')
                 return self._prop(f"{helper}({ref_val}, {idx})")
             if isinstance(expr.index, PositionExpr):
                 found = self._emit_borrow(expr, checked=checked)
@@ -489,6 +500,10 @@ class _ExprsMixin:
             return f'(if {code} {{ "True".to_string() }} else {{ "False".to_string() }})'
         return self._repr_of(expr.ty, self._emit_ref_expr(expr, checked=checked))
 
+    def _frozen(self, code: str) -> str:
+        self._use_helper("FrozenSet")
+        return f"crate::core_impl::FrozenSet({code})"
+
     def _emit_fstring(self, expr: FStringExpr, *, checked: bool) -> str:
         if all(isinstance(part, str) for part in expr.parts):
             return _rust_string_literal("".join(p for p in expr.parts if isinstance(p, str)))
@@ -541,6 +556,9 @@ class _ExprsMixin:
                     n_c = self._emit_expr(expr.left, checked=checked)
                     l_ref = self._emit_ref_expr(expr.right, checked=checked)
                 return f"{helper}({l_ref}, {n_c})"
+        if isinstance(expr.ty, FrozenSetType):
+            plain = replace(expr, ty=SetType(expr.ty.elem))
+            return self._frozen(self._emit_binop(plain, checked=checked))
         if isinstance(expr.ty, SetType):
             l_ref = self._emit_ref_expr(expr.left, checked=checked)
             r_ref = self._emit_ref_expr(expr.right, checked=checked)

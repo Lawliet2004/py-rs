@@ -13,6 +13,7 @@ from typing import Any
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.arrays import _ArraysMixin
 from pyrs.frontend.builtins import _BuiltinsMixin
+from pyrs.frontend.bytes import _BytesMixin
 from pyrs.frontend.calls import Instances, Nested, _CallsMixin
 from pyrs.frontend.classes import (
     ALLOWED_DUNDERS,
@@ -98,6 +99,7 @@ class _FunctionLowerer(
     _ExprsMixin,
     _ArraysMixin,
     _BuiltinsMixin,
+    _BytesMixin,
     _MethodsMixin,
     _MoreMethodsMixin,
     _ObjectsMixin,

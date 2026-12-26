@@ -9,7 +9,7 @@ from pyrs.codegen.helpers import (
     _rust_str,
     _strip_outer_parens,
 )
-from pyrs.frontend.types import BUILTIN_EXCEPTIONS
+from pyrs.frontend.types import CAUGHT_EXCEPTIONS
 from pyrs.frontend.updating import updated_argument
 from pyrs.ir import (
     ArrayType,
@@ -941,9 +941,12 @@ class _StmtsMixin:
             err_bind = self._next_tmp("exc")
             if self._calls_python and h.exc_names and pat != "_":
                 self._use_helper("python_error")
-                names = ", ".join(f'"{n}"' for n in h.exc_names if n in BUILTIN_EXCEPTIONS)
+                names = ", ".join(f'"{n}"' for n in h.exc_names if n in CAUGHT_EXCEPTIONS)
                 caught = f"{self._use_helper('python_error_is')}(&{err_bind}, &[{names}])"
-                arm_pat = f"Err({err_bind}) if matches!(&{err_bind}, {pat}) || {caught}"
+                known = f"matches!(&{err_bind}, {pat}) || " if pat else ""
+                arm_pat = f"Err({err_bind}) if {known}{caught}"
+            elif not pat:
+                arm_pat = f"Err({err_bind}) if false"  # nothing here raises it
             elif pat == "_":
                 arm_pat = f"Err({err_bind})"
             elif " | " in pat:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from pyrs.ir import (
     ArrayType,
+    BytesType,
     ClassIR,
     ClassType,
     DictType,
+    FrozenSetType,
     ListType,
     ModuleIR,
     OptionalType,
@@ -23,10 +25,14 @@ from pyrs.ir import (
 def _pyi_type(ty: PyrsType) -> str:
     if isinstance(ty, Type):
         return ty.value
-    if isinstance(ty, VarTupleType):
+    if isinstance(ty, VarTupleType) and not isinstance(ty, BytesType):
         return f"tuple[{_pyi_type(ty.elem)}, ...]"
     if isinstance(ty, ListType):
         return f"list[{_pyi_type(ty.elem)}]"
+    if isinstance(ty, BytesType):
+        return str(ty)
+    if isinstance(ty, FrozenSetType):
+        return f"frozenset[{_pyi_type(ty.elem)}]"
     if isinstance(ty, SetType):
         return f"set[{_pyi_type(ty.elem)}]"
     if isinstance(ty, DictType):

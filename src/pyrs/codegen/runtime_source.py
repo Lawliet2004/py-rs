@@ -38,7 +38,7 @@ def _item_name(text: str) -> str:
     impl = _IMPL_RE.search(text)
     if impl is not None:
         # `impl PyRepr for X` belongs to the trait; `impl Iterator for PyRange` to the type.
-        own = impl.group(2) == "VarTuple"
+        own = impl.group(2) in ("VarTuple", "FrozenSet")
         return "PyRepr" if impl.group(1) == "PyRepr" and not own else impl.group(2)
     match = _NAME_RE.search(text)
     if match is None:
@@ -73,6 +73,13 @@ def array_module() -> str:
     """The NumPy operations, as a module inside `core_impl`."""
     source = (RUNTIME_DIR / "arrays.rs").read_text(encoding="utf-8")
     return f"    #[allow(dead_code)]\n    mod arrays {{\n{_indent(_indent(source))}\n    }}"
+
+
+@lru_cache(maxsize=1)
+def byte_module() -> str:
+    """The operations of `bytes`, as a module inside `core_impl`."""
+    source = (RUNTIME_DIR / "bytes.rs").read_text(encoding="utf-8")
+    return f"    #[allow(dead_code)]\n    pub mod bytes {{\n{_indent(_indent(source))}\n    }}"
 
 
 def used_variants(code: str) -> tuple[str, ...]:

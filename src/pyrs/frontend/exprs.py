@@ -6,8 +6,10 @@ import ast
 import math
 from dataclasses import replace
 
+from pyrs.frontend.bytes import is_bytes
 from pyrs.frontend.fstring import format_spec_error
 from pyrs.frontend.generators import UsesGenerator
+from pyrs.frontend.methods import same_elements
 from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     BINOP_MAP,
@@ -321,6 +323,8 @@ class _ExprsMixin:
                 return ConstExpr(val, Type.FLOAT)
             if isinstance(val, str):
                 return ConstExpr(val, Type.STR)
+            if isinstance(val, bytes):
+                return self._bytes_constant(val)
             if val is None:
                 return ConstExpr(None, Type.VOID)
             raise self._err(node, f"Unsupported constant literal type '{type(val).__name__}'")
@@ -709,6 +713,14 @@ class _ExprsMixin:
                     on_array = self._array_compare(cmp_op, left, comp, node)
                     if on_array is not None:
                         return on_array
+                    if cmp_op in (CmpOpKind.IN, CmpOpKind.NOT_IN) and is_bytes(comp.ty):
+                        found = self._in_bytes(left, comp, node)
+                        if cmp_op == CmpOpKind.IN:
+                            return found
+                        return UnaryOpExpr(UnaryOpKind.NOT, found, Type.BOOL)
+                    on_sets = self._set_compare(cmp_op, left, comp)
+                    if on_sets is not None:
+                        return on_sets
                     special = self._class_compare(cmp_op, left, comp, node)
                     if special is not None:
                         return special
@@ -1148,7 +1160,7 @@ class _ExprsMixin:
                 return replace(val, ty=target_ty)
             if isinstance(val, DictLitExpr) and isinstance(target_ty, DictType):
                 return replace(val, ty=target_ty)
-            if isinstance(val, SetLitExpr) and isinstance(target_ty, SetType):
+            if isinstance(val, SetLitExpr) and type(target_ty) is SetType:
                 return replace(val, ty=target_ty)
         if target_ty == Type.FLOAT and val.ty == Type.INT:
             return CallExpr("float", (val,), Type.FLOAT, is_builtin=True)
@@ -1210,7 +1222,8 @@ class _ExprsMixin:
             return left
         if (
             isinstance(left, SetType)
-            and left == right
+            and isinstance(right, SetType)
+            and left.elem == right.elem
             and op in (BinOpKind.BIT_OR, BinOpKind.BIT_AND, BinOpKind.SUB, BinOpKind.BIT_XOR)
         ):
             return left
@@ -1238,6 +1251,27 @@ class _ExprsMixin:
         if left == Type.FLOAT or right == Type.FLOAT:
             return Type.FLOAT
         return Type.INT
+
+    @staticmethod
+    def _set_compare(op: CmpOpKind, left: Expr, right: Expr) -> Expr | None:
+        """`a <= b` for sets asks whether `a` is a subset; a `frozenset` can equal a `set`."""
+        if not same_elements(left.ty, right.ty):
+            return None
+        if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ) and left.ty == right.ty:
+            return None
+        if op in (CmpOpKind.GT, CmpOpKind.GT_E):
+            left, right = right, left
+            op = CmpOpKind.LT if op == CmpOpKind.GT else CmpOpKind.LT_E
+        if op not in (CmpOpKind.LT, CmpOpKind.LT_E, CmpOpKind.EQ, CmpOpKind.NOT_EQ):
+            return None
+        subset: Expr = MethodCallExpr(left, "issubset", (right,), Type.BOOL)
+        if op == CmpOpKind.LT_E:
+            return subset
+        sizes = tuple(CallExpr("len", (e,), Type.INT, is_builtin=True) for e in (left, right))
+        same = CmpOpKind.NOT_EQ if op == CmpOpKind.LT else CmpOpKind.EQ
+        size = CompareExpr(sizes[0], (same,), (sizes[1],), Type.BOOL)
+        both = CallExpr("__and", (subset, size), Type.BOOL, is_builtin=True)
+        return UnaryOpExpr(UnaryOpKind.NOT, both, Type.BOOL) if op == CmpOpKind.NOT_EQ else both
 
     def _mixed_equality(
         self, op: CmpOpKind, left: Expr, right: Expr, node: ast.Compare

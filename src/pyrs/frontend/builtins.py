@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 
 from pyrs.frontend.arrays import ARRAY_REDUCTIONS
+from pyrs.frontend.bytes import is_bytes
 from pyrs.frontend.generators import UsesGenerator
 from pyrs.frontend.generic_classes import GenericClass
 from pyrs.frontend.library import load_library
@@ -31,6 +32,7 @@ from pyrs.ir import (
     DictLitExpr,
     DictType,
     Expr,
+    FrozenSetType,
     GenReduceExpr,
     IsInstanceExpr,
     ListLitExpr,
@@ -96,7 +98,10 @@ class _BuiltinsMixin:
         if func.attr in ARRAY_REDUCTIONS:
             return True
         known = any(func.attr in m.methods for m in self.module_classes.values())
-        return known or func.attr in ("sort", "split", "rsplit", "replace", "update")
+        return known or func.attr in (
+            *("sort", "split", "rsplit", "replace", "update"),
+            *("from_bytes", "to_bytes"),
+        )
 
     def _lower_call(
         self,
@@ -280,9 +285,23 @@ class _BuiltinsMixin:
             return IsInstanceExpr(value=val_ir, target_tys=tuple(target_tys), ty=Type.BOOL)
 
         # `set()` empty set constructor
+        if name == "frozenset":
+            if not node.args and isinstance(expected_ty, FrozenSetType):
+                return SetLitExpr(elements=(), ty=expected_ty)
+            if len(node.args) != 1:
+                raise self._err(node, "An empty frozenset() needs a type annotation")
+            given = self._lower_expr(node.args[0], cur_init)
+            if isinstance(given.ty, FrozenSetType):
+                return given
+            if not isinstance(given.ty, SetType):
+                func = ast.copy_location(ast.Name("set", ast.Load()), node)
+                made = ast.copy_location(ast.Call(func, node.args, []), node)
+                given = self._lower_call(made, cur_init)
+            assert isinstance(given.ty, SetType)
+            return CallExpr("frozenset", (given,), FrozenSetType(given.ty.elem), is_builtin=True)
         if name == "set":
             if len(node.args) == 0:
-                if isinstance(expected_ty, SetType):
+                if type(expected_ty) is SetType:
                     return SetLitExpr(elements=(), ty=expected_ty)
                 if self.infer_empty:
                     return SetLitExpr(elements=(), ty=SetType(Type.UNKNOWN))
@@ -513,12 +532,18 @@ class _BuiltinsMixin:
                     return CallExpr("list", (it,), ListType(it.ty.elem), is_builtin=True)
                 return it
             raise self._err(node, "list() expects 0 or 1 arguments")
+        if name in ("bytes", "bytearray"):
+            return self._make_bytes(name, node, cur_init)
         if name == "tuple":
             if len(args) == 0:
                 return self._lower_expr(
                     ast.copy_location(ast.Tuple([], ast.Load()), node), cur_init, expected_ty
                 )
-            if len(args) == 1 and isinstance(args[0].ty, (TupleType, VarTupleType)):
+            if (
+                len(args) == 1
+                and not is_bytes(args[0].ty)
+                and isinstance(args[0].ty, (TupleType, VarTupleType))
+            ):
                 return args[0]
             if len(args) == 1:
                 it = self._lower_iterable(node.args[0], cur_init)

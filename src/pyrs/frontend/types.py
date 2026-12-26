@@ -11,6 +11,8 @@ from pyrs.frontend.parser import ParsedSource, source_of
 from pyrs.ir import (
     ArrayType,
     BinOpKind,
+    ByteArrayType,
+    BytesType,
     CallableType,
     ClassType,
     CmpOpKind,
@@ -18,6 +20,7 @@ from pyrs.ir import (
     DictType,
     Expr,
     FieldIR,
+    FrozenSetType,
     ListType,
     OptionalType,
     PyrsType,
@@ -52,6 +55,8 @@ TYPE_MAP: dict[str, Type] = {
     "float": Type.FLOAT,
     "bool": Type.BOOL,
     "str": Type.STR,
+    "bytes": BytesType(Type.INT),
+    "bytearray": ByteArrayType(Type.INT),
     "None": Type.VOID,
 }
 
@@ -75,6 +80,8 @@ BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
     }
 )
 
+# Only Python itself raises these, from something that compiled code called.
+CAUGHT_EXCEPTIONS = BUILTIN_EXCEPTIONS | {"UnicodeError", "UnicodeDecodeError"}
 RAISABLE_BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
     {
         "ValueError",
@@ -533,7 +540,7 @@ def _parse_type_annotation(
                 known_classes=known_classes,
             )
             return DequeType(elem_ty) if container in ("deque", "Deque") else ListType(elem_ty)
-        if container in ("set", "Set"):
+        if container in ("set", "Set", "frozenset", "FrozenSet"):
             elem_ty = _parse_type_annotation(
                 node.slice,
                 parsed=parsed,
@@ -548,7 +555,7 @@ def _parse_type_annotation(
                     f"Set element type '{elem_ty}' is not hashable",
                     hint="Use int, bool, str, or tuples of hashable types as set elements",
                 )
-            return SetType(elem_ty)
+            return (FrozenSetType if container.lower() == "frozenset" else SetType)(elem_ty)
         if container in ("tuple", "Tuple"):
             if isinstance(node.slice, ast.Tuple):
                 if not node.slice.elts:
@@ -621,8 +628,8 @@ def _parse_type_annotation(
         parsed,
         node,
         f"Unsupported type annotation: {ast.unparse(node)}",
-        hint="Supported types: int, float, bool, str, list[T], tuple[...], dict[K, V]"
-        + (", None" if allow_none else ""),
+        hint="Supported types: int, float, bool, str, bytes, list[T], tuple[...], dict[K, V], "
+        "set[T], T | None, NumPy arrays, and your own classes" + (", None" if allow_none else ""),
     )
 
 

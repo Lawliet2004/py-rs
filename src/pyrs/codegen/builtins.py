@@ -364,6 +364,10 @@ class _BuiltinsMixin:
             return f"*{code}" if expr.ty.is_copy else f"({code}).clone()"
         if name.startswith("np:"):
             return self._emit_array_op(expr, checked=checked)
+        if name == "frozenset":
+            return self._frozen(self._emit_copied(expr.args[0], checked=checked))
+        if name.startswith("bytes:"):
+            return self._emit_bytes_op(expr, checked=checked)
         if name == "__print":
             text = self._emit_ref_expr(expr.args[0], checked=checked)
             flush = self._emit_expr(expr.args[1], checked=checked)

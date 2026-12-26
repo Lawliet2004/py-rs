@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.methods import same_elements
 from pyrs.ir import (
     BoolOpExpr,
     BoolOpKind,
@@ -183,7 +184,7 @@ class _MoreMethodsMixin:
                 raise self._err(raw, f"Set element type '{items.ty.elem}' is not hashable")
             other = CallExpr("set", (items,), SetType(items.ty.elem), is_builtin=True)
         self._refine(node.func.value, other.ty)
-        if other.ty != receiver.ty:
+        if not same_elements(other.ty, receiver.ty):
             raise self._err(raw, f"set.{method}() expects '{receiver.ty}', got '{other.ty}'")
         if method == "update" or in_place:
             self._lower_place(node.func.value, cur_init)

@@ -182,6 +182,44 @@ ARRAY_VALUE_SUPPORT = """\
         }
     }"""
 
+FROZEN_SET_SUPPORT = """\
+    #[derive(PartialEq, Eq)]
+    struct PyFrozenValue<T: Eq + std::hash::Hash>(std::collections::HashSet<T>);
+
+    impl<T: Eq + std::hash::Hash> std::hash::Hash for PyFrozenValue<T> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            core_impl::hash_unordered(&self.0, state);
+        }
+    }
+
+    impl<'a, 'py, T> FromPyObject<'a, 'py> for PyFrozenValue<T>
+    where
+        T: pyo3::conversion::FromPyObjectOwned<'py> + Eq + std::hash::Hash,
+    {
+        type Error = PyErr;
+
+        fn extract(ob: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+            let items = ob.cast::<pyo3::types::PyFrozenSet>()?;
+            let read = items.iter().map(|x| x.extract::<T>().map_err(Into::into));
+            Ok(PyFrozenValue(read.collect::<PyResult<_>>()?))
+        }
+    }
+
+    impl<'py, T> IntoPyObject<'py> for PyFrozenValue<T>
+    where
+        T: IntoPyObject<'py> + Eq + std::hash::Hash,
+    {
+        type Target = pyo3::types::PyFrozenSet;
+        type Output = Bound<'py, pyo3::types::PyFrozenSet>;
+        type Error = PyErr;
+
+        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+            use pyo3::IntoPyObjectExt;
+            let made = self.0.into_iter().map(|x| x.into_bound_py_any(py));
+            pyo3::types::PyFrozenSet::new(py, made.collect::<PyResult<Vec<_>>>()?)
+        }
+    }"""
+
 VAR_TUPLE_SUPPORT = """\
     #[derive(PartialEq, Eq, Hash)]
     struct PyVarTuple<T>(Vec<T>);

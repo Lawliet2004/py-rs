@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from pyrs.codegen.helpers import (
     _rust_ident,
 )
@@ -10,6 +12,7 @@ from pyrs.ir import (
     DequeType,
     DictType,
     Expr,
+    FrozenSetType,
     ListType,
     MethodCallExpr,
     NoneExpr,
@@ -58,6 +61,14 @@ class _MethodsMixin:
         if method == "extend":
             pre, other = self._hoist_other(expr, checked=checked)
             return self._block(pre, f"({place}).extend(({other}).iter().cloned())")
+        if method == "set_byte":
+            self._use_helper("bytes")
+            pre_i, idx = self._hoist(expr.args[0], checked=checked)
+            pre_v, val = self._hoist(expr.args[1], checked=checked)
+            return self._block(pre_i + pre_v, self._prop(f"bytes::set({place}, {idx}, {val})"))
+        if method == "pop_byte":
+            empty = 'CoreError::Index("pop from empty bytearray".to_string())'
+            return self._prop(f"({place}).pop().ok_or_else(|| {empty})")
         if method == "remove":
             pre, arg = self._hoist_ref(expr.args[0], checked=checked)
             return self._block(
@@ -187,7 +198,11 @@ class _MethodsMixin:
             if method == "copy":
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 return f"(*({ref_s})).clone()"
-            if method in ("union", "intersection", "difference", "symmetric_difference"):
+            combines = method in ("union", "intersection", "difference", "symmetric_difference")
+            if combines and isinstance(expr.ty, FrozenSetType):
+                plain = replace(expr, ty=SetType(expr.ty.elem))
+                return self._frozen(self._emit_method_call(plain, checked=checked))
+            if combines:
                 ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
                 ref_o = self._emit_ref_expr(expr.args[0], checked=checked)
                 return (

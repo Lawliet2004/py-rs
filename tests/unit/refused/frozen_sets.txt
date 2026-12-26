@@ -1,0 +1,18 @@
+# --- frozenset changed
+def f(a: frozenset[int]) -> int:
+    a.add(1)
+    return 1
+
+# --- set where a frozenset is declared
+def f(a: frozenset[int]) -> int:
+    x: frozenset[int] = {1}
+    return 1
+
+# --- empty set where a frozenset is declared
+def f(a: frozenset[int]) -> int:
+    x: frozenset[int] = set()
+    return 1
+
+# --- argument with frozensets changed in place
+def f(a: list[frozenset[int]]) -> None:
+    a.append(frozenset([1]))

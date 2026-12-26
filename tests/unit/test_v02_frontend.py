@@ -42,13 +42,13 @@ def test_algebraic_type_properties():
 
 
 def test_caret_diagnostic_formatting():
-    src = "def bad(x: frozenset[int]) -> int:\n    return 0\n"
+    src = "def bad(x: complex) -> int:\n    return 0\n"
     with pytest.raises(PyrsCompileError) as exc_info:
         _lower(src)
     msg = str(exc_info.value)
     assert "test_v02.py:1:11:" in msg
-    assert "1 | def bad(x: frozenset[int]) -> int:" in msg
-    assert "^^^^^^^^^^^^^^" in msg
+    assert "1 | def bad(x: complex) -> int:" in msg
+    assert msg.endswith("  |            ^^^^^^^")
 
 
 def test_cli_check_command_ok_and_error(tmp_path: Path, capsys):

@@ -17,10 +17,12 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from pyrs.ir import (
+    BytesType,
     ConstExpr,
     DictLitExpr,
     DictType,
     Expr,
+    FrozenSetType,
     ListLitExpr,
     ListType,
     NoneExpr,
@@ -32,7 +34,9 @@ from pyrs.ir import (
     TupleLitExpr,
     TupleType,
     Type,
+    VarTupleType,
     has_unknown,
+    is_mutable,
 )
 
 _MAX_STEPS = 200_000
@@ -41,7 +45,8 @@ _MAX_ITEMS = 5_000
 _FUNCTIONS = {
     name: getattr(builtins, name)
     for name in (
-        "abs all any bin bool chr dict divmod enumerate float hex int len list max min oct ord "
+        "abs all any bin bool bytes chr dict divmod enumerate float frozenset hex int len list max "
+        "min oct ord "
         "reversed round set sorted str sum tuple zip"
     ).split()
 }
@@ -181,6 +186,11 @@ def _infer(value: Any) -> PyrsType | None:
     scalars = {bool: Type.BOOL, int: Type.INT, float: Type.FLOAT, str: Type.STR}
     if type(value) in scalars:
         return scalars[type(value)]
+    if type(value) is bytes:
+        return BytesType(Type.INT)
+    if type(value) is frozenset:
+        common = _common(value)
+        return None if common is None else FrozenSetType(common)
     if type(value) is tuple:
         elems = [_infer(v) for v in value]
         if not elems or None in elems:
@@ -254,8 +264,13 @@ def literal(value: Any, ty: PyrsType) -> Expr | None:
     if isinstance(ty, TupleType) and type(value) is tuple and len(value) == len(ty.elems):
         elems = [literal(v, t) for v, t in zip(value, ty.elems, strict=True)]
         return None if None in elems else TupleLitExpr(tuple(e for e in elems if e), ty)
-    if isinstance(ty, (ListType, SetType)) and type(value) in (list, tuple, set):
-        if isinstance(ty, SetType) != (type(value) is set):
+    if isinstance(ty, BytesType) or type(value) is bytes:
+        if ty != BytesType(Type.INT) or type(value) is not bytes:
+            return None
+        return ListLitExpr(tuple(ConstExpr(b, Type.INT) for b in value), ty)
+    if isinstance(ty, (ListType, SetType)) and type(value) in (list, tuple, set, frozenset):
+        kind = {FrozenSetType: frozenset, SetType: set}.get(type(ty))
+        if (type(value) if type(value) in (set, frozenset) else None) is not kind:
             return None
         items = [literal(v, ty.elem) for v in value]
         if None in items:
@@ -274,7 +289,7 @@ def literal(value: Any, ty: PyrsType) -> Expr | None:
 def item_count(value: Any) -> int:
     if isinstance(value, dict):
         return sum(1 + item_count(v) for v in value.values())
-    if isinstance(value, (list, tuple, set)):
+    if isinstance(value, (list, tuple, set, frozenset)):
         return sum(1 + item_count(v) for v in value)
     return 0
 
@@ -302,6 +317,8 @@ _ELEMENTS = frozenset(
 def is_immutable(ty: PyrsType) -> bool:
     if isinstance(ty, OptionalType):
         return is_immutable(ty.inner)
+    if isinstance(ty, (VarTupleType, FrozenSetType)):
+        return not is_mutable(ty)
     return isinstance(ty, Type) or isinstance(ty, TupleType) and all(map(is_immutable, ty.elems))
 
 

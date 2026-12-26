@@ -126,6 +126,26 @@ class VarTupleType(ListType):
 
 
 @dataclass(frozen=True)
+class BytesType(VarTupleType):
+    """`bytes`: numbers from 0 to 255 that cannot change."""
+
+    def __str__(self) -> str:
+        return "bytes"
+
+
+@dataclass(frozen=True)
+class ByteArrayType(BytesType):
+    """`bytearray`: only `frontend/bytes.py` knows which operations may change it."""
+
+    @property
+    def is_hashable(self) -> bool:
+        return False
+
+    def __str__(self) -> str:
+        return "bytearray"
+
+
+@dataclass(frozen=True)
 class CallableType:
     """Type of a parameter that takes a function; only occurs in signatures of templates."""
 
@@ -234,6 +254,21 @@ class SetType:
 
 
 @dataclass(frozen=True)
+class FrozenSetType(SetType):
+    """`frozenset[T]`: a set that cannot change and can be a key."""
+
+    def rust_type(self) -> str:
+        return f"FrozenSet<{self.elem.rust_type()}>"
+
+    @property
+    def is_hashable(self) -> bool:
+        return self.elem.is_hashable
+
+    def __str__(self) -> str:
+        return f"frozenset[{self.elem}]"
+
+
+@dataclass(frozen=True)
 class OptionalType:
     """Typed Python Optional[T] / T | None lowered to Rust `Option<T>`."""
 
@@ -305,9 +340,13 @@ def _type_variant_tag(ty: PyrsType) -> str:
         return "Str"
     if isinstance(ty, ClassType):
         return ty.name
+    if isinstance(ty, BytesType):
+        return "ByteArray" if isinstance(ty, ByteArrayType) else "Bytes"
     if isinstance(ty, ListType):
         kind = "Seq" if isinstance(ty, VarTupleType) else "List"
         return f"{kind}{_type_variant_tag(ty.elem)}"
+    if isinstance(ty, FrozenSetType):
+        return f"Frozen{_type_variant_tag(ty.elem)}"
     if isinstance(ty, SetType):
         return f"Set{_type_variant_tag(ty.elem)}"
     if isinstance(ty, DictType):
@@ -1213,7 +1252,9 @@ MUTATING_METHODS = frozenset(
     {
         "appendleft",
         "popleft",
+        "pop_byte",
         "reorder",
+        "set_byte",
         "extendleft",
         "rotate",
         "append",
@@ -1320,13 +1361,15 @@ def is_mutable(ty: PyrsType) -> bool:
     if isinstance(ty, TupleType):
         return any(is_mutable(e) for e in ty.elems)
     if isinstance(ty, VarTupleType):
-        return is_mutable(ty.elem)
+        return isinstance(ty, ByteArrayType) or is_mutable(ty.elem)
     if isinstance(ty, OptionalType):
         return is_mutable(ty.inner)
     if isinstance(ty, UnionType):
         return any(is_mutable(v) for v in ty.variants)
     if isinstance(ty, ClassType):
         return not ty.frozen
+    if isinstance(ty, FrozenSetType):
+        return is_mutable(ty.elem)
     return isinstance(ty, (ListType, DictType, SetType, ArrayType))
 
 

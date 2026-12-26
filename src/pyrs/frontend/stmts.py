@@ -6,11 +6,12 @@ import ast
 import copy
 from dataclasses import replace
 
+from pyrs.frontend.bytes import is_bytes
 from pyrs.frontend.desugar import has_own_break
 from pyrs.frontend.narrowing import place_key
 from pyrs.frontend.types import (
     BINOP_MAP,
-    BUILTIN_EXCEPTIONS,
+    CAUGHT_EXCEPTIONS,
     RAISABLE_BUILTIN_EXCEPTIONS,
     _is_docstring_stmt,
 )
@@ -38,6 +39,7 @@ from pyrs.ir import (
     ForEnumerateStmt,
     ForRangeStmt,
     ForZipStmt,
+    FrozenSetType,
     IfStmt,
     IndexAssignStmt,
     IndexExpr,
@@ -108,6 +110,11 @@ class OuterRetype(Exception):
         self.ty = ty
 
 
+def _kind(ty: PyrsType) -> str:
+    """The name of an immutable sequence type in CPython's messages."""
+    return str(ty) if is_bytes(ty) else "tuple"
+
+
 class _StmtsMixin:
     """Statement lowering mixin for _FunctionLowerer."""
 
@@ -144,6 +151,7 @@ class _StmtsMixin:
                 cur_declared |= self._declared_by(with_stmts)
                 def_returns |= with_returns
                 continue
+            node = self._changed_frozen_set(node, cur_init)
             if isinstance(node, ast.AugAssign):
                 spelled = self._changed_by_method(node, cur_init)
                 if spelled is not None:
@@ -151,6 +159,10 @@ class _StmtsMixin:
             stored_array = self._array_statement(node, cur_init)
             if stored_array is not None:
                 stmts.append(stored_array)
+                continue
+            stored_byte = self._byte_statement(node, cur_init)
+            if stored_byte is not None:
+                stmts.append(ExprStmt(stored_byte))
                 continue
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
                 stored = self._stored_by_method(node.targets[0], node.value, cur_init)
@@ -451,7 +463,9 @@ class _StmtsMixin:
                 )
             container_ty = self.var_types[var_name]
             if isinstance(container_ty, VarTupleType):
-                raise self._err(target_node, "'tuple' object does not support item assignment")
+                raise self._err(
+                    target_node, f"'{_kind(container_ty)}' object does not support item assignment"
+                )
             if isinstance(container_ty, ListType):
                 idx = self._lower_expr(target_node.slice, cur_init)
                 if idx.ty != Type.INT:
@@ -681,7 +695,7 @@ class _StmtsMixin:
             slot_ty = fld.ty
             place = FieldAccessExpr(owner, fld.name, fld.ty, is_boxed=fld.is_boxed)
         elif isinstance(owner.ty, VarTupleType):
-            raise self._err(target, "'tuple' object does not support item assignment")
+            raise self._err(target, f"'{_kind(owner.ty)}' object does not support item assignment")
         elif isinstance(owner.ty, ListType):
             idx = self._lower_expr(target.slice, cur_init)
             if idx.ty != Type.INT:
@@ -811,7 +825,7 @@ class _StmtsMixin:
                     container_ty=cty,
                 )
             if isinstance(cty, VarTupleType):
-                raise self._err(node, "'tuple' object does not support item assignment")
+                raise self._err(node, f"'{_kind(cty)}' object does not support item assignment")
             if isinstance(cty, (ListType, DictType)):
                 op_type = type(node.op)
                 if op_type not in BINOP_MAP:
@@ -1120,6 +1134,18 @@ class _StmtsMixin:
                 self.mutated_vars.add(name)
 
         return WhileStmt(test=test, body=tuple(body_stmts), orelse=tuple(else_stmts))
+
+    def _changed_frozen_set(self, node: ast.stmt, cur_init: set[str]) -> ast.stmt:
+        """`a |= b` gives `a` a new value if it is a `frozenset`."""
+        if not isinstance(node, ast.AugAssign) or place_key(node.target) is None:
+            return node
+        read = copy.deepcopy(node.target)
+        read.ctx = ast.Load()
+        if not isinstance(self._lower_expr_or_none(read, cur_init), FrozenSetType):
+            return node
+        value = ast.BinOp(read, node.op, node.value)
+        made = ast.copy_location(ast.Assign([node.target], value), node)
+        return ast.fix_missing_locations(made)
 
     def _sort_objects(self, call: ast.expr, cur_init: set[str]) -> ast.Assign | None:
         """`xs.sort()` as `xs = sorted(xs)` where the elements are objects."""
@@ -1630,7 +1656,7 @@ class _StmtsMixin:
                 raise self._err(handler.type, "Unsupported exception handler type")
 
             for ename in exc_names:
-                if ename not in BUILTIN_EXCEPTIONS and ename not in self.module_exceptions:
+                if ename not in CAUGHT_EXCEPTIONS and ename not in self.module_exceptions:
                     raise self._err(handler, f"Unknown or unsupported exception type '{ename}'")
 
             bind_name = handler.name

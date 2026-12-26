@@ -1,0 +1,34 @@
+# --- argument changed in place
+def f(b: bytearray) -> None:
+    b.append(1)
+
+# --- bytes do not change
+def f(b: bytes) -> bytes:
+    b[0] = 1
+    return b
+
+# --- text and bytes
+def f(b: bytes) -> str:
+    return "a" + b
+
+# --- two names of a bytearray
+def f(b: bytes) -> list[int]:
+    a = bytearray(b)
+    c = a
+    c.append(1)
+    return list(a)
+
+# --- bytearray as key
+def f(b: bytes) -> dict[bytearray, int]:
+    return {}
+
+# --- slice of a bytearray replaced
+def f(b: bytes) -> bytearray:
+    a = bytearray(b)
+    a[1:2] = b"x"
+    return a
+
+# --- constant of another type
+X: bytes = [1]
+def f(b: bytes) -> bytes:
+    return X

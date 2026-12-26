@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import ast
 
+from pyrs.frontend.constants import NotConstant, evaluate, literal
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.types import (
     _make_compile_error,
 )
 from pyrs.ir import (
     MUTATING_METHODS,
+    BytesType,
     ConstExpr,
     DictType,
     Expr,
+    FrozenSetType,
     ListLitExpr,
     ListType,
     NoneExpr,
@@ -146,6 +149,8 @@ def _parse_field_default(
                 return ConstExpr(fv, Type.FLOAT), None
             if isinstance(fty, OptionalType) and fty.inner == Type.FLOAT:
                 return SomeExpr(ConstExpr(fv, Type.FLOAT), fty), None
+        if isinstance(v, bytes) and fty == BytesType(Type.INT):
+            return ListLitExpr(tuple(ConstExpr(b, Type.INT) for b in v), fty), None
         if isinstance(v, str) and not neg:
             if fty == Type.STR:
                 return ConstExpr(v, Type.STR), None
@@ -164,6 +169,13 @@ def _parse_field_default(
             return ListLitExpr(tuple(p for p in parts if p), fty), None
         if types and all(parts):
             return TupleLitExpr(tuple(p for p in parts if p), fty), None
+    if isinstance(fty, FrozenSetType):
+        try:
+            made = literal(evaluate(val_node, {}, {}), fty)
+        except NotConstant:
+            made = None
+        if made is not None:
+            return made, None
     raise _make_compile_error(
         parsed,
         val_node,

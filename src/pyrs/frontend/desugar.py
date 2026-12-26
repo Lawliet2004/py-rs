@@ -26,7 +26,9 @@ from pyrs.frontend.types import _make_compile_error
 RESERVED_PREFIX = "__pyrs_"
 
 # Builtins that consume a whole iterable, so a generator argument may be materialised first.
-_EAGER_CONSUMERS = frozenset({"min", "max", "sorted", "list", "tuple", "set", "dict", "sum"})
+_EAGER_CONSUMERS = frozenset(
+    "min max sorted list tuple set frozenset dict sum bytes bytearray".split()
+)
 
 _PERCENT_RE = re.compile(
     r"%(?:(?P<pct>%)|(?P<flags>[-0+ ]*)(?P<width>\d*)(?P<prec>\.\d+)?(?P<conv>[sdifegEGxXor]))"

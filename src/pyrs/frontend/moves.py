@@ -46,6 +46,7 @@ from pyrs.ir import (
     ForEnumerateStmt,
     ForRangeStmt,
     ForZipStmt,
+    FrozenSetType,
     FStringExpr,
     FStringPart,
     FunctionIR,
@@ -1180,7 +1181,9 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
                 and (
                     (fn.name, p.name) not in in_place
                     or fn.name in constructors
-                    or any(isinstance(t, (VarTupleType, ArrayType)) for t in walk(p.ty))
+                    or any(
+                        isinstance(t, (VarTupleType, ArrayType, FrozenSetType)) for t in walk(p.ty)
+                    )
                 )
             ):
                 raise PyrsCompileError(
