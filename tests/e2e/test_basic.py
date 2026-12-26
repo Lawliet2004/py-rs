@@ -242,7 +242,8 @@ def count_primes(limit: int) -> int:
     )
     assert proc.returncode == 0, proc.stderr
 
-    so_path = out_dir / "primes_mod.so"
+    suffix = ".pyd" if sys.platform == "win32" else ".so"
+    so_path = out_dir / f"primes_mod{suffix}"
     assert so_path.is_file()
     compiled_mod = load_extension("primes_mod", so_path)
     assert compiled_mod.is_prime(97) is True

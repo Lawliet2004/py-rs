@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 from pyrs.errors import PyrsCompileError
 from pyrs.frontend.aliasing import check_aliasing
+from pyrs.frontend.in_place import fixed_params, is_rows, is_writable, reshaped_params
 from pyrs.frontend.parser import ParsedSource
 from pyrs.ir import (
     MUTATING_METHODS,
@@ -97,18 +99,20 @@ def _move_error(
     var_name: str,
     use_line: int | None,
     moved_line: int | None,
-) -> PyrsCompileError:
+) -> _MovedError:
     actual_use = (use_line + parsed.line_offset) if use_line is not None else None
     actual_moved = (moved_line + parsed.line_offset) if moved_line is not None else None
     where = f" (moved on line {actual_moved})" if actual_moved is not None else ""
     hint_where = f" on line {actual_moved}" if actual_moved is not None else ""
-    return PyrsCompileError(
+    error = _MovedError(
         f"Use of moved value '{var_name}'{where}",
         filename=parsed.filename,
         lineno=actual_use,
         source_line=_source_line(parsed, use_line),
         hint=f"Use '{var_name}.copy()'{hint_where} if you need to keep '{var_name}'",
     )
+    error.name = var_name
+    return error
 
 
 def _stmt_always_exits(stmts: tuple[Stmt, ...]) -> bool:
@@ -124,6 +128,7 @@ def _stmt_always_exits(stmts: tuple[Stmt, ...]) -> bool:
 def _infer_param_modes(
     functions: tuple[FunctionIR, ...],
     mut_class_methods: frozenset[tuple[str, str]] = frozenset(),
+    keep: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, dict[str, ParamMode]]:
     """Infer ParamMode (BORROW, BORROW_MUT, OWNED) for every move-type parameter via fixed-point."""
     modes: dict[str, dict[str, ParamMode]] = {}
@@ -367,13 +372,17 @@ def _infer_param_modes(
                 changed |= visit_stmts(fn_name, stmt.finalbody)
             elif isinstance(stmt, ReturnStmt):
                 if stmt.value is not None:
-                    changed |= visit_expr(fn_name, stmt.value, consumed=True)
+                    kept = (
+                        isinstance(stmt.value, VarExpr) and stmt.value.name in kept_params[fn_name]
+                    )
+                    changed |= visit_expr(fn_name, stmt.value, consumed=not kept)
             elif isinstance(stmt, ExprStmt):
                 changed |= visit_expr(fn_name, stmt.value, consumed=False)
             elif isinstance(stmt, (DeclLocalStmt, BreakStmt, ContinueStmt, PassStmt)):
                 pass
         return changed
 
+    kept_params = {fn.name: (keep or {}).get(fn.name, frozenset()) for fn in functions}
     changed = True
     while changed:
         changed = False
@@ -386,6 +395,13 @@ def _infer_param_modes(
             ):
                 if m.kind != "rebind":
                     changed |= promote(fn.name, m.root, ParamMode.BORROW_MUT)
+        if not changed:
+            # Returning a parameter that turned out never to change moves it, as usual.
+            for name, params in kept_params.items():
+                unchanged = {p for p in params if modes[name].get(p) != ParamMode.BORROW_MUT}
+                if unchanged:
+                    kept_params[name] = params - unchanged
+                    changed = True
 
     return modes
 
@@ -401,12 +417,47 @@ def _call_modes(
     return tuple(modes[callee.name][p.name] for p in callee.params)
 
 
+class _MovedError(PyrsCompileError):
+    """A variable is used after its value was given away."""
+
+    name = ""
+
+
 def _check_function_moves(
     fn: FunctionIR,
     modes: dict[str, dict[str, ParamMode]],
     func_map: dict[str, FunctionIR],
     parsed: ParsedSource,
     mut_class_methods: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[FunctionIR, set[str]]:
+    """Check moves, copying values that are still needed after they were stored elsewhere.
+
+    CPython shares one object there. `check_aliasing` has already rejected every function in which
+    a copy could be told apart from that, so copying is safe. Arrays may be views and stay errors.
+    """
+    types = {p.name: p.ty for p in fn.params}
+    types |= {n.name: n.ty for n in walk(fn.body) if isinstance(n, VarExpr)}
+    clones: set[str] = set()
+    while True:
+        try:
+            checked, extra = _check_moves_once(
+                fn, modes, func_map, parsed, mut_class_methods, frozenset(clones)
+            )
+            return replace(checked, clones=frozenset(clones)), extra
+        except _MovedError as exc:
+            has_array = any(isinstance(t, ArrayType) for t in walk(types.get(exc.name)))
+            if exc.name in clones or exc.name == "self" or has_array:
+                raise
+            clones.add(exc.name)
+
+
+def _check_moves_once(
+    fn: FunctionIR,
+    modes: dict[str, dict[str, ParamMode]],
+    func_map: dict[str, FunctionIR],
+    parsed: ParsedSource,
+    mut_class_methods: frozenset[tuple[str, str]],
+    clones: frozenset[str],
 ) -> tuple[FunctionIR, set[str]]:
     """Run flow-sensitive move check on one function; return updated IR and extra mutated locals."""
     # state[var_name] = None (Live) or int (Moved at lineno, 0 if unknown)
@@ -425,6 +476,25 @@ def _check_function_moves(
         if m.kind != "rebind"
     }
 
+    def check_repeated(
+        targets: tuple[str, ...],
+        cond: Expr | None,
+        built: tuple[Expr, ...],
+        cur: dict[str, int | None],
+    ) -> None:
+        """Check the parts of a comprehension that run once per element."""
+        shadowed = {t: cur[t] for t in targets if t in cur}
+        for _ in range(2):  # a value given away by one element is missing for the next
+            for t in targets:
+                cur[t] = None
+            if cond is not None:
+                check_expr(cond, cur, consumed=False)
+            for e in built:
+                check_expr(e, cur, consumed=True)
+        for t in targets:
+            del cur[t]
+        cur.update(shadowed)
+
     def check_expr(expr: Expr, cur: dict[str, int | None], *, consumed: bool) -> None:
         if isinstance(expr, VarExpr):
             if expr.ty.is_move_type:
@@ -436,7 +506,7 @@ def _check_function_moves(
                         expr.lineno,
                         moved_at if moved_at > 0 else None,
                     )
-                if consumed:
+                if consumed and expr.name not in clones:
                     cur[expr.name] = expr.lineno if expr.lineno is not None else 0
             return
         if isinstance(expr, (ConstExpr, ConstRefExpr, MathConstExpr, NoneExpr)):
@@ -457,16 +527,12 @@ def _check_function_moves(
             return
         if isinstance(expr, (ListCompExpr, SetCompExpr)):
             check_expr(expr.iterable, cur, consumed=False)
-            if expr.cond is not None:
-                check_expr(expr.cond, cur, consumed=False)
-            check_expr(expr.elt, cur, consumed=False)
+            check_repeated((expr.target,), expr.cond, (expr.elt,), cur)
             return
         if isinstance(expr, DictCompExpr):
             check_expr(expr.iterable, cur, consumed=False)
-            if expr.cond is not None:
-                check_expr(expr.cond, cur, consumed=False)
-            check_expr(expr.key_expr, cur, consumed=False)
-            check_expr(expr.val_expr, cur, consumed=False)
+            names = (expr.key_target, *((expr.val_target,) if expr.val_target else ()))
+            check_repeated(names, expr.cond, (expr.key_expr, expr.val_expr), cur)
             return
         if isinstance(expr, SortedCallExpr):
             check_expr(expr.iterable, cur, consumed=False)
@@ -477,9 +543,7 @@ def _check_function_moves(
             return
         if isinstance(expr, GenReduceExpr):
             check_expr(expr.iterable, cur, consumed=False)
-            if expr.cond is not None:
-                check_expr(expr.cond, cur, consumed=False)
-            check_expr(expr.elt, cur, consumed=False)
+            check_repeated((expr.target,), expr.cond, (expr.elt,), cur)
             return
         if isinstance(expr, UnaryOpExpr):
             check_expr(expr.operand, cur, consumed=False)
@@ -603,6 +667,13 @@ def _check_function_moves(
                     check_expr(a, cur, consumed=False)
                 else:
                     check_expr(a, cur, consumed=True)
+            # `f(&xs, xs)`: one argument is still borrowed when the other gives the value away.
+            for a, p in zip(expr.args, callee.params, strict=True):
+                lent = place_root(a)
+                if lent is None or callee_modes[p.name] == ParamMode.OWNED:
+                    continue
+                if cur.get(lent) is not None:
+                    raise _move_error(parsed, lent, None, None)
 
     def check_stmts(stmts: tuple[Stmt, ...], cur: dict[str, int | None]) -> tuple[Stmt, ...]:
         updated: list[Stmt] = []
@@ -920,22 +991,89 @@ def _apply_extra_mut(stmts: tuple[Stmt, ...], extra_mut: set[str]) -> tuple[Stmt
     return tuple(out)
 
 
+def _return_copies(stmts: tuple[Stmt, ...], changed: set[str]) -> tuple[Stmt, ...]:
+    """Turn `return xs` into `return xs.copy()` where `xs` is borrowed from the caller."""
+    out: list[Stmt] = []
+    for s in stmts:
+        if isinstance(s, ReturnStmt):
+            v = s.value
+            if isinstance(v, VarExpr) and v.name in changed and not isinstance(v.ty, ArrayType):
+                s = ReturnStmt(MethodCallExpr(v, "copy", (), v.ty), gives_param=v.name)
+        elif not isinstance(s, (AssignStmt, ExprStmt)):
+            nested: dict[str, tuple[Any, ...]] = {
+                f: _return_copies(getattr(s, f), changed)
+                for f in ("body", "orelse", "finalbody")
+                if isinstance(getattr(s, f, None), tuple)
+            }
+            if isinstance(s, TryStmt):
+                nested["handlers"] = tuple(
+                    replace(h, body=_return_copies(h.body, changed)) for h in s.handlers
+                )
+            if nested:
+                s = replace(s, **nested)
+        out.append(s)
+    return tuple(out)
+
+
 def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleIR:
     """Infer parameter borrow modes, validate Python FFI boundary mutability, and check moves."""
+    try:
+        return _analyze(module, parsed, keep_private=False)
+    except PyrsCompileError as exc:
+        # Handing a list over and back is cheaper, but only works if the caller is done with it.
+        try:
+            return _analyze(module, parsed, keep_private=True)
+        except PyrsCompileError:
+            raise exc from None
+
+
+def _unshared_params(
+    fn: FunctionIR, lost: set[tuple[str, str]], parsed: ParsedSource
+) -> frozenset[str]:
+    """Constructor parameters for which Python code must use the default."""
+    names = frozenset(p.name for p in fn.params if (fn.name, p.name) in lost)
+    for p in fn.params:
+        if p.name in names and p.default is None:
+            raise PyrsCompileError(
+                f"The constructor changes its argument '{p.name}', which the caller would not see",
+                filename=parsed.filename,
+                hint=f"Store a copy: self.{p.name} = {p.name}.copy()",
+            )
+    return names
+
+
+def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> ModuleIR:
     mut_class_methods = frozenset(
         (c.name, m.name) for c in module.classes for m in c.methods if m.self_mut
     )
-    modes = _infer_param_modes(module.functions, mut_class_methods)
     func_map = {fn.name: fn for fn in module.functions}
+    keep = {
+        fn.name: fixed_params(fn) for fn in module.functions if keep_private or not fn.is_private
+    }
+    modes = _infer_param_modes(module.functions, mut_class_methods, keep)
+    reshaped = reshaped_params(module.functions, lambda call: _call_modes(call, func_map, modes))
+    in_place = {
+        (fn.name, p.name)
+        for fn in module.functions
+        for p in fn.params
+        if modes[fn.name][p.name] == ParamMode.BORROW_MUT
+        and p.name in fixed_params(fn)
+        and (is_writable(p.ty) or (is_rows(p.ty) and (fn.name, p.name) not in reshaped))
+    }
 
     # Validate public boundary functions: BORROW_MUT on Python containers would silently diverge.
     # ArrayType IS allowed to be BORROW_MUT because PyReadwriteArray mutates NumPy buffers in-place.
+    constructors = {c.init for c in module.classes}
     for fn in module.functions:
-        if fn.is_private:
+        if fn.is_private and fn.name not in constructors:
             continue
         fn_modes = modes[fn.name]
         for p in fn.params:
-            if fn_modes[p.name] == ParamMode.BORROW_MUT and not isinstance(p.ty, ArrayType):
+            if (
+                fn_modes[p.name] == ParamMode.BORROW_MUT
+                and not isinstance(p.ty, ArrayType)
+                and ((fn.name, p.name) not in in_place or fn.name in constructors)
+            ):
                 raise PyrsCompileError(
                     f"Cannot mutate '{p.ty}' parameter '{p.name}' in public function '{fn.name}'",
                     filename=parsed.filename,
@@ -946,15 +1084,20 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
                     ),
                 )
 
-    check_aliasing(
+    lost = check_aliasing(
         module,
         parsed,
         call_modes=lambda call: _call_modes(call, func_map, modes),
         self_mut=lambda cls, method: (cls, method) in mut_class_methods,
+        in_place=in_place,
     )
 
     new_funcs: list[FunctionIR] = []
     for fn in module.functions:
+        if fn.name in constructors:
+            fn = replace(fn, unshared=_unshared_params(fn, lost, parsed))
+        changed = {p for p, mode in modes[fn.name].items() if mode == ParamMode.BORROW_MUT}
+        fn = replace(fn, body=_return_copies(fn.body, changed))
         checked_fn, extra_mut = _check_function_moves(
             fn, modes, func_map, parsed, mut_class_methods
         )
@@ -989,7 +1132,9 @@ def analyze_moves_and_borrows(module: ModuleIR, parsed: ParsedSource) -> ModuleI
                 replace(p, is_mut=(p.is_mut or p.name in extra_mut)) for p in checked_m.params
             )
             updated_body = _apply_extra_mut(checked_m.body, extra_mut)
-            new_methods.append(replace(m, params=updated_params, body=updated_body))
+            new_methods.append(
+                replace(m, params=updated_params, body=updated_body, clones=checked_m.clones)
+            )
         new_classes.append(replace(cls, methods=tuple(new_methods)))
 
     return replace(module, functions=tuple(new_funcs), classes=tuple(new_classes))

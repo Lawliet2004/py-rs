@@ -107,6 +107,13 @@ class _ExprsMixin:
             raise self._err(
                 node, f"Truth value of '{expr.ty}' is not supported", hint="Compare with 'is None'"
             )
+        if self._special_method(expr.ty, "__bool__") is not None:
+            return self._call_special(expr, "__bool__", (), node)
+        if self._special_method(expr.ty, "__len__") is not None:
+            size = self._call_special(expr, "__len__", (), node)
+            return CompareExpr(size, (CmpOpKind.NOT_EQ,), (ConstExpr(0, Type.INT),), Type.BOOL)
+        if isinstance(expr.ty, ClassType):
+            raise self._err(node, f"Instances of '{expr.ty}' are always true")
         if expr.ty == Type.STR or isinstance(expr.ty, (ListType, DictType, SetType, OptionalType)):
             return CallExpr("bool", (expr,), Type.BOOL, is_builtin=True)
         if isinstance(expr.ty, TupleType):
@@ -115,7 +122,7 @@ class _ExprsMixin:
 
     def _defines_len(self, ty: ClassType) -> bool:
         meta = self.module_classes.get(ty.name)
-        return meta is not None and "__len__" in meta.methods
+        return meta is not None and not meta.methods.keys().isdisjoint({"__len__", "__bool__"})
 
     def _lower_bool_op(self, node: ast.BoolOp, cur_init: set[str]) -> Expr:
         """Boolean `and`/`or`; later operands see the None-checks made by earlier ones."""
@@ -478,6 +485,8 @@ class _ExprsMixin:
             if op == UnaryOpKind.NOT:
                 cond = self._lower_bool_condition(node.operand, cur_init)
                 return UnaryOpExpr(op=op, operand=cond, ty=Type.BOOL)
+            if op == UnaryOpKind.NEG and isinstance(operand.ty, ClassType):
+                return self._call_special(operand, "__neg__", (), node)
             if op in (UnaryOpKind.NEG, UnaryOpKind.POS):
                 if not operand.ty.is_numeric:
                     raise self._err(
@@ -500,6 +509,9 @@ class _ExprsMixin:
             bitwise = op in (BinOpKind.BIT_AND, BinOpKind.BIT_OR, BinOpKind.BIT_XOR)
             if bitwise and left.ty == right.ty == Type.BOOL:
                 return BinOpExpr(op=op, left=left, right=right, ty=Type.BOOL)
+            special = self._class_binop(op, left, right, node)
+            if special is not None:
+                return special
             left, right = self._as_int(left), self._as_int(right)
             if op == BinOpKind.MULT and any(
                 isinstance(e.ty, ListType) and is_mutable(e.ty.elem) for e in (left, right)
@@ -562,6 +574,10 @@ class _ExprsMixin:
                         self._refine(raw_comp, SetType(prev_ty))
                     elif isinstance(comp.ty, ListType):
                         self._refine(raw_comp, ListType(prev_ty))
+                if len(node.ops) == 1:
+                    special = self._class_compare(cmp_op, left, comp, node)
+                    if special is not None:
+                        return special
                 if Type.BOOL in (prev_ty, comp.ty) and prev_ty != comp.ty:
                     if prev_ty == Type.BOOL and comp.ty.is_numeric and not ops:
                         left, prev_ty = self._as_int(left), Type.INT
@@ -610,8 +626,10 @@ class _ExprsMixin:
         self, value: Expr, node: ast.FormattedValue, cur_init: set[str]
     ) -> FStringPart:
         """Lower `{value!conv:spec}`; the spec may itself contain replacement fields."""
-        self._require_printable(value.ty, node.value)
         is_repr = node.conversion == ord("r")
+        value = self._shown(value, node.value, is_repr=is_repr)
+        if isinstance(value, MethodCallExpr) and value.method in ("__str__", "__repr__"):
+            is_repr = False
         shown_ty = Type.STR if node.conversion != -1 else value.ty
         if node.conversion == ord("s") and value.ty != Type.STR:
             value = CallExpr("str", (value,), Type.STR, is_builtin=True)
@@ -648,14 +666,29 @@ class _ExprsMixin:
             for e in ty.elems:
                 self._require_printable(e, node)
             return
+        if isinstance(ty, ClassType) and ty.name in self.module_classes:
+            meta = self.module_classes[ty.name]
+            if "__repr__" in meta.methods:
+                return
+            if meta.shows_fields:
+                for f in meta.fields:
+                    if f.ty not in (ty, OptionalType(ty)):
+                        self._require_printable(f.ty, node)
+                return
+            raise self._err(
+                node, f"'{ty}' has no __repr__, so its text would contain a memory address"
+            )
         raise self._err(
             node,
             f"Converting '{ty}' to text is not supported",
             hint="Format int, float, bool, str, or lists, tuples and dicts of them",
         )
 
-    def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> IndexExpr | SliceExpr:
+    def _lower_subscript(self, node: ast.Subscript, cur_init: set[str]) -> Expr:
         container = self._lower_expr(node.value, cur_init)
+        if isinstance(container.ty, ClassType) and not isinstance(node.slice, ast.Slice):
+            index = self._lower_expr(node.slice, cur_init)
+            return self._call_special(container, "__getitem__", ((index, node.slice),), node)
         arity = getattr(node.value, "pyrs_arity", None)
         if arity is not None and (
             not isinstance(container.ty, TupleType) or len(container.ty.elems) != arity
@@ -1027,6 +1060,8 @@ class _ExprsMixin:
                 f"'{op.value}' is only supported for Optional/None checks, "
                 f"got '{left}' and '{right}'",
             )
+        if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ, CmpOpKind.IN, CmpOpKind.NOT_IN):
+            self._require_equality(left, node)
         if op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
             if right == Type.STR and left == Type.STR:
                 return
@@ -1052,7 +1087,7 @@ class _ExprsMixin:
             if op in (CmpOpKind.EQ, CmpOpKind.NOT_EQ):
                 return
             cls_meta = self.module_classes.get(left.name)
-            if cls_meta is not None and (cls_meta.order or "__lt__" in cls_meta.methods):
+            if cls_meta is not None and cls_meta.order:
                 return
             raise self._err(
                 node,

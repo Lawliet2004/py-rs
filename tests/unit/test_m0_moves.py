@@ -23,9 +23,9 @@ def test_use_after_move_rejected_with_hint():
         b.append(3)
         return len(a)
     """
-    with pytest.raises(PyrsCompileError, match="Use of moved value 'a'") as exc_info:
+    with pytest.raises(PyrsCompileError, match="'a' may share data with 'b'") as exc_info:
         _lower(src)
-    assert "a.copy()" in str(exc_info.value)
+    assert "Copy what you need" in str(exc_info.value)
 
 
 def test_explicit_copy_allows_reuse():
@@ -40,7 +40,7 @@ def test_explicit_copy_allows_reuse():
     assert len(mod.functions) == 1
 
 
-def test_use_after_move_in_loop_rejected():
+def test_shared_value_is_copied_when_nothing_changes_it():
     src = """
     def f() -> int:
         a: list[int] = [1, 2]
@@ -48,9 +48,23 @@ def test_use_after_move_in_loop_rejected():
         for _i in range(3):
             b = a
             total += len(b)
+        return total + len(a)
+    """
+    assert _lower(src).functions[0].clones == frozenset({"a"})
+
+
+def test_shared_value_changed_in_loop_rejected():
+    src = """
+    def f() -> int:
+        a: list[int] = [1, 2]
+        total = 0
+        for _i in range(3):
+            b = a
+            b.append(1)
+            total += len(b)
         return total
     """
-    with pytest.raises(PyrsCompileError, match="Use of moved value 'a'"):
+    with pytest.raises(PyrsCompileError, match="'a' may share data with 'b'"):
         _lower(src)
 
 
@@ -66,12 +80,35 @@ def test_reassign_after_move_makes_live_again():
     assert len(mod.functions) == 1
 
 
-def test_public_mutating_container_param_rejected():
+def test_public_function_writes_container_param_back():
     src = """
     def add_one(xs: list[int]) -> None:
         xs.append(1)
     """
-    with pytest.raises(PyrsCompileError, match="Cannot mutate 'list\\[int\\]' parameter 'xs'"):
+    assert _lower(src).functions[0].params[0].mode == ParamMode.BORROW_MUT
+
+
+def test_public_mutating_container_param_rejected():
+    # New rows would have to become the very objects the caller passed.
+    src = """
+    def swap(rows: list[list[int]]) -> None:
+        rows[0], rows[1] = rows[1], rows[0]
+    """
+    with pytest.raises(PyrsCompileError, match="Cannot mutate 'list\\[list\\[int\\]\\]'"):
+        _lower(src)
+
+
+def test_same_object_twice_in_result_of_helper_rejected():
+    src = """
+    def _twice(row: list[int]) -> list[list[int]]:
+        return [row, row]
+
+    def f() -> list[list[int]]:
+        rows = _twice([1])
+        rows[0].append(2)
+        return rows
+    """
+    with pytest.raises(PyrsCompileError, match="may be the same object"):
         _lower(src)
 
 

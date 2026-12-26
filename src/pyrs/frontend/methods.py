@@ -491,7 +491,7 @@ class _MethodsMixin:
         # User-defined @dataclass instance methods
         if isinstance(receiver.ty, ClassType) and receiver.ty.name in self.module_classes:
             cls_meta = self.module_classes[receiver.ty.name]
-            if method == "copy":
+            if method == "copy" and method not in cls_meta.methods:
                 if len(node.args) != 0:
                     raise self._err(node, f"{cls_meta.name}.copy() takes no arguments")
                 return MethodCallExpr(receiver=receiver, method="copy", args=(), ty=receiver.ty)
@@ -501,16 +501,7 @@ class _MethodsMixin:
                     node,
                     f"Dataclass '{cls_meta.name}' has no method '.{method}()'",
                 )
-            if len(node.args) != len(msig.params):
-                raise self._err(
-                    node,
-                    f"{cls_meta.name}.{method}() expects {len(msig.params)} argument(s), "
-                    f"got {len(node.args)}",
-                )
-            m_args = tuple(
-                self._coerce_assign(self._lower_expr(a, cur_init, expected_ty=pty), pty, a)
-                for a, (_pn, pty) in zip(node.args, msig.params, strict=True)
-            )
+            m_args = self._bind_method_args(cls_meta.name, msig, node, cur_init)
             if msig.self_mut:
                 self._lower_place(node.func.value, cur_init)
             return MethodCallExpr(receiver=receiver, method=method, args=m_args, ty=msig.return_ty)

@@ -8,6 +8,7 @@ from pyrs.codegen.helpers import (
 from pyrs.ir import (
     ArrayType,
     ClassIR,
+    ClassType,
     MethodIR,
     NoneExpr,
     OptionalType,
@@ -18,6 +19,7 @@ from pyrs.ir import (
     UnionType,
     element_types,
     py_class_ident,
+    walk,
 )
 
 
@@ -27,11 +29,17 @@ def _opaque_repr(ty: PyrsType) -> bool:
     return any(_opaque_repr(t) for t in element_types(ty))
 
 
+_ORDER_METHODS = frozenset({"__lt__", "__le__", "__gt__", "__ge__"})
+
+
 class _ClassesMixin:
     """Dataclass core and PyO3 code emission mixin."""
 
     def _emit_core_class(self, cls: ClassIR) -> str:
-        derives = ["Debug", "Clone", "PartialEq"]
+        own_eq = any(m.name == "__eq__" for m in cls.methods)
+        derives = ["Debug", "Clone"]
+        if self._is_comparable(cls) and not own_eq:
+            derives.append("PartialEq")
         if cls.order:
             derives.append("PartialOrd")
         cname = _rust_ident(cls.name)
@@ -55,11 +63,71 @@ class _ClassesMixin:
             for m in cls.methods:
                 lines.append(self._emit_core_method(cls, m))
             lines.append("    }")
+        if own_eq:
+            lines += [
+                "",
+                f"    impl PartialEq for {cname} {{",
+                "        fn eq(&self, other: &Self) -> bool {",
+                "            self.__eq__(other.clone()).unwrap_or(false)",
+                "        }",
+                "    }",
+            ]
         lines += self._emit_core_repr(cls)
         return "\n".join(lines)
 
+    def _is_comparable(self, cls: ClassIR) -> bool:
+        """Whether `==` on instances compares values; other classes get no `PartialEq`."""
+        if any(m.name == "__eq__" for m in cls.methods):
+            return True
+        if cls.identity:
+            return False
+        inner = [n for f in cls.fields for n in walk(f.ty) if isinstance(n, ClassType)]
+        others = {n.name for n in inner} - {cls.name}
+        return all(self._is_comparable(self._class_map[n]) for n in others)
+
+    def _method_signature(self, m: MethodIR) -> list[str]:
+        if all(p.default is None for p in m.params):
+            return []
+        parts = [
+            _rust_ident(p.name)
+            if p.default is None
+            else f"{_rust_ident(p.name)}={self._emit_expr(p.default, checked=False)}"
+            for p in m.params
+        ]
+        return [f"        #[pyo3(signature = ({', '.join(parts)}))]"]
+
+    def _emit_constructor(self, cls: ClassIR) -> list[str]:
+        """`#[new]` for a class whose instances are built by a compiled function."""
+        fn = self._func_map[cls.init]
+        params = ["__py: Python<'_>"]
+        args: list[str] = []
+        for p in fn.params:
+            ident = _rust_ident(p.name)
+            params.append(f"{ident}: {self._py_rust_type(p.ty)}")
+            value = self._py_to_core(p.ty, ident)
+            args.append(f"&{value}" if p.mode == ParamMode.BORROW else value)
+        signature = [f"    {line}" for line in self._py_signature(fn)]
+        checks = [
+            f"            if {_rust_ident(p.name)}.is_some() {{ return Err(PyTypeError::new_err("
+            f"\"{cls.name}() changes its argument '{p.name}' in place, which compiled code cannot "
+            f'do; leave it out")); }}'
+            for p in fn.params
+            if p.name in fn.unshared
+        ]
+        call = f"core_impl::{_rust_ident(fn.name)}({', '.join(args)})"
+        return [
+            "        #[new]",
+            *signature,
+            f"        fn new({', '.join(params)}) -> PyResult<Self> {{",
+            *checks,
+            f"            let inner = __py.detach(|| {call}).map_err(map_err)?;",
+            "            Ok(Self { inner })",
+            "        }",
+        ]
+
     def _emit_core_method(self, cls: ClassIR, m: MethodIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in m.params}
+        self._clones = m.clones
         self._start_body(m.body)
         param_parts: list[str] = []
         if m.kind in ("instance", "property"):
@@ -104,6 +172,8 @@ class _ClassesMixin:
             parts.append(f'format!("{fld.name}={{}}", {shown})')
         if any(m.name == "__repr__" for m in cls.methods):
             body = "self.__repr__().unwrap_or_default()"
+        elif not cls.shows_fields:
+            body = f'"<{cls.name} object>".to_string()'
         elif parts:
             body = f'format!("{cls.name}({{}})", [{", ".join(parts)}].join(", "))'
         else:
@@ -126,11 +196,16 @@ class _ClassesMixin:
     def _emit_py_class(self, cls: ClassIR) -> str:
         py_name = py_class_ident(cls.name)
         cname = _rust_ident(cls.name)
-        pyclass_attrs = [f'name = "{cls.name}"', "eq"]
+        # `eq` generates the whole comparison slot, so it cannot be combined with own methods.
+        own_order = any(m.name in _ORDER_METHODS for m in cls.methods)
+        comparable = self._is_comparable(cls)
+        pyclass_attrs = [f'name = "{cls.name}"']
+        if comparable and not own_order:
+            pyclass_attrs.append("eq")
         if cls.order:
             pyclass_attrs.append("ord")
         pyclass_attrs.append("from_py_object")
-        py_derives = ["Clone", "PartialEq"]
+        py_derives = ["Clone", "PartialEq"] if comparable else ["Clone"]
         if cls.order:
             py_derives.append("PartialOrd")
         lines: list[str] = [
@@ -188,14 +263,21 @@ class _ClassesMixin:
             else:
                 field_inits.append(f"{fname}: {val_core}")
 
-        lines.append("        #[new]")
-        if has_defaults:
-            lines.append(f"        #[pyo3(signature = ({', '.join(sig_parts)}))]")
-        lines.append(f"        fn new({', '.join(new_params)}) -> Self {{")
-        lines.append(
-            f"            Self {{ inner: core_impl::{cname} {{ {', '.join(field_inits)} }} }}"
-        )
-        lines.append("        }")
+        if cls.init is not None:
+            lines += self._emit_constructor(cls)
+        else:
+            lines.append("        #[new]")
+            if has_defaults:
+                lines.append(f"        #[pyo3(signature = ({', '.join(sig_parts)}))]")
+            lines.append(f"        fn new({', '.join(new_params)}) -> Self {{")
+            lines.append(
+                f"            Self {{ inner: core_impl::{cname} {{ {', '.join(field_inits)} }} }}"
+            )
+            lines.append("        }")
+        if comparable and own_order:
+            lines.append("        fn __eq__(&self, other: &Self) -> bool {")
+            lines.append("            self == other")
+            lines.append("        }")
 
         # Getters and setters
         for fld in cls.fields:
@@ -222,7 +304,7 @@ class _ClassesMixin:
 
         # Auto __repr__ unless user defined __repr__
         user_methods = {m.name for m in cls.methods}
-        if "__repr__" not in user_methods:
+        if "__repr__" not in user_methods and cls.shows_fields:
             lines.append("        fn __repr__(&self) -> String {")
             lines.append("            self.inner.__pyrs_repr()")
             lines.append("        }")
@@ -231,6 +313,8 @@ class _ClassesMixin:
         for m in cls.methods:
             mname = _rust_ident(m.name)
             ret_rust = self._py_rust_type(m.return_ty)
+            if m.name == "__eq__":
+                continue
             if m.name == "__len__":
                 lines.append("        fn __len__(&self) -> PyResult<usize> {")
                 lines.append(
@@ -253,6 +337,7 @@ class _ClassesMixin:
                 lines.append("        }")
             elif m.kind == "staticmethod":
                 lines.append("        #[staticmethod]")
+                lines += self._method_signature(m)
                 p_sig = ", ".join(
                     ["__py: Python<'_>"]
                     + [f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params]
@@ -268,6 +353,7 @@ class _ClassesMixin:
                     lines.append(f"            {call}")
                 lines.append("        }")
             else:
+                lines += self._method_signature(m)
                 self_sig = "&mut self" if m.self_mut else "&self"
                 p_list = [self_sig, "__py: Python<'_>"] + [
                     f"{_rust_ident(p.name)}: {self._py_rust_type(p.ty)}" for p in m.params

@@ -6,6 +6,7 @@ from pyrs.codegen.exprs import _is_char_list
 from pyrs.codegen.helpers import (
     EXC_TO_VARIANT,
     _rust_ident,
+    _rust_str,
     _strip_outer_parens,
 )
 from pyrs.ir import (
@@ -67,6 +68,13 @@ def _is_cheap_key(key: Expr) -> bool:
 
 class _StmtsMixin:
     """Statement and control-flow code emission mixin."""
+
+    def _with_location(self, msg_code: str, has_message: bool, lineno: int | None) -> str:
+        """Append `file:line` to an error message when source locations are switched on."""
+        if not self._source_locations or lineno is None or not self.module.source_filename:
+            return msg_code
+        loc = _rust_str(f"{self.module.source_filename}:{lineno}")
+        return f'format!("{{}} [{{}}]", {msg_code}, {loc})' if has_message else f"{loc}.to_string()"
 
     def _placeholder(self, ty: PyrsType) -> str:
         """Some value of type `ty`, for a variable that is always assigned before it is read."""
@@ -644,11 +652,7 @@ class _StmtsMixin:
                 if stmt.msg is not None
                 else "String::new()"
             )
-            if self._source_locations and stmt.lineno is not None and self.module.source_filename:
-                loc = f"{self.module.source_filename}:{stmt.lineno}"
-                msg_code = (
-                    f'format!("{{}} [{loc}]", {msg_code})' if stmt.msg else f'"{loc}".to_string()'
-                )
+            msg_code = self._with_location(msg_code, stmt.msg is not None, stmt.lineno)
             err_lines = self._raise_err_expr(
                 f"CoreError::Assertion({msg_code})",
                 pad=pad + "    ",
@@ -672,13 +676,7 @@ class _StmtsMixin:
                 if stmt.message is not None
                 else "String::new()"
             )
-            if self._source_locations and stmt.lineno is not None and self.module.source_filename:
-                loc = f"{self.module.source_filename}:{stmt.lineno}"
-                msg_code = (
-                    f'format!("{{}} [{loc}]", {msg_code})'
-                    if stmt.message is not None
-                    else f'"{loc}".to_string()'
-                )
+            msg_code = self._with_location(msg_code, stmt.message is not None, stmt.lineno)
             if stmt.exc_name in self._exc_map:
                 ce = self._exc_map[stmt.exc_name]
                 err_code = f"CoreError::Custom({ce.exc_id}_u32, {msg_code})"

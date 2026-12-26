@@ -22,13 +22,20 @@ from pyrs.ir import (
     Type,
 )
 
-ALLOWED_DUNDERS = frozenset({"__eq__", "__lt__", "__repr__", "__len__"})
+ALLOWED_DUNDERS = frozenset(
+    "__eq__ __lt__ __le__ __gt__ __ge__ __repr__ __str__ __len__ __bool__ __contains__ "
+    "__getitem__ __setitem__ __add__ __radd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ "
+    "__floordiv__ __mod__ __and__ __or__ __xor__ __neg__ __hash__ __call__ __post_init__".split()
+)
 
 
 def _parse_dataclass_decorator(
     node: ast.ClassDef, parsed: ParsedSource
 ) -> tuple[bool, bool] | None:
     """If `node` is decorated with `@dataclass(...)`, return (frozen, order); else None."""
+    flags = getattr(node, "pyrs_flags", None)
+    if flags is not None:
+        return (flags["frozen"], flags["order"])
     for dec in node.decorator_list:
         if isinstance(dec, ast.Name) and dec.id == "dataclass":
             return (False, False)

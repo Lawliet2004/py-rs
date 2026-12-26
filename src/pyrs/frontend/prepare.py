@@ -13,6 +13,7 @@ from typing import Any
 
 from pyrs.frontend.constants import NotConstant, evaluate, is_small
 from pyrs.frontend.library import LIBRARY_CONSTANTS
+from pyrs.frontend.plain_classes import ClassRewriter, Fail, replace_class_constants
 
 _TYPE_NAMES = frozenset(
     "int float bool str bytes None list dict set tuple List Dict Set Tuple Optional Union "
@@ -134,8 +135,11 @@ def _imported_modules(body: list[ast.stmt]) -> tuple[dict[str, str], dict[str, A
     return modules, names
 
 
-def prepare(body: list[ast.stmt]) -> Prepared:
-    """Prepare the statements of one module; statements it cannot handle are left unchanged."""
+def prepare(body: list[ast.stmt], fail: Fail | None = None) -> Prepared:
+    """Prepare the statements of one module; statements it cannot handle are left unchanged.
+
+    Classes are only rewritten when `fail`, which makes the error for a source node, is given.
+    """
     bound: dict[str, int] = {}
     for n in ast.walk(ast.Module(body=body, type_ignores=[])):
         if isinstance(n, ast.Global):
@@ -183,7 +187,46 @@ def prepare(body: list[ast.stmt]) -> Prepared:
             if used and isinstance(node, ast.FunctionDef):
                 node.type_params = [*node.type_params, *(ast.TypeVar(name=v) for v in used)]
         out.body.append(node)
+    if fail is not None:
+        out.body = _rewrite_classes(out.body, fail)
     return out
+
+
+def _rewrite_classes(body: list[ast.stmt], fail: Fail) -> list[ast.stmt]:
+    rewriter = ClassRewriter(body, fail)
+    out: list[ast.stmt] = []
+    for node in body:
+        if isinstance(node, ast.ClassDef) and _needs_rewriting(node) and rewriter.handles(node):
+            out += rewriter.rewrite(node)
+        else:
+            out.append(node)
+    if rewriter.constants:
+        out = [
+            replace_class_constants(n, rewriter.constants) if isinstance(n, ast.FunctionDef) else n
+            for n in out
+        ]
+    return out
+
+
+def _needs_rewriting(node: ast.ClassDef) -> bool:
+    """Dataclasses with nothing but fields and ordinary methods are understood as they are."""
+    if not node.decorator_list or node.bases:
+        return True
+    options = [k.arg for d in node.decorator_list if isinstance(d, ast.Call) for k in d.keywords]
+    if set(options) - {"frozen", "order"}:
+        return True
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef):
+            marks = {ast.unparse(d) for d in item.decorator_list}
+            if item.name in ("__post_init__", "__eq__") or marks & {"classmethod", "override"}:
+                return True
+            if any(isinstance(n, ast.Constant) and n.value == node.name for n in ast.walk(item)):
+                return True
+        if isinstance(item, ast.AnnAssign) and "ClassVar" in ast.unparse(item.annotation):
+            return True
+        if isinstance(item, ast.Assign):
+            return True
+    return False
 
 
 def _top_level_targets(node: ast.stmt) -> list[str]:

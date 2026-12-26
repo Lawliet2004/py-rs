@@ -207,7 +207,7 @@ def test_pyrange_next_uses_checked_add() -> None:
 
 
 def test_moves_checks_dataclass_methods() -> None:
-    with pytest.raises(PyrsCompileError, match="moved|already been moved"):
+    with pytest.raises(PyrsCompileError, match="caller's argument"):
         _lower(
             "from dataclasses import dataclass\n"
             "def _consume(xs: list[int]) -> int:\n"
@@ -217,6 +217,7 @@ def test_moves_checks_dataclass_methods() -> None:
             "    n: int\n"
             "    def bad(self, xs: list[int]) -> int:\n"
             "        a = xs\n"
+            "        a.append(1)\n"
             "        return len(a) + len(xs)\n"
         )
 
@@ -235,7 +236,7 @@ def test_moves_rejects_simultaneous_mut_borrow() -> None:
 
 
 def test_moves_merges_try_body_state() -> None:
-    with pytest.raises(PyrsCompileError, match="moved"):
+    with pytest.raises(PyrsCompileError, match="may share data"):
         _lower(
             "def _take(xs: list[int]) -> int:\n"
             "    b = xs\n"
@@ -244,7 +245,7 @@ def test_moves_merges_try_body_state() -> None:
             "    a = xs.copy()\n"
             "    try:\n"
             "        c = a\n"
-            "        _ = len(c)\n"
+            "        c.append(1)\n"
             "    except ValueError:\n"
             "        pass\n"
             "    return len(a)\n"
@@ -252,13 +253,13 @@ def test_moves_merges_try_body_state() -> None:
 
 
 def test_moves_checks_loop_orelse() -> None:
-    with pytest.raises(PyrsCompileError, match="moved"):
+    with pytest.raises(PyrsCompileError, match="may share data"):
         _lower(
             "def f(xs: list[int]) -> int:\n"
             "    a = xs.copy()\n"
             "    for i in range(1):\n"
             "        b = a\n"
-            "        _ = len(b)\n"
+            "        b.append(1)\n"
             "    else:\n"
             "        return len(a)\n"
             "    return 0\n"

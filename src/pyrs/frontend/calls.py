@@ -290,8 +290,7 @@ class _CallsMixin:
             if value.ty == Type.VOID and isinstance(value, ConstExpr):
                 parts.append("None")
                 continue
-            self._require_printable(value.ty, raw)
-            add(value)
+            add(self._shown(value, raw))
         add(options["end"])
         text = FStringExpr(parts=tuple(parts), ty=Type.STR)
         return CallExpr("__print", (text, options["flush"]), Type.VOID, is_builtin=True)

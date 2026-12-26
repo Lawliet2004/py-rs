@@ -126,6 +126,179 @@ def _rust_float_literal(value: float) -> str:
 
 # NumPy helpers depend on `ndarray`, which only array modules link against, so they are emitted
 # inline instead of living in the runtime crate.
+# Reading containers out of Python and writing them back into the same object.
+IN_PLACE_SUPPORT = """\
+    /// A value that is read exactly, so that writing it back leaves unchanged elements unchanged.
+    trait InPlace: Sized {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self>;
+
+        fn write(self, _ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            Ok(())
+        }
+    }
+
+    fn inexact(expected: &str, ob: &Bound<'_, PyAny>) -> PyErr {
+        let found = ob.get_type().name().map(|n| n.to_string()).unwrap_or_default();
+        PyTypeError::new_err(format!(
+            "a container that is changed in place must hold exactly '{expected}', got '{found}'"
+        ))
+    }
+
+    macro_rules! exact_scalar {
+        ($($rust:ty, $py:ty, $name:literal;)*) => {$(
+            impl InPlace for $rust {
+                fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+                    if !ob.is_exact_instance_of::<$py>() {
+                        return Err(inexact($name, ob));
+                    }
+                    ob.extract()
+                }
+            }
+        )*};
+    }
+    exact_scalar! {
+        i64, pyo3::types::PyInt, "int";
+        f64, pyo3::types::PyFloat, "float";
+        bool, pyo3::types::PyBool, "bool";
+        String, pyo3::types::PyString, "str";
+    }
+
+    macro_rules! exact_tuple {
+        ($($len:literal: $($t:ident $i:tt),+;)*) => {$(
+            impl<$($t: InPlace),+> InPlace for ($($t,)+) {
+                fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+                    let items = ob
+                        .cast_exact::<pyo3::types::PyTuple>()
+                        .map_err(|_| inexact("tuple", ob))?;
+                    if items.len() != $len {
+                        return Err(PyTypeError::new_err("tuple has the wrong length"));
+                    }
+                    Ok(($($t::read(&items.get_item($i)?)?,)+))
+                }
+            }
+        )*};
+    }
+    exact_tuple! {
+        1: A 0;
+        2: A 0, B 1;
+        3: A 0, B 1, C 2;
+        4: A 0, B 1, C 2, D 3;
+        5: A 0, B 1, C 2, D 3, E 4;
+        6: A 0, B 1, C 2, D 3, E 4, F 5;
+    }
+
+    impl<T: InPlace> InPlace for Option<T> {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            if ob.is_none() { Ok(None) } else { T::read(ob).map(Some) }
+        }
+    }
+
+    impl<T: InPlace + for<'py> IntoPyObject<'py>> InPlace for Vec<T> {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let list = ob.cast_exact::<pyo3::types::PyList>().map_err(|_| inexact("list", ob))?;
+            list.iter().map(|x| T::read(&x)).collect()
+        }
+
+        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            let list = ob.cast::<pyo3::types::PyList>()?;
+            let new = pyo3::types::PyList::new(ob.py(), self)?;
+            list.set_slice(0, list.len(), new.as_any())
+        }
+    }
+
+    impl<K, V> InPlace for indexmap::IndexMap<K, V>
+    where
+        K: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
+        V: InPlace + for<'py> IntoPyObject<'py>,
+    {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let dict = ob.cast_exact::<pyo3::types::PyDict>().map_err(|_| inexact("dict", ob))?;
+            dict.iter().map(|(k, v)| Ok((K::read(&k)?, V::read(&v)?))).collect()
+        }
+
+        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            let dict = ob.cast::<pyo3::types::PyDict>()?;
+            dict.clear();
+            self.into_iter().try_for_each(|(k, v)| dict.set_item(k, v))
+        }
+    }
+
+    impl<T> InPlace for std::collections::HashSet<T>
+    where
+        T: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
+    {
+        fn read(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+            let set = ob.cast_exact::<pyo3::types::PySet>().map_err(|_| inexact("set", ob))?;
+            set.iter().map(|x| T::read(&x)).collect()
+        }
+
+        fn write(self, ob: &Bound<'_, PyAny>) -> PyResult<()> {
+            let set = ob.cast::<pyo3::types::PySet>()?;
+            set.clear();
+            self.into_iter().try_for_each(|x| set.add(x))
+        }
+    }
+
+    /// Write back a list of lists whose rows are the same objects as before.
+    fn write_rows<T: InPlace + for<'py> IntoPyObject<'py>>(
+        rows: Vec<Vec<T>>,
+        ob: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let list = ob.cast::<pyo3::types::PyList>()?;
+        list.iter().zip(rows).try_for_each(|(old, row)| row.write(&old))
+    }
+
+    fn reaches(ob: &Bound<'_, PyAny>, seen: &std::collections::HashSet<usize>) -> PyResult<bool> {
+        if seen.contains(&(ob.as_ptr() as usize)) {
+            return Ok(true);
+        }
+        let items = if let Ok(dict) = ob.cast::<pyo3::types::PyDict>() {
+            dict.values().into_any()
+        } else {
+            ob.clone()
+        };
+        if !(items.is_instance_of::<pyo3::types::PyList>()
+            || items.is_instance_of::<pyo3::types::PyTuple>())
+        {
+            return Ok(false);
+        }
+        for item in items.try_iter()? {
+            let item = item?;
+            if item.is_exact_instance_of::<pyo3::types::PyInt>()
+                || item.is_exact_instance_of::<pyo3::types::PyString>()
+                || item.is_exact_instance_of::<pyo3::types::PyFloat>()
+            {
+                continue;
+            }
+            if reaches(&item, seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fail if a changed container is also reachable through another argument.
+    fn check_distinct(changed: &[&Bound<'_, PyAny>], others: &[&Bound<'_, PyAny>]) -> PyResult<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = true;
+        for ob in changed {
+            unique &= seen.insert(ob.as_ptr() as usize);
+            if let Ok(list) = ob.cast::<pyo3::types::PyList>() {
+                for row in list.iter().filter(|x| x.is_instance_of::<pyo3::types::PyList>()) {
+                    unique &= seen.insert(row.as_ptr() as usize);
+                }
+            }
+        }
+        for ob in others {
+            unique &= !reaches(ob, &seen)?;
+        }
+        if unique {
+            Ok(())
+        } else {
+            Err(PyTypeError::new_err("a container that is changed in place was passed twice"))
+        }
+    }"""
+
 ARRAY_HELPER_DEFS: dict[str, str] = {
     "py_print": """\
     thread_local! {

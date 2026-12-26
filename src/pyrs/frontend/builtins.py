@@ -64,7 +64,8 @@ class _BuiltinsMixin:
         if isinstance(func.value, ast.Name) and func.value.id not in self.var_types:
             if func.value.id in self.numpy_aliases:
                 return True
-        return func.attr in ("sort", "split", "rsplit", "replace", "update")
+        known = any(func.attr in m.methods for m in self.module_classes.values())
+        return known or func.attr in ("sort", "split", "rsplit", "replace", "update")
 
     def _lower_call(
         self,
@@ -107,15 +108,7 @@ class _BuiltinsMixin:
                         node,
                         f"Class '{cls_meta.name}' has no @staticmethod '{node.func.attr}'",
                     )
-                if len(node.args) != len(msig.params):
-                    raise self._err(
-                        node,
-                        f"{cls_meta.name}.{msig.name}() expects {len(msig.params)} argument(s)",
-                    )
-                s_args = tuple(
-                    self._coerce_assign(self._lower_expr(a, cur_init, expected_ty=pty), pty, a)
-                    for a, (_pn, pty) in zip(node.args, msig.params, strict=True)
-                )
+                s_args = self._bind_method_args(cls_meta.name, msig, node, cur_init)
                 return StaticMethodCallExpr(
                     class_name=cls_meta.name,
                     method=msig.name,
@@ -140,6 +133,8 @@ class _BuiltinsMixin:
         # Dataclass construction: Point(1.0, 2.0) or Point(x=1.0, y=2.0)
         if name in self.module_classes:
             cls_meta = self.module_classes[name]
+            if cls_meta.init is not None and not getattr(node, "pyrs_raw", False):
+                return self._lower_sibling_call(self.module_sigs[cls_meta.init], node, cur_init)
             fields = cls_meta.fields
             if len(node.args) > len(fields):
                 raise self._err(
@@ -390,8 +385,8 @@ class _BuiltinsMixin:
                 return CallExpr("str", (), Type.STR, is_builtin=True)
             if len(args) != 1:
                 raise self._err(node, "str() expects 1 argument")
-            self._require_printable(args[0].ty, node.args[0])
-            return CallExpr("str", args, Type.STR, is_builtin=True)
+            shown = self._shown(args[0], node.args[0])
+            return CallExpr("str", (shown,), Type.STR, is_builtin=True)
         if name == "bool":
             if len(args) == 0:
                 return CallExpr("bool", (), Type.BOOL, is_builtin=True)
@@ -446,7 +441,9 @@ class _BuiltinsMixin:
         if name == "repr":
             if len(args) != 1:
                 raise self._err(node, "repr() expects 1 argument")
-            self._require_printable(args[0].ty, node.args[0])
+            shown = self._shown(args[0], node.args[0], is_repr=True)
+            if shown is not args[0]:
+                return shown
             return CallExpr("repr", args, Type.STR, is_builtin=True)
         if name == "abs":
             if len(args) != 1 or not args[0].ty.is_numeric:

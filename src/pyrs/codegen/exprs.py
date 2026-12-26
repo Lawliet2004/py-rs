@@ -278,6 +278,8 @@ class _ExprsMixin:
 
         if isinstance(expr, VarExpr):
             ident = _rust_ident(expr.name)
+            if expr.name in self._clones and not expr.ty.is_copy:
+                return f"{ident}.clone()"
             if expr.ty.is_copy or expr.ty.is_move_type:
                 return ident
             if self._cur_param_modes.get(expr.name) == ParamMode.BORROW:

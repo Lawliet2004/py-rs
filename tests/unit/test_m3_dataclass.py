@@ -30,7 +30,7 @@ def test_frozen_dataclass_rejects_field_assignment():
         _lower(src)
 
 
-def test_dataclass_inheritance_rejected():
+def test_dataclass_inheritance_flattens_fields():
     src = """
     from dataclasses import dataclass
 
@@ -42,7 +42,24 @@ def test_dataclass_inheritance_rejected():
     class B(A):
         y: int
     """
-    with pytest.raises(PyrsCompileError, match="inheritance is not supported"):
+    by_name = {c.name: c for c in _lower(src).classes}
+    assert [f.name for f in by_name["B"].fields] == ["x", "y"]
+
+
+def test_multiple_inheritance_rejected():
+    src = """
+    class A:
+        def __init__(self) -> None:
+            self.x = 1
+
+    class B:
+        def __init__(self) -> None:
+            self.y = 1
+
+    class C(A, B):
+        pass
+    """
+    with pytest.raises(PyrsCompileError):
         _lower(src)
 
 

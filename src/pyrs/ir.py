@@ -922,6 +922,8 @@ class TryStmt:
 @dataclass(frozen=True)
 class ReturnStmt:
     value: Expr | None
+    # Set when the value is a copy of a parameter that the function changes in place.
+    gives_param: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1000,6 +1002,8 @@ class FunctionIR:
     body: tuple[Stmt, ...]
     checked_overflow: bool = False
     is_private: bool = False
+    clones: frozenset[str] = frozenset()  # variables copied, not moved, when stored elsewhere
+    unshared: frozenset[str] = frozenset()  # parameters Python code may not pass, see moves.py
 
 
 @dataclass(frozen=True)
@@ -1034,6 +1038,7 @@ class MethodIR:
     kind: str = "instance"  # "instance" | "staticmethod" | "property"
     self_mut: bool = False
     checked_overflow: bool = False
+    clones: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1048,9 @@ class ClassIR:
     methods: tuple[MethodIR, ...] = ()
     frozen: bool = False
     order: bool = False
+    init: str | None = None  # function that builds an instance
+    identity: bool = False  # no __eq__: equal only to itself
+    shows_fields: bool = True
 
 
 @dataclass(frozen=True)

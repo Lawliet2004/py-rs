@@ -26,6 +26,7 @@ from pyrs.frontend.methods import NotAList, _MethodsMixin
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
 from pyrs.frontend.narrowing import _NarrowingMixin
+from pyrs.frontend.objects import _ObjectsMixin
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.prepare import ConstantValue, prepare
 from pyrs.frontend.scopes import captures, local_names
@@ -76,6 +77,7 @@ class _FunctionLowerer(
     _BuiltinsMixin,
     _MethodsMixin,
     _MoreMethodsMixin,
+    _ObjectsMixin,
     _CallsMixin,
 ):
     """Type-checks and lowers a single Python function into FunctionIR."""
@@ -540,7 +542,10 @@ def lower_module(
     math_direct: dict[str, str] = {}
     numpy_aliases: set[str] = {"np", "numpy"}
 
-    prepared = prepare(_hoist_imports(parsed.module.body))
+    def fail(node: ast.AST, message: str, hint: str | None) -> Exception:
+        return _make_compile_error(parsed, node, message, hint=hint)
+
+    prepared = prepare(_hoist_imports(parsed.module.body), fail)
     for node in map(_implicit_final(parsed.module), prepared.body):
         if isinstance(node, ast.FunctionDef):
             if node.type_params:
@@ -729,6 +734,7 @@ def lower_module(
         methods_map: dict[str, MethodSig] = {}
         method_defs: list[tuple[ast.FunctionDef, MethodSig]] = []
         mutating = _self_mutating_methods(cls_node)
+        flags = getattr(cls_node, "pyrs_flags", None) or {"eq": True, "repr": True}
         for item in cls_node.body:
             if _is_docstring_stmt(item) or isinstance(item, ast.Pass):
                 continue
@@ -784,13 +790,7 @@ def lower_module(
                             parsed, dec, "Unsupported method decorator on @dataclass"
                         )
                 extras = item.args
-                if (
-                    extras.defaults
-                    or extras.kwonlyargs
-                    or extras.posonlyargs
-                    or extras.vararg
-                    or extras.kwarg
-                ):
+                if extras.kwonlyargs or extras.posonlyargs or extras.vararg or extras.kwarg:
                     raise _make_compile_error(
                         parsed, item, f"Method '{item.name}' may only use plain typed parameters"
                     )
@@ -804,6 +804,11 @@ def lower_module(
                 else:
                     m_params_raw = raw_args
                 m_params: list[tuple[str, PyrsType]] = []
+                m_defaults: dict[str, Expr] = {}
+                first = len(raw_args) - len(extras.defaults)
+                raw_defaults = dict(
+                    zip((a.arg for a in raw_args[first:]), extras.defaults, strict=True)
+                )
                 for a in m_params_raw:
                     if a.arg in FORBIDDEN_IDENTS:
                         raise _make_compile_error(parsed, a, f"Parameter '{a.arg}' is reserved")
@@ -815,6 +820,14 @@ def lower_module(
                         known_classes=known_classes,
                     )
                     m_params.append((a.arg, pty))
+                    if a.arg in raw_defaults:
+                        raw = raw_defaults[a.arg]
+                        default_ir, default_fac = _parse_field_default(raw, pty, parsed)
+                        if default_ir is None or default_fac is not None:
+                            raise _make_compile_error(
+                                parsed, raw, "Default values must be immutable literals"
+                            )
+                        m_defaults[a.arg] = default_ir
                 if item.returns is None:
                     raise _make_compile_error(
                         parsed, item, f"Method '{item.name}' is missing a return type annotation"
@@ -833,6 +846,7 @@ def lower_module(
                     return_ty=ret_ty,
                     kind=kind,
                     self_mut=s_mut,
+                    defaults=m_defaults,
                 )
                 methods_map[item.name] = msig
                 method_defs.append((item, msig))
@@ -853,6 +867,9 @@ def lower_module(
             methods=methods_map,
             frozen=frozen,
             order=order,
+            init=getattr(cls_node, "pyrs_init", None),
+            identity=not flags["eq"] and "__eq__" not in methods_map,
+            shows_fields=flags["repr"],
         )
         cls_method_nodes[cls_node.name] = method_defs
 
@@ -954,6 +971,7 @@ def lower_module(
             m_params_ir = (
                 fn_ir.params[1:] if msig.kind in ("instance", "property") else fn_ir.params
             )
+            m_params_ir = tuple(replace(p, default=msig.defaults.get(p.name)) for p in m_params_ir)
             lowered_methods.append(
                 MethodIR(
                     name=msig.name,
@@ -972,6 +990,9 @@ def lower_module(
                 methods=tuple(lowered_methods),
                 frozen=frozen,
                 order=order,
+                init=cmeta.init,
+                identity=cmeta.identity,
+                shows_fields=cmeta.shows_fields,
             )
         )
 

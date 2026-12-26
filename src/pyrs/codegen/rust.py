@@ -15,6 +15,7 @@ from pyrs.codegen.helpers import (
     EXC_PARENTS,
     EXC_TO_PYO3,
     EXC_TO_VARIANT,
+    IN_PLACE_SUPPORT,
     _rust_ident,
     _rust_str,
     _strip_outer_parens,
@@ -22,6 +23,7 @@ from pyrs.codegen.helpers import (
 from pyrs.codegen.methods import _MethodsMixin
 from pyrs.codegen.runtime_source import inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
+from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
     ArrayType,
     CallExpr,
@@ -53,6 +55,7 @@ from pyrs.ir import (
     called_functions,
     contains_float,
     find_mutations,
+    is_mutable,
     iteration_changes,
     place_root,
     py_class_ident,
@@ -114,6 +117,8 @@ class _RustEmitter(
         self._helper_set: set[str] = set()
         self._tmp_counter = 0
         self._recursive_fns: set[str] = set()
+        self._writes_back = False
+        self._clones: frozenset[str] = frozenset()
         self._calls_python = any(
             isinstance(n, CallExpr) and n.func_name == "__print"
             for n in walk((module.functions, module.classes))
@@ -576,7 +581,10 @@ class _RustEmitter(
                     f"{_rust_ident(ce.name)}, {base_rust});"
                 )
 
-        exc_imports = sorted({_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"})
+        exc_imports = sorted(
+            {_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"}
+            | ({"PyTypeError"} if self._writes_back else set())
+        )
         lines.extend(
             [
                 "",
@@ -613,6 +621,8 @@ class _RustEmitter(
             "    }",
         ]
         n_cls = len(self.module.classes)
+        if self._writes_back:
+            lines += ["", IN_PLACE_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
             lines += ["", block]
         lines += ["}", ""]
@@ -657,9 +667,17 @@ class _RustEmitter(
         return [f"    #[pyo3(signature = ({', '.join(parts)}))]"]
 
     def _emit_py_wrapper(self, fn: FunctionIR) -> str:
+        changed = [
+            p
+            for p in fn.params
+            if p.mode == ParamMode.BORROW_MUT and not isinstance(p.ty, ArrayType)
+        ]
+        self._writes_back |= bool(changed)
+        returned = returned_param(fn) if changed else None
         has_array = any(isinstance(p.ty, ArrayType) for p in fn.params) or isinstance(
             fn.return_ty, ArrayType
         )
+        has_array = has_array or returned is not None
         lt = "<'py>" if has_array else ""
         py_lt = "'py" if has_array else "'_"
         # Keep the interpreter token from clashing with a user parameter called `py`.
@@ -685,8 +703,20 @@ class _RustEmitter(
                     c_var = f"__v_{p.name}"
                     pre_lines.append(f"        let {c_var} = {ident}.as_array().to_owned();")
                     call_arg_list.append(c_var)
+            elif p in changed:
+                py_params.append(f"{ident}: Bound<{py_lt}, PyAny>")
+                pre_lines.append(
+                    f"        let mut __c_{p.name}: {p.ty.rust_type()} = InPlace::read(&{ident})?;"
+                )
+                call_arg_list.append(f"&mut __c_{p.name}")
             else:
-                py_params.append(f"{ident}: {self._py_rust_type(p.ty)}")
+                if changed and is_mutable(p.ty):
+                    # Look at the object itself first: it must not be one that changes.
+                    py_params.append(f"{ident}: Bound<{py_lt}, PyAny>")
+                    rust_ty = self._py_rust_type(p.ty)
+                    pre_lines.append(f"        let {ident}: {rust_ty} = {ident}.extract()?;")
+                else:
+                    py_params.append(f"{ident}: {self._py_rust_type(p.ty)}")
                 if self._contains_class(p.ty):
                     conv = self._py_to_core(p.ty, ident)
                     c_var = f"__c_{p.name}"
@@ -704,7 +734,38 @@ class _RustEmitter(
         )
         fname = _rust_ident(fn.name)
         call_expr = f"{py}.detach(|| core_impl::{fname}({call_args})).map_err(map_err)"
-        if isinstance(fn.return_ty, ArrayType):
+        if changed:
+            others = [p for p in fn.params if p not in changed and is_mutable(p.ty)]
+            places = ", ".join(f"&{_rust_ident(p.name)}" for p in changed)
+            rest = ", ".join(f"&{_rust_ident(p.name)}" for p in others)
+            write = [
+                f"            write_rows(__c_{p.name}, &{_rust_ident(p.name)})?;"
+                if is_rows(p.ty)
+                else f"            __c_{p.name}.write(&{_rust_ident(p.name)})?;"
+                for p in changed
+            ]
+            pre_lines = [
+                f"        check_distinct(&[{places}], &[{rest}])?;",
+                *pre_lines,
+                f"        let __out = {call_expr.removesuffix('.map_err(map_err)')};",
+                "        // After these errors the call may be repeated in Python, which must find",
+                "        // the containers as they were.",
+                "        let __retry = matches!(",
+                "            __out,",
+                "            Err(CoreError::Limit(_)"
+                " | CoreError::Overflow(_) | CoreError::Type(_))",
+                "        );",
+                "        if !__retry {",
+                *write,
+                "        }",
+            ]
+            call_expr = "__out.map_err(map_err)"
+        if returned is not None:
+            ret_rust = "Bound<'py, PyAny>"
+            body = "\n".join(
+                [*pre_lines, f"        {call_expr}?;", f"        Ok({_rust_ident(returned)})"]
+            )
+        elif isinstance(fn.return_ty, ArrayType):
             body = "\n".join(
                 [
                     *pre_lines,
@@ -730,6 +791,7 @@ class _RustEmitter(
 
     def _emit_core_function(self, fn: FunctionIR) -> str:
         self._cur_param_modes = {p.name: p.mode for p in fn.params}
+        self._clones = fn.clones
         self._start_body(fn.body)
         param_parts: list[str] = []
         for p in fn.params:

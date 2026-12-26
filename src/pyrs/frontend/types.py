@@ -178,6 +178,7 @@ class MethodSig:
     return_ty: PyrsType
     kind: str  # "instance" | "staticmethod" | "property"
     self_mut: bool = False
+    defaults: dict[str, Expr] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -188,6 +189,9 @@ class ClassMeta:
     methods: dict[str, MethodSig]
     frozen: bool
     order: bool
+    init: str | None = None  # function that builds an instance, if fields alone do not
+    identity: bool = False  # instances are equal only to themselves
+    shows_fields: bool = True  # repr() lists the fields
 
     def field_by_name(self, name: str) -> FieldIR | None:
         for f in self.fields:
@@ -575,6 +579,7 @@ def _is_ignored_top_level(stmt: ast.stmt) -> bool:
             "pyrs.types",
             "typing",
             "typing_extensions",
+            "abc",
             "collections.abc",
             "dataclasses",
             "numpy",

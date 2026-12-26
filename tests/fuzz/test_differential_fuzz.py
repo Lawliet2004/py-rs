@@ -84,7 +84,7 @@ def list_ops(xs: list[int], idx: int, lo: int, hi: int) -> tuple[list[int], list
 def fuzz_mods():
     py_ns: dict = {}
     exec(FUZZ_OPS_SRC, py_ns)
-    with tempfile.TemporaryDirectory(prefix="pyrs_fuzz_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pyrs_fuzz_", ignore_cleanup_errors=True) as tmp:
         p = Path(tmp) / "fuzz_ops.py"
         p.write_text(FUZZ_OPS_SRC, encoding="utf-8")
         art = build_file(p, output_dir=Path(tmp))

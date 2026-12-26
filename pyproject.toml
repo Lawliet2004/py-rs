@@ -44,6 +44,9 @@ addopts = "-q"
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.format]
+exclude = ["tests/e2e/programs/*"]
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
