@@ -5,7 +5,7 @@ from pyrs.builder.cargo import CompiledArtifact
 from pyrs.decorator import build_file, get_artifact, inspect_rust, rust, transpile_source
 from pyrs.errors import PyrsBuildError, PyrsCompileError, PyrsError
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 from pyrs.builder.packaging import build_wheel, eject_crate
 from pyrs.hybrid import AccelerationReport, accelerate, analyze_file

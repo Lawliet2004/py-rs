@@ -197,13 +197,13 @@ class TupleType:
 
 @dataclass(frozen=True)
 class DictType:
-    """Typed Python dict lowered to an insertion-ordered `indexmap::IndexMap<K, V>`."""
+    """Typed Python dict lowered to an insertion-ordered `PyDictMap<K, V>`."""
 
     key: PyrsType
     value: PyrsType
 
     def rust_type(self) -> str:
-        return f"indexmap::IndexMap<{self.key.rust_type()}, {self.value.rust_type()}>"
+        return f"PyDictMap<{self.key.rust_type()}, {self.value.rust_type()}>"
 
     @property
     def is_numeric(self) -> bool:

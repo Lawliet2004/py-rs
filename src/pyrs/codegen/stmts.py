@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pyrs.codegen.exprs import _is_char_list
 from pyrs.codegen.helpers import (
     EXC_TO_VARIANT,
@@ -51,6 +53,7 @@ from pyrs.ir import (
     ReplaceStmt,
     ReturnStmt,
     SetType,
+    SliceExpr,
     Stmt,
     TryStmt,
     TupleLitExpr,
@@ -152,10 +155,23 @@ class _StmtsMixin:
         elif isinstance(stmt, TryStmt):
             parts = ()
         self._expr_mutated = self._changed_inside(parts)
+        outer = self._texts
+        texts = {name: self._next_tmp("text") for name in self._texts_to_index(stmt)}
+        self._texts = outer | texts
         try:
-            return self._emit_with_given(stmt, indent=indent, checked=checked)
+            lines = self._emit_with_given(stmt, indent=indent, checked=checked)
         finally:
             self._expr_mutated = saved
+            self._texts = outer
+        code = "\n".join(lines) if texts else ""
+        refs = {
+            tmp: self._emit_ref_expr(VarExpr(name, Type.STR), checked=checked)
+            for name, tmp in texts.items()
+        }
+        used = [tmp for tmp in texts.values() if f"{tmp}." in code]
+        if used:
+            self._use_helper("PyText")
+        return [f"{' ' * indent}let {tmp} = PyText::new({refs[tmp]});" for tmp in used] + lines
 
     def _emit_with_given(self, stmt: Stmt, *, indent: int, checked: bool) -> list[str]:
         if isinstance(stmt, (FieldAssignStmt, PlaceAssignStmt)):
@@ -191,6 +207,11 @@ class _StmtsMixin:
             return [f"{pad}{ident} = {ref};"]
 
         if isinstance(stmt, AssignStmt):
+            if stmt.is_declaration and not stmt.is_mut and self._bindings.get(stmt.target) == 1:
+                char = self._char_of(stmt.value, checked=checked)
+                if char is not None and stmt.target_ty == Type.STR:
+                    self._chars |= {stmt.target}
+                    return [f"{pad}let {_rust_ident(stmt.target)}: char = {char};"]
             taken = self._emit_taken(stmt, checked=checked)
             if taken is not None:
                 return [f"{pad}{_rust_ident(stmt.target)} = {taken};"]
@@ -279,6 +300,12 @@ class _StmtsMixin:
             declared = f"{pad}let {tmp_val}: {stmt.target_ty.rust_type()} = {code};"
             return [declared, f"{pad}*{_rust_ident(stmt.target)} = {tmp_val};"]
 
+        if isinstance(stmt, PlaceAssignStmt) and isinstance(stmt.place, IndexExpr):
+            element = self._row_element(stmt.place.value, stmt.place.index)
+            if element is not None:
+                value = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+                return [f"{pad}{element} = {value};"]
+
         if isinstance(stmt, PlaceAssignStmt):
             val_ty = stmt.value.ty.rust_type()
             tmp_val = self._next_tmp("val")
@@ -306,6 +333,10 @@ class _StmtsMixin:
 
         if isinstance(stmt, IndexAssignStmt):
             ident = _rust_ident(stmt.target)
+            element = self._row_element(VarExpr(stmt.target, stmt.container_ty), stmt.index)
+            if element is not None:
+                value = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
+                return [f"{pad}{element} = {value};"]
             val_code = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             tmp_val = self._next_tmp("val")
             if not isinstance(stmt.container_ty, ArrayType):
@@ -338,7 +369,11 @@ class _StmtsMixin:
                         for n in walk((stmt.index, stmt.value.left.args[1], stmt.value.right))
                     )
                 ):
-                    k_ref = self._emit_ref_expr(stmt.index, checked=checked)
+                    k_ref = (
+                        self._emit_str_arg(stmt.index, checked=checked)
+                        if stmt.index.ty == Type.STR
+                        else self._emit_ref_expr(stmt.index, checked=checked)
+                    )
                     k_owned = _strip_outer_parens(self._emit_expr(stmt.index, checked=checked))
                     init_c = _strip_outer_parens(
                         self._emit_expr(stmt.value.left.args[1], checked=checked)
@@ -417,6 +452,13 @@ class _StmtsMixin:
                     VarExpr(stmt.target, stmt.target_ty), "extend", (stmt.value,), Type.VOID
                 )
                 return [f"{pad}{self._emit_method_call(grow, checked=checked)};"]
+            if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
+                char = self._char_of(stmt.value, checked=checked)
+                if char is not None:
+                    return [f"{pad}{ident}.push({char});"]
+                if isinstance(stmt.value, (ConstExpr, SliceExpr)):
+                    part = self._emit_str_view(stmt.value, checked=checked)
+                    return [f"{pad}{ident}.push_str({part});"]
             rhs = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
                 return [f"{pad}{ident}.push_str(&({rhs}));"]
@@ -484,6 +526,10 @@ class _StmtsMixin:
             )
 
         if isinstance(stmt, ForRangeStmt):
+            if id(stmt) not in self._slow_loops:
+                rows = self._emit_row_loop(stmt, indent=indent, checked=checked)
+                if rows is not None:
+                    return rows
             target = _rust_ident(stmt.target)
             mut_kw = _mut(stmt.target, stmt.is_mut)
             start_code = self._emit_expr(stmt.start, checked=checked)
@@ -528,10 +574,13 @@ class _StmtsMixin:
             target = _rust_ident(stmt.target)
             mut_kw = _mut(stmt.target, stmt.is_mut)
             if _is_char_list(stmt.iterable):
-                src = self._emit_comp_iter_source(stmt.iterable, checked=checked)
+                char = not stmt.is_mut and self._binds_char(stmt.target, stmt.iterable)
+                src = self._emit_comp_iter_source(stmt.iterable, checked=checked, borrow=char)
                 if self._changed_in(stmt.body, stmt.iterable.args[0]):
                     src = f"({src}).collect::<Vec<_>>().into_iter()"
                 rev = ".rev()" if stmt.reversed_iter else ""
+                if char:
+                    self._chars |= {stmt.target}
                 return self._emit_loop_with_orelse(
                     f"{pad}for {mut_kw}{target} in {src}{rev} {{",
                     stmt,
@@ -584,7 +633,10 @@ class _StmtsMixin:
             borrow_var = (
                 not stmt.is_mut
                 and not stmt.target_ty.is_copy
-                and not stmt.target_ty.is_move_type
+                and (
+                    not stmt.target_ty.is_move_type
+                    or self._only_reads(stmt.target, stmt.target_ty, stmt.iterable, stmt.body)
+                )
                 and isinstance(stmt.iterable.ty, (ListType, SetType, DictType))
             )
             if isinstance(stmt.iterable.ty, ListType):
@@ -657,7 +709,12 @@ class _StmtsMixin:
                 prefix.append(f"{pad}    {raw_i} += 1;")
             else:
                 if _is_char_list(stmt.iterable):
-                    source = self._emit_comp_iter_source(stmt.iterable, checked=checked)
+                    char = not stmt.val_is_mut and self._binds_char(stmt.val_target, stmt.iterable)
+                    source = self._emit_comp_iter_source(
+                        stmt.iterable, checked=checked, borrow=char
+                    )
+                    if char:
+                        self._chars |= {stmt.val_target}
                     if self._changed_in(stmt.body, stmt.iterable.args[0]):
                         source = f"({source}).collect::<Vec<_>>().into_iter()"
                 else:
@@ -1076,6 +1133,7 @@ class _StmtsMixin:
         checked: bool,
         body_prefix: list[str] | None = None,
         parts: tuple[str, str] | None = None,
+        part_prefix: Sequence[str] = (),
     ) -> list[str]:
         """`parts` names the ranges, and where they come from, that a loop goes through in turn."""
         pad = " " * indent
@@ -1094,6 +1152,7 @@ class _StmtsMixin:
             poll = self._poll(loop, by=f"({part}.end - {part}.start) as u32")
             lines.append(f"{pad}{label}for {part} in {source} {{")
             lines += self._on_lines(poll, pad)
+            lines += [f"{pad}    {line}" for line in part_prefix]
             header, indent = f"    {header}", indent + 4
             ends.insert(0, f"{pad}    }}")
         inner = " " * indent

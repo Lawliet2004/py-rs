@@ -1,6 +1,6 @@
 # Roadmap state
 
-Updated 2026-12-31, version 1.2.1. "Done" means compiled, tested against CPython on Python 3.12 to
+Updated 2026-12-31, version 1.2.2. "Done" means compiled, tested against CPython on Python 3.12 to
 3.14, and documented in [LANGUAGE.md](LANGUAGE.md).
 
 | Wave | Scope | State | What is missing |
@@ -23,7 +23,8 @@ Updated 2026-12-31, version 1.2.1. "Done" means compiled, tested against CPython
    `accelerate()`, also from other files. Today such functions stay on CPython.
 2. `re` with literal patterns and `json.dumps`.
 3. Module variables that change (`global`).
-4. Cheaper passing of large lists, bounds checks and text loops. `s[i]` in a loop over a long text,
-   and reading rows of a `list[dict[...]]`, are slower than CPython today.
+4. Cheaper passing of large lists and dicts. A function that only reads a few values of a
+   `list[dict[...]]` is slower than CPython today, because every row is copied on the way in. `s[i]` in
+   a loop is fast for variables, but not yet for fields (`self.text[i]`) or outside of a loop.
 5. Loading prebuilt modules on machines without `rustc`.
 6. An external security review of the build cache, which loads native code.

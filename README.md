@@ -50,6 +50,26 @@ Measured on Linux x86_64 (Python 3.12, Rust 1.99, `--release`, checked overflow 
 
 Speedups come from replacing interpreted Python loops. Numeric loops gain the most (25-100x, more for array kernels), dict and string code gains 2-6x, and tiny functions called in a loop get *slower*, because each call into native code costs about 0.1 µs. Lists, dicts and sets are copied on the way in and out (about 10 ns for each number of a list), NumPy arrays are not.
 
+### Against hand-written Rust and C++ (v1.2.2)
+
+`python benchmarks/native/run.py` compares the same small programs, compiled with `rustc -O3` and `g++ -O3`. Milliseconds, best of 7, on Linux x86_64:
+
+| Program | CPython | py-rs | Rust | C++ |
+| :--- | ---: | ---: | ---: | ---: |
+| `collatz` | 506.9 | 12.8 | 8.0 | 9.7 |
+| `fib` (recursion) | 92.3 | 2.4 | 1.6 | 1.1 |
+| `sieve` | 116.6 | 4.1 | 3.1 | 2.9 |
+| `mandelbrot` | 102.0 | 2.8 | 2.7 | 2.7 |
+| `matmul` (lists of lists) | 347.3 | 1.7 | 5.6 | 1.3 |
+| `int_dict` | 203.1 | 10.3 | 14.2 | 11.5 |
+| `word_dict` | 34.5 | 10.8 | 11.3 | 8.4 |
+| `text_scan` (`s[i]`) | 34.6 | 0.4 | 0.3 | 0.4 |
+| `join_upper` | 12.4 | 6.5 | 6.3 | 4.9 |
+| `sort_ints` | 109.6 | 5.0 | 5.1 | 15.1 |
+| `prefix_sum` | 198.1 | 3.7 | 2.2 | 2.8 |
+
+On average that is as fast as this Rust and 1.1x the time of this C++. What remains is the price of behaving like Python: checks for overflow, recursion depth and Ctrl-C, which the other two leave out. Compiling all eleven takes 0.7 s after the first build, against 0.5 s for `rustc` and 0.8 s for `g++`. The table does not include large lists and dicts passed in from Python, which are copied first.
+
 ---
 
 ## Using it with PyTorch, TensorFlow, Matplotlib and other libraries
@@ -84,6 +104,7 @@ pyrs.accelerate()  # at the end of the module
 ### Prerequisites
 - Python **3.12+**
 - Rust toolchain (`rustc` and `cargo` on `PATH`, Rust 2024 edition)
+- Linux (glibc or musl, such as Alpine; also a C linker, for example from the package `gcc`), macOS or Windows
 
 ### Installation
 ```bash
@@ -152,6 +173,7 @@ pyrs wheel examples/nbody.py -o ./dist
 ruff check src tests benchmarks
 pytest
 python benchmarks/suite/run.py
+python benchmarks/native/run.py  # against hand-written Rust and C++
 ```
 
 ---

@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -100,7 +101,7 @@ def _render_cargo_toml(
         escaped_rt = str(runtime_crate_path).replace("\\", "/")
         deps.append(f'pyrs_rt = {{ path = "{escaped_rt}" }}')
     if uses_indexmap:
-        deps.append('indexmap = "2"')
+        deps += ['indexmap = "2"', 'foldhash = "0.2"']
     if uses_stacker:
         deps.append('stacker = "0.1"')
     if uses_numpy:
@@ -160,6 +161,14 @@ def _run_cargo_build(
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["PYO3_PYTHON"] = sys.executable
+    if "musl" in (sysconfig.get_config_var("SOABI") or ""):
+        # Alpine and others: rustup's toolchain links libc statically, which modules cannot do.
+        dynamic = "-Ctarget-feature=-crt-static"
+        if env.get("RUSTFLAGS"):
+            env["RUSTFLAGS"] += f" {dynamic}"
+        else:
+            cfg = "target.'cfg(target_env = \"musl\")'.rustflags"
+            cmd += ["--config", f'{cfg} = ["{dynamic}"]']
 
     return subprocess.run(
         cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"

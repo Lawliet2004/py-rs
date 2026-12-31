@@ -80,6 +80,22 @@ def _rust_ident(name: str) -> str:
     return f"r#{name}" if name in RUST_KEYWORDS else name
 
 
+def _rust_char(char: str) -> str:
+    """The Rust literal of one character."""
+    if char.isascii() and char.isprintable() and char not in "'\\":
+        return f"'{char}'"
+    return f"'\\u{{{ord(char):x}}}'"
+
+
+_STEPS = "__pyrs_steps"  # those that loops may take before they look for signals
+_STACK = "__pyrs_stack"
+
+
+def _deep_ident(name: str) -> str:
+    """The version of a recursive function that also takes the `PyStack` of its caller."""
+    return f"__pyrs_deep_{name}"
+
+
 def _function_ident(name: str) -> str:
     if name in SUPPORT_FUNCTIONS or name.startswith("py_"):
         return f"{name}_"
@@ -475,7 +491,7 @@ IN_PLACE_SUPPORT = """\
         }
     }
 
-    impl<K, V> InPlace for indexmap::IndexMap<K, V>
+    impl<K, V> InPlace for PyDictMap<K, V>
     where
         K: InPlace + Eq + std::hash::Hash + for<'py> IntoPyObject<'py>,
         V: InPlace + for<'py> IntoPyObject<'py>,
@@ -753,7 +769,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
     /// Let Python handle Ctrl-C and other signals. Loops call this every few thousand steps.
     #[cold]
     #[inline(never)]
-    fn py_check_signals() -> Result<(), CoreError> {
+    fn py_check_signals() -> Result<(), Box<CoreError>> {
         use pyo3::types::PyAnyMethods;
         const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
         let (last, mut main) = SIGNALS.get();
@@ -779,31 +795,31 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         SIGNALS.set((Some(std::time::Instant::now()), main));
         handled.map_err(|err| {
             INTERRUPT.set(Some(err));
-            CoreError::Interrupt(String::new())
+            Box::new(CoreError::Interrupt(String::new()))
         })
     }""",
     # The accessors below leave the check of the bounds to ndarray, and ask this one only for the
     # error: a second check before each access makes kernels such as convolutions 3 times slower.
     "py_arr_at": """\
     #[inline]
-    fn py_arr_at(idx: i64, len: usize, axis: usize) -> Result<usize, CoreError> {
+    fn py_arr_at(idx: i64, len: usize, axis: usize) -> Result<usize, Box<CoreError>> {
         let at = if idx < 0 { idx + len as i64 } else { idx };
         if at < 0 || at >= len as i64 {
-            return Err(CoreError::Index(format!(
+            return Err(Box::new(CoreError::Index(format!(
                 "index {idx} is out of bounds for axis {axis} with size {len}"
-            )));
+            ))));
         }
         Ok(at as usize)
     }""",
     "py_arr1_get": """\
     #[inline]
-    fn py_arr1_get<T: Copy>(a: ndarray::ArrayView1<'_, T>, idx: i64) -> Result<T, CoreError> {
+    fn py_arr1_get<T: Copy>(a: ndarray::ArrayView1<'_, T>, idx: i64) -> Result<T, Box<CoreError>> {
         let at = if idx < 0 { idx + a.len() as i64 } else { idx };
         match a.get(usize::try_from(at).unwrap_or(usize::MAX)) {
             Some(found) => Ok(*found),
             None => {
                 py_arr_at(idx, a.len(), 0)?;
-                Err(CoreError::Index(String::new()))
+                Err(Box::new(CoreError::Index(String::new())))
             }
         }
     }""",
@@ -813,7 +829,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         mut a: ndarray::ArrayViewMut1<'_, T>,
         idx: i64,
         val: T,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), Box<CoreError>> {
         let len = a.len();
         let at = if idx < 0 { idx + len as i64 } else { idx };
         match a.get_mut(usize::try_from(at).unwrap_or(usize::MAX)) {
@@ -823,7 +839,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
             }
             None => {
                 py_arr_at(idx, len, 0)?;
-                Err(CoreError::Index(String::new()))
+                Err(Box::new(CoreError::Index(String::new())))
             }
         }
     }""",
@@ -833,7 +849,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         a: ndarray::ArrayView2<'_, T>,
         i: i64,
         j: i64,
-    ) -> Result<T, CoreError> {
+    ) -> Result<T, Box<CoreError>> {
         let (rows, cols) = (a.nrows(), a.ncols());
         let ri = if i < 0 { i + rows as i64 } else { i };
         let cj = if j < 0 { j + cols as i64 } else { j };
@@ -843,7 +859,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
             None => {
                 py_arr_at(i, rows, 0)?;
                 py_arr_at(j, cols, 1)?;
-                Err(CoreError::Index(String::new()))
+                Err(Box::new(CoreError::Index(String::new())))
             }
         }
     }""",
@@ -854,7 +870,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         i: i64,
         j: i64,
         val: T,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), Box<CoreError>> {
         let (rows, cols) = (a.nrows(), a.ncols());
         let ri = if i < 0 { i + rows as i64 } else { i };
         let cj = if j < 0 { j + cols as i64 } else { j };
@@ -867,7 +883,7 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
             None => {
                 py_arr_at(i, rows, 0)?;
                 py_arr_at(j, cols, 1)?;
-                Err(CoreError::Index(String::new()))
+                Err(Box::new(CoreError::Index(String::new())))
             }
         }
     }""",

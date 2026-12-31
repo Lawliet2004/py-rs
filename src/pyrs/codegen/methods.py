@@ -25,6 +25,31 @@ from pyrs.ir import (
     place_root,
 )
 
+# Methods of texts that only need a `&str`.
+_TAKE_STR = {
+    "lower",
+    "upper",
+    "isdigit",
+    "isalnum",
+    "islower",
+    "isupper",
+    "isalpha",
+    "isdecimal",
+    "isnumeric",
+    "isascii",
+}
+
+
+_OF_CHARS = {
+    "isdigit",
+    "isdecimal",
+    "isnumeric",
+    "isalpha",
+    "isalnum",
+    "islower",
+    "isupper",
+}
+
 
 class _MethodsMixin:
     """Method call code emission mixin."""
@@ -258,7 +283,13 @@ class _MethodsMixin:
                 )
 
         if expr.receiver.ty == Type.STR:
-            ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
+            if method in _OF_CHARS and self._is_char(expr.receiver):
+                char = self._char_of(expr.receiver, checked=checked)
+                return f"{self._use_helper(f'py_char_{method}')}({char})"
+            if method in _TAKE_STR:
+                ref_s = self._emit_str_arg(expr.receiver, checked=checked)
+            else:
+                ref_s = self._emit_ref_expr(expr.receiver, checked=checked)
             if method in ("strip", "lstrip", "rstrip"):
                 helper = self._use_helper("py_str_strip")
                 chars = "None"
@@ -350,6 +381,8 @@ class _MethodsMixin:
                 return call if method == "splitn_ws" else self._prop(call)
             if method == "isspace":
                 helper = self._use_helper("py_is_space")
+                if self._is_char(expr.receiver):
+                    return f"{helper}({self._char_of(expr.receiver, checked=checked)})"
                 return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all({helper}))"
             if method == "splitlines":
                 helper = self._use_helper("py_str_splitlines")

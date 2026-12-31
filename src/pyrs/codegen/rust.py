@@ -12,8 +12,10 @@ from pyrs.codegen.arrays import _ArraysMixin
 from pyrs.codegen.builtins import _BuiltinsMixin
 from pyrs.codegen.bytes import BYTES_SUPPORT, _BytesMixin
 from pyrs.codegen.classes import GENERATOR_CLASS, _ClassesMixin, _opaque_repr
-from pyrs.codegen.exprs import _ExprsMixin
+from pyrs.codegen.exprs import _ExprsMixin, _is_char_list
 from pyrs.codegen.helpers import (
+    _STACK,
+    _STEPS,
     ARRAY_HELPER_DEFS,
     ARRAY_VALUE_SUPPORT,
     EXACT_SUPPORT,
@@ -29,6 +31,7 @@ from pyrs.codegen.helpers import (
     SET_SUPPORT,
     VAR_TUPLE_SUPPORT,
     _const_ident,
+    _deep_ident,
     _function_ident,
     _rust_ident,
     _rust_str,
@@ -36,6 +39,8 @@ from pyrs.codegen.helpers import (
     exact_container,
 )
 from pyrs.codegen.methods import _MethodsMixin
+from pyrs.codegen.ranges import ValueRanges
+from pyrs.codegen.row_loops import RowLoop, _RowLoopsMixin
 from pyrs.codegen.runtime_source import array_module, byte_module, inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
 from pyrs.frontend.effects import field_effects, iteration_changes
@@ -84,9 +89,11 @@ from pyrs.ir import (
     ParamMode,
     PositionExpr,
     PyrsType,
+    RaiseStmt,
     ReturnStmt,
     SetCompExpr,
     SetType,
+    SliceExpr,
     SomeExpr,
     SortedCallExpr,
     StaticMethodCallExpr,
@@ -95,6 +102,7 @@ from pyrs.ir import (
     TupleLitExpr,
     TupleType,
     Type,
+    UnaryOpExpr,
     UnionType,
     UnionUnwrapExpr,
     UnionWrapExpr,
@@ -140,7 +148,51 @@ def _has_var_tuple(ty: PyrsType) -> bool:
     return isinstance(ty, VarTupleType) or any(_has_var_tuple(t) for t in element_types(ty))
 
 
-_STEPS = "__pyrs_steps"
+def _ends_function(stmt: IfStmt) -> bool:
+    return (
+        bool(stmt.body) and not stmt.orelse and isinstance(stmt.body[-1], (ReturnStmt, RaiseStmt))
+    )
+
+
+def _is_plain_guard(stmt: Stmt) -> bool:
+    """`if n < 2: return n`, without calls or loops."""
+    plain = (
+        IfStmt,
+        ReturnStmt,
+        VarExpr,
+        ConstExpr,
+        ConstRefExpr,
+        CompareExpr,
+        BoolOpExpr,
+        BinOpExpr,
+        UnaryOpExpr,
+    )
+    return (
+        isinstance(stmt, IfStmt)
+        and _ends_function(stmt)
+        and all(isinstance(node, plain) for node in walk(stmt))
+    )
+
+
+def _names_besides_uses(node: object, *, inside: bool = True) -> set[str]:
+    """Every string in the tree except for the names of variables that are read and constants. The
+    names of all variables that the tree sets are among them."""
+    found: set[str] = set()
+
+    def add(value: object) -> None:
+        if isinstance(value, str):
+            found.add(value)
+        elif isinstance(value, tuple):
+            for item in value:
+                add(item)
+
+    for n in walk(node) if inside else (node,):
+        if not isinstance(n, (VarExpr, ConstExpr)):
+            for f in fields(n):  # type: ignore[arg-type]
+                add(getattr(n, f.name))
+    return found
+
+
 _COMPREHENSIONS = (ListCompExpr, SetCompExpr, DictCompExpr, GenReduceExpr)
 _LOOPS = (
     WhileStmt,
@@ -227,6 +279,7 @@ class _RustEmitter(
     _ClassesMixin,
     _StmtsMixin,
     _ExprsMixin,
+    _RowLoopsMixin,
     _MethodsMixin,
     _BuiltinsMixin,
 ):
@@ -248,6 +301,13 @@ class _RustEmitter(
         self._class_map: dict[str, ClassIR] = {c.name: c for c in module.classes}
         self._union_types: dict[str, UnionType] = {}
         self._expr_mutated: set[str] = set()
+        # Texts that the current loop does not change, and the `PyText` that indexes each.
+        self._texts: dict[str, str] = {}
+        self._row_loop: RowLoop | None = None
+        self._slow_loops: set[int] = set()  # loops that already have the other form
+        # Variables that hold one character and are a `char` in Rust.
+        self._chars: frozenset[str] = frozenset()
+        self._bindings: dict[str, int] = {}  # how many places set each variable
         self._cur_param_modes: dict[str, ParamMode] = {}
         # An argument whose place is about to get a new value, and the variable it is part of.
         self._given: tuple[Expr, str] | None = None
@@ -259,6 +319,9 @@ class _RustEmitter(
         self._active_exc_var: str | None = None
         self._finally_stack: list[tuple[tuple[Stmt, ...], int]] = []
         self._in_function = False
+        self._cur_function: FunctionIR | None = None
+        self._ranges: ValueRanges | None = None
+        self._has_stack = False  # whether the function got the `PyStack` of its caller
         self._break_label: str | None = None  # where the loop runs inside of another one
         self._helpers: list[str] = []
         self._helper_set: set[str] = set()
@@ -298,12 +361,13 @@ class _RustEmitter(
         if self._try_label is None:
             return f"{expr_code}?"
         return (
-            f"match {expr_code} {{ Ok(__v) => __v, Err(__e) => break '{self._try_label} Err(__e) }}"
+            f"match {expr_code} {{ Ok(__v) => __v, "
+            f"Err(__e) => break '{self._try_label} Err(__e.into()) }}"
         )
 
     def _raise_err_expr(self, err_code: str, *, pad: str, indent: int, checked: bool) -> list[str]:
         if self._try_label is not None:
-            return [f"{pad}break '{self._try_label} Err({err_code});"]
+            return [f"{pad}break '{self._try_label} Err({err_code}.into());"]
         lines: list[str] = []
         if self._finally_stack:
             tmp = self._next_tmp("err")
@@ -316,9 +380,9 @@ class _RustEmitter(
                         lines.extend(self._emit_stmt(s, indent=indent, checked=checked))
             finally:
                 self._finally_stack = saved_f
-            lines.append(f"{pad}return Err({tmp});")
+            lines.append(f"{pad}return Err({tmp}.into());")
             return lines
-        return [f"{pad}return Err({err_code});"]
+        return [f"{pad}return Err({err_code}.into());"]
 
     def _exc_ancestors(self, exc_name: str) -> set[str]:
         out = {exc_name, "Exception"}
@@ -389,18 +453,80 @@ class _RustEmitter(
     def _bail(self, err_code: str) -> str:
         """Diverging Rust expression that raises `err_code` from the current position."""
         if self._try_label is None:
-            return f"return Err({err_code})"
-        return f"break '{self._try_label} Err({err_code})"
+            return f"return Err({err_code}.into())"
+        return f"break '{self._try_label} Err({err_code}.into())"
 
     @contextmanager
-    def _shadowing(self, *names: str) -> Iterator[None]:
+    def _shadowing(self, *names: str, borrowed: bool = False, char: bool = False) -> Iterator[None]:
         """Hide outer parameter modes while an inner binding reuses one of `names`."""
         saved = self._cur_param_modes
         self._cur_param_modes = {k: v for k, v in saved.items() if k not in names}
+        if borrowed:
+            self._cur_param_modes |= dict.fromkeys(names, ParamMode.BORROW)
+        chars = self._chars
+        self._chars = chars | {*names} if char else chars - {*names}
         try:
             yield
         finally:
             self._cur_param_modes = saved
+            self._chars = chars
+
+    def _binds_char(self, name: str, iterable: Expr) -> bool:
+        """Whether a loop over a text can give `name` a `char`, which nothing else sets."""
+        over_text = iterable.ty == Type.STR or _is_char_list(iterable)
+        return over_text and self._bindings.get(name) == 1
+
+    def _texts_to_index(self, stmt: Stmt) -> list[str]:
+        """Texts that `stmt` indexes again and again, and whose variables it never sets."""
+        if isinstance(stmt, (IfStmt, TryStmt)):
+            return []  # the statements inside are looked at one by one
+        loops = [n for n in walk(stmt) if isinstance(n, _LOOPS)]
+        found: dict[str, None] = {}
+        for loop in loops:
+            for node in walk(loop):
+                text = None
+                if isinstance(node, (IndexExpr, SliceExpr)):
+                    text = node.value
+                elif isinstance(node, CallExpr) and node.is_builtin and node.func_name == "len":
+                    text = node.args[0] if isinstance(loop, WhileStmt) else None
+                if isinstance(text, VarExpr) and text.ty == Type.STR:
+                    found[text.name] = None
+        if not found:
+            return []
+        named = _names_besides_uses(stmt)
+        return [name for name in found if name not in self._texts and name not in named]
+
+    def _only_reads(self, name: str, ty: PyrsType, iterable: Expr, body: object) -> bool:
+        """Whether a loop over a list only looks at parts of each inner list or dict, so that it can
+        borrow them instead of copying each one."""
+        if type(ty) not in (ListType, DictType) or type(iterable.ty) is not ListType:
+            return False
+        root = place_root(iterable)
+        if root is None or root == name or name in _names_besides_uses(body):
+            return False
+        if self._changed_in(body, VarExpr(name, ty)) or self._changed_in(body, iterable):
+            return False
+        uses = reads = 0
+        for node in walk(body):
+            if isinstance(node, VarExpr):
+                uses += node.name == name
+            elif isinstance(node, IndexExpr):
+                reads += isinstance(node.value, VarExpr) and node.value.name == name
+            elif isinstance(node, CallExpr) and node.is_builtin and node.func_name == "len":
+                reads += isinstance(node.args[0], VarExpr) and node.args[0].name == name
+        return uses == reads
+
+    @staticmethod
+    def _count_bindings(fn: FunctionIR, changed: set[str]) -> dict[str, int]:
+        found = dict.fromkeys(changed | {p.name for p in fn.params}, 2)
+        for node in walk(fn.body):
+            for name in _names_besides_uses(node, inside=False):
+                found[name] = found.get(name, 0) + 1
+        return found
+
+    def _stack_ref(self) -> str:
+        fn = self._cur_function
+        return f"&{_STACK}" if fn is not None and fn.cached else _STACK
 
     def _call_modes(self, call: CallExpr) -> tuple[ParamMode, ...]:
         fn = self._func_map.get(call.func_name)
@@ -736,9 +862,7 @@ class _RustEmitter(
             self._python_sets = True
             return f"PySetValue<{self._py_rust_type(ty.elem)}>"
         if isinstance(ty, DictType):
-            return (
-                f"indexmap::IndexMap<{self._py_rust_type(ty.key)}, {self._py_rust_type(ty.value)}>"
-            )
+            return f"PyDictMap<{self._py_rust_type(ty.key)}, {self._py_rust_type(ty.value)}>"
         if isinstance(ty, OptionalType):
             return f"Option<{self._py_rust_type(ty.inner)}>"
         if isinstance(ty, TupleType):
@@ -784,8 +908,7 @@ class _RustEmitter(
             kc = self._py_to_core(ty.key, "__k")
             vc = self._py_to_core(ty.value, "__v")
             return (
-                f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc}))"
-                ".collect::<indexmap::IndexMap<_, _>>()"
+                f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc})).collect::<PyDictMap<_, _>>()"
             )
         if isinstance(ty, TupleType):
             parts = ", ".join(self._py_to_core(e, f"__t.{i}") for i, e in enumerate(ty.elems))
@@ -821,8 +944,7 @@ class _RustEmitter(
             kc = self._core_to_py(ty.key, "__k")
             vc = self._core_to_py(ty.value, "__v")
             return (
-                f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc}))"
-                ".collect::<indexmap::IndexMap<_, _>>()"
+                f"({expr}).into_iter().map(|(__k, __v)| ({kc}, {vc})).collect::<PyDictMap<_, _>>()"
             )
         if isinstance(ty, TupleType):
             parts = ", ".join(self._core_to_py(e, f"__t.{i}") for i, e in enumerate(ty.elems))
@@ -853,7 +975,7 @@ class _RustEmitter(
             return f"({expr}).map(|__v| {self._with_tuples(ty.inner, '__v')})"
         if isinstance(ty, DictType):
             key, value = self._with_tuples(ty.key, "__k"), self._with_tuples(ty.value, "__v")
-            made = "indexmap::IndexMap<_, _>"
+            made = "PyDictMap<_, _>"
             return f"({expr}).into_iter().map(|(__k, __v)| ({key}, {value})).collect::<{made}>()"
         if isinstance(ty, BytesType):
             kind = "ByteList" if isinstance(ty, ByteArrayType) else "ByteString"
@@ -966,6 +1088,8 @@ class _RustEmitter(
             self._use_helper("py_check_memory")
         core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
         body = "\n".join([*core_blocks, *py_blocks])
+        if self._writes_back or self._reads_exactly:
+            body += IN_PLACE_SUPPORT
 
         lines: list[str] = [
             "// Generated by py-rs. Do not edit manually.",
@@ -1023,6 +1147,7 @@ class _RustEmitter(
                 "    use pyo3::prelude::*;",
             ]
         )
+        outside = len(lines)
         if any(isinstance(f.return_ty, ArrayType) for f in self.module.functions):
             lines.append("    use numpy::IntoPyArray;")
         for ce in own_exceptions:
@@ -1040,8 +1165,8 @@ class _RustEmitter(
             lines += ["        Ok(())", "    }"]
         lines += [
             "",
-            "    fn map_err(err: CoreError) -> PyErr {",
-            "        match err {",
+            "    fn map_err(err: impl Into<CoreError>) -> PyErr {",
+            "        match err.into() {",
             *self._map_err_arms(variants),
             "        }",
             "    }",
@@ -1077,6 +1202,8 @@ class _RustEmitter(
             lines += ["", BYTES_SUPPORT]
         for block in [*py_blocks[:n_cls], *py_unions, *py_blocks[n_cls:]]:
             lines += ["", block]
+        if any("PyDictMap" in line for line in lines[outside:]):
+            lines.insert(outside, "    use super::core_impl::PyDictMap;")
         lines += ["}", ""]
         return "\n".join(lines)
 
@@ -1267,7 +1394,7 @@ class _RustEmitter(
                 "        // After these errors the call may be repeated in Python, which must find",
                 "        // the containers as they were.",
                 "        let __retry = matches!(",
-                "            __out,",
+                "            __out.as_ref().map_err(|e| &**e),",
                 "            Err(CoreError::Limit(_)"
                 " | CoreError::Overflow(_) | CoreError::Type(_))",
                 "        );",
@@ -1340,12 +1467,26 @@ class _RustEmitter(
         for p in fn.params:
             if p.name in fn.cursors:
                 body_lines.append(f"        let mut {_rust_ident(p.name)} = {_rust_ident(p.name)};")
+        check_at, guards = -1, 0
         if fn.name in self._recursive_fns:
-            deep = self._use_helper("py_check_recursion")
-            look = self._use_helper("py_check_signals")
-            body_lines.append(f"        if {deep}()? {{ {look}()?; }}")
+            # Calls that end before they could call anything do not need to look.
+            check_at = next((i for i, s in enumerate(fn.body) if not _is_plain_guard(s)), -1)
+        self._cur_function = fn
+        changes = find_mutations(fn.body, call_modes=self._call_modes, self_mut=self._is_self_mut)
+        by_calls = {m.root for m in changes if isinstance(m.node, (CallExpr, MethodCallExpr))}
+        self._ranges = ValueRanges(fn, by_calls)
+        self._chars = frozenset()
+        self._bindings = self._count_bindings(fn, by_calls)
+        self._has_stack = fn.name in self._recursive_fns
         self._in_function = True
         for idx, stmt in enumerate(fn.body):
+            if idx == check_at:
+                look = self._use_helper("py_check_signals")
+                guards = len(body_lines) if idx else 0
+                if fn.cached:
+                    here = f"{self._use_helper('PyStack')}::here()"
+                    body_lines.append(f"        let {_STACK} = {here};")
+                body_lines.append(f"        if {_STACK}.check()? {{ {look}()?; }}")
             is_tail = idx == len(fn.body) - 1 and isinstance(stmt, ReturnStmt)
             if is_tail:
                 assert isinstance(stmt, ReturnStmt)
@@ -1354,9 +1495,12 @@ class _RustEmitter(
                 )
             else:
                 body_lines.extend(self._emit_stmt(stmt, indent=8, checked=fn.checked_overflow))
-        self._in_function = False
+                if isinstance(stmt, IfStmt) and _ends_function(stmt):
+                    self._ranges.rule_out(stmt.test)
+        self._in_function = self._has_stack = False
         if any(_STEPS in line for line in body_lines):
-            body_lines.insert(0, f"        let mut {_STEPS}: u32 = {self._use_helper('PY_STEPS')};")
+            steps = f"        let mut {_STEPS}: u32 = {self._use_helper('PY_STEPS')};"
+            body_lines.insert(guards, steps)
 
         if fn.return_ty == Type.VOID and (not fn.body or not isinstance(fn.body[-1], ReturnStmt)):
             body_lines.append("        Ok(())")
@@ -1364,9 +1508,31 @@ class _RustEmitter(
         if fn.cached:
             body_lines = self._cached_body(fn, params_sig, body_lines)
         allow = "" if fname == fname.lower() else "    #[allow(non_snake_case)]\n"
-        header = f"{allow}    pub fn {fname}({params_sig}) -> Result<{ret_rust}, CoreError> {{"
+        header = f"{allow}    pub fn {fname}({params_sig}) -> Result<{ret_rust}, Box<CoreError>> {{"
         if not body_lines:
             return f"{header}\n        Ok(())\n    }}"
+        if fn.name in self._recursive_fns and not fn.cached:
+            stack = self._use_helper("PyStack")
+            args = "".join(f"{_rust_ident(p.name)}, " for p in fn.params)
+            plain = ", ".join(part.removeprefix("mut ") for part in param_parts)
+            result = f"Result<{ret_rust}, Box<CoreError>>"
+            deep, deep_sig = _deep_ident(fn.name), ", ".join([*param_parts, f"{_STACK}: &{stack}"])
+            many = "    #[allow(clippy::too_many_arguments)]\n" if len(fn.params) > 6 else ""
+            header = (
+                f"{allow}    pub fn {fname}({plain}) -> {result} {{\n"
+                f"        {deep}({args}&{stack}::here())\n    }}\n\n"
+            )
+            if guards and not fn.cursors:
+                # Calls that end at once are worth having in place, and only those.
+                rest, body_lines = body_lines[guards:], body_lines[:guards]
+                header += (
+                    f"{many}{allow}    #[inline(always)]\n"
+                    f"    fn {deep}({plain}, {_STACK}: &{stack}) -> {result} {{\n"
+                    + "\n".join(body_lines)
+                    + f"\n        {deep}_on({args}{_STACK})\n    }}\n\n"
+                )
+                deep, body_lines = f"{deep}_on", rest
+            header += f"{many}{allow}    fn {deep}({deep_sig}) -> {result} {{"
         return f"{header}\n" + "\n".join(body_lines) + "\n    }"
 
     def _cached_body(self, fn: FunctionIR, params_sig: str, body: list[str]) -> list[str]:
@@ -1387,7 +1553,7 @@ class _RustEmitter(
         limit = "None" if fn.cache_limit is None else f"Some({fn.cache_limit})"
         args = ", ".join(_rust_ident(p.name) for p in fn.params)
         return [
-            f"        fn __pyrs_uncached({params_sig}) -> Result<{ret}, CoreError> {{",
+            f"        fn __pyrs_uncached({params_sig}) -> Result<{ret}, Box<CoreError>> {{",
             *(f"    {line}" for line in body),
             "        }",
             "        thread_local! {",
@@ -1428,6 +1594,8 @@ class _RustEmitter(
         if isinstance(expr, VarExpr):
             mode = self._cur_param_modes.get(expr.name)
             ident = _rust_ident(expr.name)
+            if expr.name in self._chars:
+                return f"&({ident}.to_string())"
             if mode in (ParamMode.BORROW, ParamMode.BORROW_MUT):
                 return ident
             return f"&{ident}"

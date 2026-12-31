@@ -46,7 +46,7 @@ flowchart TD
 - **`moves.py`**, **`lift.py`**, **`updating.py`**, **`places.py`**, **`cursors.py`**, **`in_place.py`**, **`effects.py`**: Decide what is borrowed, moved, copied or changed in place, for example for trees and for arguments that Python sees changing.
 - **`aliasing.py`**: Flow-sensitive check that rejects programs whose result depends on two names sharing one mutable object.
 - **`typecheck.py`**: Performs strict static analysis and lowers validated AST into Typed HIR:
-  - **Type System**: Algebraic `PyrsType` supporting primitives (`int` -> `i64`, `float` -> `f64`, `bool` -> `bool`, `str` -> `String`, `None` -> `()`) and generic containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuple, `dict[K, V]` -> `IndexMap<K, V>` with hashable-key validation). All function parameters and return types must be explicitly annotated.
+  - **Type System**: Algebraic `PyrsType` supporting primitives (`int` -> `i64`, `float` -> `f64`, `bool` -> `bool`, `str` -> `String`, `None` -> `()`) and generic containers (`list[T]` -> `Vec<T>`, `tuple[...]` -> Rust tuple, `dict[K, V]` -> `PyDictMap<K, V>`, an `IndexMap` with the `foldhash` hasher, with hashable-key validation). All function parameters and return types must be explicitly annotated.
   - **Safety Restrictions**: Rejects dynamic/unsafe calls (`eval`, `exec`, `compile`, `open`, `__import__`, `globals`, `locals`, `getattr`, `setattr`, `delattr`, `input`) and reserved Rust identifiers (`self`, `Self`, `super`, `crate`).
   - **Definite Assignment & Mutability**: Tracks variable initialization across branches, hoists branch-initialized declarations (`DeclLocalStmt`), and infers `is_mut` for locals and parameters (including mutating list/dict operations like `append`, `pop`, and index assignment) so generated Rust compiles cleanly with `-D warnings`.
   - **Semantics**: Validates arithmetic, bitwise, boolean, membership (`in`/`not in`), chained comparisons, ternary (`IfExp`), `if`/`elif`/`else`, `while`, `for ... in range(...)`, `for x in xs`, `for k, v in d.items()`, tuple unpacking, core `math` functions/constants, `str` methods, and inter-function calls within a module.
@@ -63,6 +63,11 @@ Defines immutable (`frozen=True`) dataclasses for the HIR:
 Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.30 code:
 - Emits safe Rust without `unsafe` blocks.
 - Escapes Rust keywords safely and maps Python semantics (e.g., floor division, Python-style modulo, chained comparisons, negative `range` steps, optional checked integer overflow via `checked_overflow=True` raising `OverflowError`).
+- Leaves out checks that cannot fail, and does the others once where possible, without `unsafe`:
+  - `ranges.py` works out which values integers can have; `i + 1` of a loop counter needs no check for overflow.
+  - `row_loops.py` checks the positions of `xs[i]`, `rows[k][i + 1]` or `text[i]` once before an inner loop. If all exist, a loop without checks runs, which the CPU can often do several steps at a time; otherwise the ordinary loop runs and raises where Python does.
+  - Recursive functions look at the stack only in calls that go on to call something.
+- Hashes keys of dicts with `foldhash`, which has a new random seed in each process. Unlike SipHash it does not promise to withstand somebody who picks keys to collide, as in a public web service.
 - Wraps exported functions with `#[pyfunction]` and registers them in a `#[pymodule]` entry point.
 
 ### Build, Caching & Loading (`src/pyrs/builder/` & `src/pyrs/_runtime/`)

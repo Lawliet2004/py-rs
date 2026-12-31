@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-COMPILER_VERSION = "1.2.1"
+COMPILER_VERSION = "1.2.2"
 
 
 @dataclass(frozen=True)

@@ -24,7 +24,7 @@ def _lower(src: str, name: str = "wave0_mod", checked: bool = True):
 
 
 def test_version_synced_to_1_1_0() -> None:
-    assert pyrs.__version__ == "1.2.1"
+    assert pyrs.__version__ == "1.2.2"
 
 
 def test_cache_key_includes_runtime_and_mode_flags() -> None:

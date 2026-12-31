@@ -96,7 +96,8 @@ def _core_error(variants: tuple[str, ...], *, with_message: bool) -> str:
     lines = ["#[allow(dead_code)]", "#[derive(Debug, Clone, PartialEq, Eq)]"]
     lines.append("pub enum CoreError {")
     lines += [f"    {v}(u32, String)," if v == "Custom" else f"    {v}(String)," for v in variants]
-    lines.append("}")
+    lines += ["}", "", "impl From<Box<CoreError>> for CoreError {"]
+    lines += ["    fn from(err: Box<CoreError>) -> Self {", "        *err", "    }", "}"]
     if with_message:
         lines += ["", "impl CoreError {", "    pub fn message(&self) -> String {"]
         lines.append("        match self {")
@@ -116,8 +117,7 @@ def inline_runtime(helpers: Iterable[str], body: str) -> tuple[list[str], tuple[
     names = {i.name for i in items}
     with_message = ".message()" in body
     pending = set(helpers) & names
-    if "SetTable" in body:
-        pending.add("SetTable")
+    pending |= {name for name in ("SetTable", "PyDictMap") if name in body}
     if with_message and "CoreError::Key(" in body:
         pending.add("py_str_repr")
     needed: set[str] = set()

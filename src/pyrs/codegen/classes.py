@@ -240,7 +240,7 @@ class _ClassesMixin:
                 args.append(refs.get(p.mode, "") + ident)
         return (
             f"        pub fn {_rust_ident(m.name)}({', '.join(params)}) "
-            f"-> Result<{m.return_ty.rust_type()}, CoreError> {{\n"
+            f"-> Result<{m.return_ty.rust_type()}, Box<CoreError>> {{\n"
             f"            {_function_ident(fn.name)}({', '.join(args)})\n"
             "        }"
         )
@@ -425,7 +425,7 @@ class _ClassesMixin:
                     if fld.default_factory == "list":
                         def_code = "Vec::new()"
                     elif fld.default_factory == "dict":
-                        def_code = "indexmap::IndexMap::new()"
+                        def_code = "PyDictMap::default()"
                     elif fld.default_factory == "set":
                         def_code = "core_impl::SetTable::new()"
                     else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pyrs.codegen.helpers import (
+    _deep_ident,
     _function_ident,
     _rust_ident,
     _strip_outer_parens,
@@ -240,8 +241,10 @@ class _BuiltinsMixin:
 
     def _emit_gen_reduce(self, expr: GenReduceExpr, *, checked: bool) -> str:
         target = _rust_ident(expr.target)
-        src = self._emit_comp_iter_source(expr.iterable, checked=checked)
-        with self._shadowing(expr.target):
+        borrow = self._only_reads(expr.target, expr.target_ty, expr.iterable, (expr.elt, expr.cond))
+        char = self._binds_char(expr.target, expr.iterable)
+        src = self._emit_comp_iter_source(expr.iterable, checked=checked, borrow=borrow or char)
+        with self._shadowing(expr.target, borrowed=borrow, char=char):
             elt_code = self._emit_expr(expr.elt, checked=checked)
             cc = (
                 _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
@@ -386,14 +389,21 @@ class _BuiltinsMixin:
                     if self._given is not None and self._given[0] is a:
                         taken = self._taken_field(a, self._given[1], checked=checked)
                     arg_strs.append(taken or self._emit_expr(a, checked=checked))
+            fname = _function_ident(expr.func_name)
+            if (
+                self._has_stack
+                and callee is not None
+                and expr.func_name in self._recursive_fns
+                and not callee.cached
+            ):
+                fname = _deep_ident(expr.func_name)
+                arg_strs.append(self._stack_ref())
             args_code = ", ".join(arg_strs)
             if after:
                 tmp = self._next_tmp("result")
-                setup += (
-                    f"{take}let {tmp} = {_function_ident(expr.func_name)}({args_code}); {after}"
-                )
+                setup += f"{take}let {tmp} = {fname}({args_code}); {after}"
                 return self._block(setup, self._prop(tmp))
-            return self._block(setup, self._prop(f"{_function_ident(expr.func_name)}({args_code})"))
+            return self._block(setup, self._prop(f"{fname}({args_code})"))
 
         name = expr.func_name
         if name in ("__position", "__find"):
@@ -494,6 +504,10 @@ class _BuiltinsMixin:
                 recv = f"({self._emit_ref_expr(arg, checked=checked)})"
             if isinstance(arg.ty, ArrayType):
                 return f"({recv}.shape()[0] as i64)"
+            if isinstance(arg, VarExpr) and arg.name in self._texts:
+                return f"{self._texts[arg.name]}.size()"
+            if isinstance(arg, VarExpr) and arg.name in self._chars:
+                return "1_i64"
             if arg.ty == Type.STR:
                 return f"({recv}.chars().count() as i64)"
             return f"({recv}.len() as i64)"
@@ -560,14 +574,17 @@ class _BuiltinsMixin:
             return self._prop(f"{self._use_helper('py_collect')}({src})")
         if name == "dict":
             if not expr.args:
-                return "indexmap::IndexMap::new()"
+                return "PyDictMap::default()"
             arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
             if isinstance(expr.args[0].ty, ListType):
-                return f"({arg_ref}).iter().cloned().collect::<indexmap::IndexMap<_, _>>()"
+                return f"({arg_ref}).iter().cloned().collect::<PyDictMap<_, _>>()"
             return f"(*({arg_ref})).clone()"
         if name == "ord":
+            char = self._char_of(expr.args[0], checked=checked)
+            if char is not None:
+                return f"i64::from(u32::from({char}))"
             helper = self._use_helper("py_ord")
-            s_ref = self._emit_ref_expr(expr.args[0], checked=checked)
+            s_ref = self._emit_str_arg(expr.args[0], checked=checked)
             return self._prop(f"{helper}({s_ref})")
         if name == "chr":
             helper = self._use_helper("py_chr")

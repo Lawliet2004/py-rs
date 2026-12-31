@@ -37,6 +37,13 @@ pub enum CoreError {
     Custom(u32, String),
 }
 
+/// Functions return boxed errors, so that a result fits in registers.
+impl From<Box<CoreError>> for CoreError {
+    fn from(err: Box<CoreError>) -> Self {
+        *err
+    }
+}
+
 impl CoreError {
     /// Text of the error as `str(exc)` would show it in Python.
     pub fn message(&self) -> String {
@@ -105,12 +112,12 @@ fn python_minor() -> u8 {
 
 /// CPython 3.14 has the same message for every kind of division.
 #[cold]
-fn division_by_zero(before_3_14: &str) -> CoreError {
+fn division_by_zero(before_3_14: &str) -> Box<CoreError> {
     let text = match python_minor() {
         ..14 => before_3_14,
         _ => "division by zero",
     };
-    CoreError::ZeroDivision(text.to_string())
+    Box::new(CoreError::ZeroDivision(text.to_string()))
 }
 
 /// `expected` is how CPython 3.14 describes the values that a math function accepts.
@@ -132,14 +139,14 @@ fn float_to_int_error(x: f64) -> CoreError {
 }
 
 #[inline]
-pub fn py_floor_div_i64(a: i64, b: i64) -> Result<i64, CoreError> {
+pub fn py_floor_div_i64(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
     if b == 0 {
         return Err(division_by_zero("integer division or modulo by zero"));
     }
     if a == i64::MIN && b == -1 {
-        return Err(CoreError::Limit(
+        return Err(Box::new(CoreError::Limit(
             "integer overflow in floor division".to_string(),
-        ));
+        )));
     }
     let q = a / b;
     let r = a % b;
@@ -151,7 +158,7 @@ pub fn py_floor_div_i64(a: i64, b: i64) -> Result<i64, CoreError> {
 }
 
 #[inline]
-pub fn py_mod_i64(a: i64, b: i64) -> Result<i64, CoreError> {
+pub fn py_mod_i64(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
     if b == 0 {
         return Err(division_by_zero("integer modulo by zero"));
     }
@@ -167,9 +174,11 @@ pub fn py_mod_i64(a: i64, b: i64) -> Result<i64, CoreError> {
 }
 
 #[inline]
-pub fn py_rshift_i64(a: i64, b: i64) -> Result<i64, CoreError> {
+pub fn py_rshift_i64(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
     if b < 0 {
-        return Err(CoreError::Value("negative shift count".to_string()));
+        return Err(Box::new(CoreError::Value(
+            "negative shift count".to_string(),
+        )));
     }
     if b >= 64 {
         return Ok(if a < 0 { -1 } else { 0 });
@@ -178,71 +187,125 @@ pub fn py_rshift_i64(a: i64, b: i64) -> Result<i64, CoreError> {
 }
 
 #[inline]
-pub fn py_abs_i64(a: i64) -> Result<i64, CoreError> {
+pub fn py_abs_i64(a: i64) -> Result<i64, Box<CoreError>> {
     a.checked_abs()
-        .ok_or_else(|| CoreError::Limit("integer overflow in abs()".to_string()))
+        .ok_or_else(|| Box::new(CoreError::Limit("integer overflow in abs()".to_string())))
+}
+
+#[cold]
+#[inline(never)]
+fn py_too_large(operation: &str) -> Box<CoreError> {
+    Box::new(CoreError::Limit(format!("integer overflow in {operation}")))
+}
+
+#[cold]
+#[inline(never)]
+fn py_bad_index(what: &str) -> Box<CoreError> {
+    Box::new(CoreError::Index(format!("{what} index out of range")))
 }
 
 #[inline]
-pub fn py_checked_add(a: i64, b: i64) -> Result<i64, CoreError> {
-    a.checked_add(b)
-        .ok_or_else(|| CoreError::Limit("integer overflow in addition".to_string()))
+pub fn py_checked_add(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
+    match a.checked_add(b) {
+        Some(v) => Ok(v),
+        None => Err(py_too_large("addition")),
+    }
 }
 
 #[inline]
-pub fn py_checked_sub(a: i64, b: i64) -> Result<i64, CoreError> {
-    a.checked_sub(b)
-        .ok_or_else(|| CoreError::Limit("integer overflow in subtraction".to_string()))
+pub fn py_checked_sub(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
+    match a.checked_sub(b) {
+        Some(v) => Ok(v),
+        None => Err(py_too_large("subtraction")),
+    }
 }
 
 #[inline]
-pub fn py_checked_mul(a: i64, b: i64) -> Result<i64, CoreError> {
-    a.checked_mul(b)
-        .ok_or_else(|| CoreError::Limit("integer overflow in multiplication".to_string()))
+pub fn py_checked_mul(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
+    match a.checked_mul(b) {
+        Some(v) => Ok(v),
+        None => Err(py_too_large("multiplication")),
+    }
 }
 
 #[inline]
-pub fn py_checked_neg(a: i64) -> Result<i64, CoreError> {
+pub fn py_checked_neg(a: i64) -> Result<i64, Box<CoreError>> {
     a.checked_neg()
-        .ok_or_else(|| CoreError::Limit("integer overflow in negation".to_string()))
+        .ok_or_else(|| Box::new(CoreError::Limit("integer overflow in negation".to_string())))
 }
 
 #[inline]
-pub fn py_list_get<T: Clone>(xs: &[T], idx: i64) -> Result<T, CoreError> {
+pub fn py_list_get<T: Clone>(xs: &[T], idx: i64) -> Result<T, Box<CoreError>> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
-    if norm < 0 || norm >= len {
-        return Err(CoreError::Index("list index out of range".to_string()));
+    match xs.get(norm as usize) {
+        Some(x) => Ok(x.clone()),
+        None => Err(py_bad_index("list")),
     }
-    Ok(xs[norm as usize].clone())
 }
 
 #[inline]
-pub fn py_list_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, CoreError> {
+pub fn py_list_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, Box<CoreError>> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
-    if norm < 0 || norm >= len {
-        return Err(CoreError::Index("list index out of range".to_string()));
+    match xs.get(norm as usize) {
+        Some(x) => Ok(x),
+        None => Err(py_bad_index("list")),
     }
-    Ok(&xs[norm as usize])
+}
+
+/// The first `to + far` elements of a list, if there are that many. A loop that ends there needs
+/// no more checks.
+#[inline]
+pub fn py_row<T>(xs: Option<&Vec<T>>, to: i64, far: i64) -> Option<&[T]> {
+    xs?.get(..usize::try_from(to.checked_add(far)?).ok()?)
 }
 
 #[inline]
-pub fn py_tuple_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, CoreError> {
-    py_list_get_ref(xs, idx).map_err(|_| CoreError::Index("tuple index out of range".to_string()))
+pub fn py_row_mut<T>(xs: Option<&mut Vec<T>>, to: i64, far: i64) -> Option<&mut [T]> {
+    xs?.get_mut(..usize::try_from(to.checked_add(far)?).ok()?)
 }
 
 #[inline]
-pub fn py_tuple_get<T: Clone>(xs: &[T], idx: i64) -> Result<T, CoreError> {
+pub fn py_row_at<T>(rows: Option<&Vec<T>>, idx: i64) -> Option<&T> {
+    let rows = rows?;
+    rows.get(if idx < 0 {
+        idx + rows.len() as i64
+    } else {
+        idx
+    } as usize)
+}
+
+#[inline]
+pub fn py_row_at_mut<T>(rows: Option<&mut Vec<T>>, idx: i64) -> Option<&mut T> {
+    let rows = rows?;
+    let at = if idx < 0 {
+        idx + rows.len() as i64
+    } else {
+        idx
+    };
+    rows.get_mut(at as usize)
+}
+
+#[inline]
+pub fn py_tuple_get_ref<T>(xs: &[T], idx: i64) -> Result<&T, Box<CoreError>> {
+    py_list_get_ref(xs, idx)
+        .map_err(|_| Box::new(CoreError::Index("tuple index out of range".to_string())))
+}
+
+#[inline]
+pub fn py_tuple_get<T: Clone>(xs: &[T], idx: i64) -> Result<T, Box<CoreError>> {
     py_tuple_get_ref(xs, idx).cloned()
 }
 
 #[inline]
-pub fn py_list_get_mut<T>(xs: &mut [T], idx: i64) -> Result<&mut T, CoreError> {
+pub fn py_list_get_mut<T>(xs: &mut [T], idx: i64) -> Result<&mut T, Box<CoreError>> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
     if norm < 0 || norm >= len {
-        return Err(CoreError::Index("list index out of range".to_string()));
+        return Err(Box::new(CoreError::Index(
+            "list index out of range".to_string(),
+        )));
     }
     Ok(&mut xs[norm as usize])
 }
@@ -263,50 +326,53 @@ fn moved_entry() -> CoreError {
 }
 
 /// The value at a position of a dict.
+/// A dict: keeps the order of insertion. The hash has a random seed for each process, like the
+/// hash of `str` in CPython, but is several times faster than the default one of Rust.
+pub type PyDictMap<K, V> = indexmap::IndexMap<K, V, foldhash::fast::RandomState>;
+
 #[inline]
-pub fn py_dict_at<K, V>(d: &indexmap::IndexMap<K, V>, at: i64) -> Result<&V, CoreError> {
+pub fn py_dict_at<K, V>(d: &PyDictMap<K, V>, at: i64) -> Result<&V, CoreError> {
     d.get_index(at as usize)
         .map(|e| e.1)
         .ok_or_else(moved_entry)
 }
 
 #[inline]
-pub fn py_dict_at_mut<K, V>(
-    d: &mut indexmap::IndexMap<K, V>,
-    at: i64,
-) -> Result<&mut V, CoreError> {
+pub fn py_dict_at_mut<K, V>(d: &mut PyDictMap<K, V>, at: i64) -> Result<&mut V, CoreError> {
     d.get_index_mut(at as usize)
         .map(|e| e.1)
         .ok_or_else(moved_entry)
 }
 
 #[inline]
-pub fn py_dict_key_at<K, V>(d: &indexmap::IndexMap<K, V>, at: i64) -> Result<&K, CoreError> {
+pub fn py_dict_key_at<K, V>(d: &PyDictMap<K, V>, at: i64) -> Result<&K, CoreError> {
     d.get_index(at as usize)
         .map(|e| e.0)
         .ok_or_else(moved_entry)
 }
 
 #[inline]
-pub fn py_list_set<T>(xs: &mut [T], idx: i64, val: T) -> Result<(), CoreError> {
+pub fn py_list_set<T>(xs: &mut [T], idx: i64, val: T) -> Result<(), Box<CoreError>> {
     let len = xs.len() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
-    if norm < 0 || norm >= len {
-        return Err(CoreError::Index(
-            "list assignment index out of range".to_string(),
-        ));
+    match xs.get_mut(norm as usize) {
+        Some(x) => {
+            *x = val;
+            Ok(())
+        }
+        None => Err(py_bad_index("list assignment")),
     }
-    xs[norm as usize] = val;
-    Ok(())
 }
 
 #[inline]
-pub fn py_list_swap<T>(xs: &mut [T], i: i64, j: i64) -> Result<(), CoreError> {
+pub fn py_list_swap<T>(xs: &mut [T], i: i64, j: i64) -> Result<(), Box<CoreError>> {
     let len = xs.len() as i64;
     let a = if i < 0 { i + len } else { i };
     let b = if j < 0 { j + len } else { j };
     if a < 0 || a >= len || b < 0 || b >= len {
-        return Err(CoreError::Index("list index out of range".to_string()));
+        return Err(Box::new(CoreError::Index(
+            "list index out of range".to_string(),
+        )));
     }
     xs.swap(a as usize, b as usize);
     Ok(())
@@ -455,7 +521,7 @@ pub fn py_round_i64(x: f64) -> Result<i64, CoreError> {
 #[inline]
 pub fn py_divmod_i64(a: i64, b: i64) -> Result<(i64, i64), CoreError> {
     if b == 0 {
-        return Err(division_by_zero("integer division or modulo by zero"));
+        return Err(*division_by_zero("integer division or modulo by zero"));
     }
     if a == i64::MIN && b == -1 {
         return Err(CoreError::Limit("integer overflow in divmod".to_string()));
@@ -567,6 +633,160 @@ pub fn py_str_slice(s: &str, start: Option<i64>, stop: Option<i64>) -> String {
     } else {
         s.chars().skip(lo).take(hi - lo).collect()
     }
+}
+
+/// Where the characters of a text start, found once and then used by a whole loop over the text.
+///
+/// It does not hold the text: every call must get the same one.
+pub struct PyText {
+    len: usize,
+    /// The start of every eighth character, if not every character is one byte.
+    starts: Option<Vec<usize>>,
+}
+
+impl PyText {
+    const STEP: usize = 8;
+
+    #[inline]
+    pub fn new(s: &str) -> Self {
+        if s.is_ascii() {
+            return Self {
+                len: s.len(),
+                starts: None,
+            };
+        }
+        Self::measure(s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure(s: &str) -> Self {
+        let mut len = 0_usize;
+        let mut starts = Vec::with_capacity(s.len() / Self::STEP + 1);
+        for (at, _) in s.char_indices() {
+            if len.is_multiple_of(Self::STEP) {
+                starts.push(at);
+            }
+            len += 1;
+        }
+        Self {
+            len,
+            starts: Some(starts),
+        }
+    }
+
+    /// The byte where character `at` starts, or the end of the text.
+    #[inline]
+    fn byte_at(s: &str, starts: &[usize], at: usize) -> usize {
+        let Some(&known) = starts.get(at / Self::STEP) else {
+            return s.len();
+        };
+        let near = &s[known..];
+        near.char_indices()
+            .nth(at % Self::STEP)
+            .map_or(s.len(), |(i, _)| known + i)
+    }
+
+    #[inline]
+    pub fn size(&self) -> i64 {
+        self.len as i64
+    }
+
+    /// The character at a position.
+    #[inline]
+    pub fn at(&self, s: &str, idx: i64) -> Result<char, Box<CoreError>> {
+        let norm = if idx < 0 { idx + self.len as i64 } else { idx } as usize;
+        let found = match &self.starts {
+            None => s.as_bytes().get(norm).map(|&byte| byte as char),
+            Some(starts) if norm < self.len => s[Self::byte_at(s, starts, norm)..].chars().next(),
+            Some(_) => None,
+        };
+        match found {
+            Some(c) => Ok(c),
+            None => Err(py_bad_index("string")),
+        }
+    }
+
+    /// The first `to + far` characters as bytes, if there are that many and all are ASCII.
+    #[inline]
+    pub fn row<'s>(&self, s: &'s str, to: i64, far: i64) -> Option<&'s [u8]> {
+        if self.starts.is_some() {
+            return None;
+        }
+        s.as_bytes()
+            .get(..usize::try_from(to.checked_add(far)?).ok()?)
+    }
+
+    #[inline]
+    pub fn slice<'s>(&self, s: &'s str, start: Option<i64>, stop: Option<i64>) -> &'s str {
+        let len = self.len as i64;
+        let clamp = |v: i64| (if v < 0 { v + len } else { v }).clamp(0, len) as usize;
+        let lo = start.map_or(0, clamp);
+        let hi = stop.map_or(self.len, clamp);
+        if lo >= hi {
+            return "";
+        }
+        match &self.starts {
+            None => &s[lo..hi],
+            Some(starts) => &s[Self::byte_at(s, starts, lo)..Self::byte_at(s, starts, hi)],
+        }
+    }
+}
+
+#[inline]
+pub fn py_char_isdigit(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
+    py_str_isdigit(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_isdecimal(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
+    py_str_isdecimal(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_isnumeric(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
+    py_str_isnumeric(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_isalpha(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    py_str_isalpha(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_isalnum(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric();
+    }
+    py_str_isalnum(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_islower(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_lowercase();
+    }
+    py_str_islower(c.encode_utf8(&mut [0; 4]))
+}
+
+#[inline]
+pub fn py_char_isupper(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_uppercase();
+    }
+    py_str_isupper(c.encode_utf8(&mut [0; 4]))
 }
 
 #[inline]
@@ -782,6 +1002,9 @@ pub fn py_list_repeat<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, CoreError> {
     let count = n as usize;
     let total = xs.len().saturating_mul(count);
     py_check_memory(total, size_of::<T>())?;
+    if let [x] = xs {
+        return Ok(vec![x.clone(); count]);
+    }
     let mut out = Vec::with_capacity(total);
     for _ in 0..count {
         out.extend_from_slice(xs);
@@ -1109,9 +1332,11 @@ pub fn py_pow_i64(base: i64, exp: i64) -> Result<i64, CoreError> {
 }
 
 #[inline]
-pub fn py_lshift_i64(a: i64, b: i64) -> Result<i64, CoreError> {
+pub fn py_lshift_i64(a: i64, b: i64) -> Result<i64, Box<CoreError>> {
     if b < 0 {
-        return Err(CoreError::Value("negative shift count".to_string()));
+        return Err(Box::new(CoreError::Value(
+            "negative shift count".to_string(),
+        )));
     }
     if a == 0 {
         return Ok(0);
@@ -1123,17 +1348,19 @@ pub fn py_lshift_i64(a: i64, b: i64) -> Result<i64, CoreError> {
             return Ok(shifted);
         }
     }
-    Err(CoreError::Limit(
+    Err(Box::new(CoreError::Limit(
         "integer overflow in left shift".to_string(),
-    ))
+    )))
 }
 
 /// Correctly rounded `int / int`, matching CPython for operands beyond 2**53.
 #[inline]
-pub fn py_div_i64(a: i64, b: i64) -> Result<f64, CoreError> {
+pub fn py_div_i64(a: i64, b: i64) -> Result<f64, Box<CoreError>> {
     const EXACT: u64 = 1 << 53;
     if b == 0 {
-        return Err(CoreError::ZeroDivision("division by zero".to_string()));
+        return Err(Box::new(CoreError::ZeroDivision(
+            "division by zero".to_string(),
+        )));
     }
     if a.unsigned_abs() <= EXACT && b.unsigned_abs() <= EXACT {
         return Ok(a as f64 / b as f64);
@@ -1254,7 +1481,7 @@ pub fn py_comb(n: i64, k: i64) -> Result<i64, CoreError> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub fn py_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
+pub fn py_div_f64(a: f64, b: f64) -> Result<f64, Box<CoreError>> {
     if b == 0.0 {
         return Err(division_by_zero("float division by zero"));
     }
@@ -1265,7 +1492,7 @@ pub fn py_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
 #[inline]
 pub fn py_divmod_f64(a: f64, b: f64) -> Result<(f64, f64), CoreError> {
     if b == 0.0 {
-        return Err(division_by_zero("float divmod()"));
+        return Err(*division_by_zero("float divmod()"));
     }
     let mut rem = a % b;
     let mut div = (a - rem) / b;
@@ -1287,7 +1514,7 @@ pub fn py_divmod_f64(a: f64, b: f64) -> Result<(f64, f64), CoreError> {
 }
 
 #[inline]
-pub fn py_floor_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
+pub fn py_floor_div_f64(a: f64, b: f64) -> Result<f64, Box<CoreError>> {
     if b == 0.0 {
         return Err(division_by_zero("float floor division by zero"));
     }
@@ -1295,7 +1522,7 @@ pub fn py_floor_div_f64(a: f64, b: f64) -> Result<f64, CoreError> {
 }
 
 #[inline]
-pub fn py_mod_f64(a: f64, b: f64) -> Result<f64, CoreError> {
+pub fn py_mod_f64(a: f64, b: f64) -> Result<f64, Box<CoreError>> {
     if b == 0.0 {
         return Err(division_by_zero(if python_minor() < 13 {
             "float modulo"
@@ -1777,7 +2004,7 @@ fn deque_index(len: usize, index: i64) -> Result<usize, CoreError> {
 pub fn py_deque_get<T: Clone>(
     q: &std::collections::VecDeque<T>,
     index: i64,
-) -> Result<T, CoreError> {
+) -> Result<T, Box<CoreError>> {
     Ok(q[deque_index(q.len(), index)?].clone())
 }
 
@@ -1814,7 +2041,7 @@ pub fn py_deque_rotate<T>(q: &mut std::collections::VecDeque<T>, steps: i64) {
     }
 }
 
-impl<K: PyRepr, V: PyRepr> PyRepr for indexmap::IndexMap<K, V> {
+impl<K: PyRepr, V: PyRepr> PyRepr for PyDictMap<K, V> {
     fn py_repr(&self) -> String {
         let items: Vec<String> = self
             .iter()
@@ -5166,9 +5393,9 @@ pub fn py_set_pop<T>(s: &mut SetTable<T>) -> Result<T, CoreError> {
 
 #[inline]
 pub fn py_dict_merge<K: Eq + std::hash::Hash + Clone, V: Clone>(
-    a: &indexmap::IndexMap<K, V>,
-    b: &indexmap::IndexMap<K, V>,
-) -> indexmap::IndexMap<K, V> {
+    a: &PyDictMap<K, V>,
+    b: &PyDictMap<K, V>,
+) -> PyDictMap<K, V> {
     let mut out = a.clone();
     for (k, v) in b {
         out.insert(k.clone(), v.clone());
@@ -5265,24 +5492,48 @@ thread_local! {
     static PYRS_STACK: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Raise `RecursionError` before native recursion can overflow the C stack and kill the process.
-/// `true` now and then, when it is time to look for signals.
+/// Stops recursion before it can overflow the C stack and kill the process. Functions that call
+/// themselves hand it on, because finding the thread's own data again takes longer than a call.
+pub struct PyStack {
+    lowest: usize,
+    calls: std::cell::Cell<u32>,
+}
+
+impl PyStack {
+    pub fn here() -> Self {
+        let marker = 0_u8;
+        let (mut lowest, calls) = PYRS_STACK.get();
+        if lowest == 0 {
+            lowest = py_stack_end(std::ptr::from_ref(&marker) as usize);
+        }
+        PYRS_STACK.set((lowest, calls.wrapping_add(1)));
+        Self {
+            lowest,
+            calls: std::cell::Cell::new(calls),
+        }
+    }
+
+    /// Raise `RecursionError` if the stack is used up; `true` now and then, when it is time to
+    /// look for signals.
+    #[inline(always)]
+    pub fn check(&self) -> Result<bool, Box<CoreError>> {
+        let marker = 0_u8;
+        let here = std::ptr::from_ref(std::hint::black_box(&marker)) as usize;
+        if here < self.lowest {
+            return Err(py_too_deep());
+        }
+        let calls = self.calls.get().wrapping_add(1);
+        self.calls.set(calls);
+        Ok(calls.is_multiple_of(1 << 14))
+    }
+}
+
+#[cold]
 #[inline(never)]
-pub fn py_check_recursion() -> Result<bool, CoreError> {
-    let marker = 0_u8;
-    let here = std::ptr::from_ref(&marker) as usize;
-    let (lowest, calls) = PYRS_STACK.get();
-    if lowest == 0 {
-        PYRS_STACK.set((py_stack_end(here), calls));
-        return py_check_recursion();
-    }
-    if here < lowest {
-        return Err(CoreError::Recursion(
-            "maximum recursion depth exceeded".to_string(),
-        ));
-    }
-    PYRS_STACK.set((lowest, calls.wrapping_add(1)));
-    Ok(calls % (1 << 14) == 1)
+fn py_too_deep() -> Box<CoreError> {
+    Box::new(CoreError::Recursion(
+        "maximum recursion depth exceeded".to_string(),
+    ))
 }
 
 /// Threads can have much smaller stacks than the main one, and only the system knows how large

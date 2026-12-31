@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import signal
 import subprocess
 import sys
 import textwrap
@@ -53,6 +54,47 @@ class Walker:
     def go(self, n: int) -> int:
         self.steps += 1
         return 0 if n == 0 else 1 + self.go(n - 1)
+
+
+def shifted(xs: list[int]) -> tuple[list[int], str]:
+    ys = [0] * len(xs)
+    try:
+        for i in range(len(xs)):
+            ys[i] = xs[i] * 4611686018427387904
+    except OverflowError:
+        return ys, "overflow"
+    return ys, ""
+
+
+def below(n: int) -> int:
+    if n > 5:
+        return 0
+    return n - 1
+
+
+def above(n: int, m: int) -> int:
+    if n < 2 or m <= 2:
+        return 0
+    return (n - 2) + (m - 3)
+
+
+def set_later(n: int) -> int:
+    if n < 2:
+        return 0
+    n = n * -1
+    return n - 9223372036854775807
+
+
+def down(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + down(n - 1)
+
+
+def lists(a: int, b: int) -> tuple[int, int]:
+    xs = [i * 2 for i in range(a, b)]
+    ys = [[j for j in range(i)] for i in range(a, b)]
+    return sum(xs) + len(xs), sum([len(y) for y in ys])
 
 
 def walk(n: int) -> int:
@@ -180,6 +222,8 @@ def _interrupted(call: Any, *args: int) -> float:
         sent.append(time.perf_counter())
         _thread.interrupt_main()
 
+    # Shells start background jobs with Ctrl-C ignored.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
     timer = threading.Timer(0.3, send)
     timer.start()
     try:
@@ -187,6 +231,7 @@ def _interrupted(call: Any, *args: int) -> float:
             call(*args)
     finally:
         timer.join()
+        signal.signal(signal.SIGINT, before)
     return time.perf_counter() - sent[0]
 
 
@@ -215,6 +260,36 @@ def test_work_in_other_threads_goes_on(native: ModuleType) -> None:
     thread.start()
     thread.join()
     assert results == [10**8]
+
+
+def test_arguments_that_a_guard_rules_out(native: ModuleType) -> None:
+    low, high = -(2**63), 2**63 - 1
+    assert (native.below(6), native.below(low + 1)) == (0, low)
+    with pytest.raises(OverflowError):
+        native.below(low)
+    assert native.above(2, 3) == 0
+    assert native.above(high, 2) == native.above(low, high) == 0
+    with pytest.raises(OverflowError):
+        native.above(high, high)
+    assert native.set_later(1) == 0
+    with pytest.raises(OverflowError):
+        native.set_later(2)
+    assert native.down(500) == 500
+    for n in (-1, 10**9):
+        with pytest.raises(RecursionError):
+            native.down(n)
+
+
+@pytest.mark.parametrize("a, b", [(0, 0), (3, 1), (-3, 4), (0, 4096), (1, 4099), (-5000, 300)])
+def test_lists_over_ranges(native: ModuleType, a: int, b: int) -> None:
+    expected = sum(i * 2 for i in range(a, b)) + len(range(a, b))
+    assert native.lists(a, b) == (expected, sum(max(i, 0) for i in range(a, b)))
+
+
+def test_overflow_keeps_what_the_loop_did_before(native: ModuleType) -> None:
+    big = 4611686018427387904
+    assert native.shifted([1, 0, -1]) == ([big, 0, -big], "")
+    assert native.shifted([1, -2, 2, 1]) == ([big, -2 * big, 0, 0], "overflow")
 
 
 # --- loops that need no look at signals do not pay for one ---
@@ -255,6 +330,28 @@ def test_long_loops_look_for_signals(body: str) -> None:
     source = f"def _f(xs: list[float], n: int) -> float:\n    t = 0.0\n    {body}\n    return t\n"
     source += "def g(n: int) -> float:\n    return _f([1.0], n)\n"
     assert "py_is_due(&mut" in _core(source)
+
+
+@pytest.mark.parametrize(
+    "body, once",
+    [
+        ("for i in range(n):\n        xs[i] += 1.0", True),
+        ("for i in range(n):\n        rows[k][i] += xs[i] * 2.0", True),
+        ("for i in range(1, n, k):\n        xs[i] = xs[i - 1]", True),
+        ("for i in range(n):\n        rows[i][i] = 1.0", False),
+        ("for i in range(n):\n        rows[k][i] = rows[0][i]", False),
+        ("for i in range(n):\n        xs[i] = xs[0]", False),
+        ("for i in range(n):\n        xs[i] = 1.0\n        xs.append(2.0)", False),
+        ("for i in range(n):\n        rows[k][i] = 1.0\n        k += 1", False),
+        ("for i in range(n):\n        i += 1\n        xs[i] = 1.0", False),
+    ],
+)
+def test_bounds_are_checked_once(body: str, once: bool) -> None:
+    source = (
+        f"def _f(xs: list[float], rows: list[list[float]], k: int, n: int) -> None:\n    {body}\n"
+    )
+    source += "def g(n: int) -> None:\n    _f([1.0], [[1.0]], 0, n)\n"
+    assert ("= (py_row" in _core(source)) is once
 
 
 # --- NumPy arrays and threads ---

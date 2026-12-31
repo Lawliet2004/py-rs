@@ -1,6 +1,6 @@
 [package]
 name = "pyrs_rt"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -9,5 +9,6 @@ name = "pyrs_rt"
 path = "src/lib.rs"
 
 [dependencies]
+foldhash = "0.2"
 indexmap = "2"
 stacker = "0.1"

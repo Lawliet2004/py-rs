@@ -35,7 +35,7 @@ def test_algebraic_type_properties():
     assert not tup_str.is_hashable
 
     d = DictType(Type.STR, ListType(Type.FLOAT))
-    assert d.rust_type() == "indexmap::IndexMap<String, Vec<f64>>"
+    assert d.rust_type() == "PyDictMap<String, Vec<f64>>"
     assert str(d) == "dict[str, list[float]]"
     assert not d.is_copy
     assert not d.is_hashable

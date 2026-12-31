@@ -9,6 +9,7 @@ from typing import TypeGuard
 from pyrs.codegen.helpers import (
     _const_ident,
     _mut,
+    _rust_char,
     _rust_float_literal,
     _rust_ident,
     _rust_str,
@@ -72,6 +73,7 @@ from pyrs.ir import (
     UnwrapOptExpr,
     VarExpr,
     VarTupleType,
+    walk,
 )
 
 _MIRRORED_CMP = {
@@ -281,6 +283,8 @@ class _ExprsMixin:
 
         if isinstance(expr, VarExpr):
             ident = _rust_ident(expr.name)
+            if expr.name in self._chars:
+                return f"{ident}.to_string()"
             if expr.name in self._cursors:
                 return f"(*{ident}).clone()"
             if expr.name in self._clones and not expr.ty.is_copy:
@@ -316,7 +320,7 @@ class _ExprsMixin:
 
         if isinstance(expr, DictLitExpr):
             if not expr.keys:
-                return "indexmap::IndexMap::new()"
+                return "PyDictMap::default()"
             tmp = self._next_tmp("dict")
             insert_parts = [
                 f"{tmp}.insert({self._emit_expr(k, checked=checked)}, "
@@ -324,10 +328,13 @@ class _ExprsMixin:
                 for k, v in zip(expr.keys, expr.values, strict=True)
             ]
             inserts = "; ".join(insert_parts)
-            return f"{{ let mut {tmp} = indexmap::IndexMap::new(); {inserts}; {tmp} }}"
+            return f"{{ let mut {tmp} = PyDictMap::default(); {inserts}; {tmp} }}"
 
         if isinstance(expr, IndexExpr):
             if isinstance(expr.value.ty, ListType):
+                element = self._row_element(expr.value, expr.index)
+                if element is not None:
+                    return element
                 is_deque = isinstance(expr.value.ty, DequeType)
                 helper = "py_deque_get" if is_deque else "py_list_get"
                 if isinstance(expr.value.ty, VarTupleType):
@@ -354,6 +361,9 @@ class _ExprsMixin:
                 suffix = "" if expr.ty.is_copy else ".clone()"
                 return f"({ref_val}).{expr.index.value}{suffix}"
             if expr.value.ty == Type.STR:
+                char = self._char_of(expr, checked=checked)
+                if char is not None:
+                    return f"{char}.to_string()"
                 helper = self._use_helper("py_str_get")
                 ref_val = self._emit_ref_expr(expr.value, checked=checked)
                 idx = self._emit_expr(expr.index, checked=checked)
@@ -377,6 +387,9 @@ class _ExprsMixin:
                 return raw
 
         if isinstance(expr, SliceExpr):
+            view = self._text_view(expr, checked=checked)
+            if view is not None:
+                return f"({view}).to_string()"
             start_code = (
                 f"Some({self._emit_expr(expr.start, checked=checked)})"
                 if expr.start is not None
@@ -467,12 +480,24 @@ class _ExprsMixin:
 
     def _emit_dict_lookup(self, lookup: str, key: Expr, *, checked: bool) -> str:
         """Run `lookup` (an `Option` expression using `__PYRS_KEY__`) or raise KeyError(key)."""
-        if isinstance(key, VarExpr):
+        if isinstance(key, VarExpr) and not self._is_char(key):
             ref = self._emit_ref_expr(key, checked=checked)
             err = self._key_error(key, checked=checked)
             return self._prop(f"{lookup.replace('__PYRS_KEY__', ref)}.ok_or_else(|| {err})")
         # Evaluate a computed key exactly once.
         tmp = self._next_tmp("key")
+        view = pre = None
+        if isinstance(key, ConstExpr):
+            view = _rust_str(key.value) if isinstance(key.value, str) else None
+        elif self._is_char(key):
+            pre = f"let mut {tmp}_buf = [0_u8; 4]; "
+            view = f"&*{self._char_of(key, checked=checked)}.encode_utf8(&mut {tmp}_buf)"
+        else:
+            view = self._text_view(key, checked=checked)
+        if view is not None:
+            err = f"CoreError::Key({tmp}.to_string())"
+            found = f"{lookup.replace('__PYRS_KEY__', tmp)}.ok_or_else(|| {err})"
+            return f"{{ {pre or ''}let {tmp} = {view}; {self._prop(found)} }}"
         val = self._emit_expr(key, checked=checked)
         with self._shadowing(tmp):
             err = self._key_error(VarExpr(tmp, key.ty), checked=checked)
@@ -509,8 +534,11 @@ class _ExprsMixin:
                 template.append(part.replace("{", "{{").replace("}", "}}"))
                 continue
             template.append("{}")
+            if part.spec is None and not part.is_repr:
+                args.append(self._shown(part.expr, checked=checked))
+                continue
             if part.spec is None:
-                args.append(self._emit_str_of(part.expr, checked=checked, is_repr=part.is_repr))
+                args.append(self._emit_str_of(part.expr, checked=checked, is_repr=True))
                 continue
             spec = self._emit_ref_expr(part.spec, checked=checked)
             if part.is_repr or part.expr.ty == Type.STR:
@@ -566,9 +594,20 @@ class _ExprsMixin:
             if op == BinOpKind.BIT_XOR:
                 return f"({l_ref}).symmetric_difference({r_ref})"
         if expr.ty == Type.STR and op == BinOpKind.ADD:
-            l_ref = self._emit_ref_expr(expr.left, checked=checked)
-            r_ref = self._emit_ref_expr(expr.right, checked=checked)
-            return f'format!("{{}}{{}}", {l_ref}, {r_ref})'
+            parts: list[Expr] = [expr.right]
+            left = expr.left
+            while isinstance(left, BinOpExpr) and left.ty == Type.STR and left.op == op:
+                parts.append(left.right)
+                left = left.left
+            pieces = [*reversed([*parts, left])]
+            template, shown = "", []
+            for piece in pieces:
+                if isinstance(piece, ConstExpr) and isinstance(piece.value, str):
+                    template += piece.value.replace("{", "{{").replace("}", "}}")
+                else:
+                    template += "{}"
+                    shown.append(self._shown(piece, checked=checked))
+            return f"format!({', '.join([_rust_str(template), *shown])})"
         if expr.ty == Type.STR and op == BinOpKind.MULT:
             helper = self._use_helper("py_str_repeat")
             if expr.left.ty == Type.STR:
@@ -602,6 +641,17 @@ class _ExprsMixin:
 
         l_code = self._emit_expr(expr.left, checked=checked)
         r_code = self._emit_expr(expr.right, checked=checked)
+        if (
+            op in (BinOpKind.FLOOR_DIV, BinOpKind.MOD)
+            and isinstance(expr.right, ConstExpr)
+            and type(by := expr.right.value) is int
+            and by > 0
+        ):
+            # With a positive divisor, nothing can fail and Euclidean division is the one of Python.
+            whole = op == BinOpKind.FLOOR_DIV
+            if by & (by - 1) == 0:
+                return f"({l_code} >> {by.bit_length() - 1})" if whole else f"({l_code} & {by - 1})"
+            return f"i64::{'div' if whole else 'rem'}_euclid({l_code}, {by})"
         if op == BinOpKind.FLOOR_DIV:
             return self._prop(f"{self._use_helper('py_floor_div_i64')}({l_code}, {r_code})")
         if op == BinOpKind.MOD:
@@ -613,7 +663,9 @@ class _ExprsMixin:
         if op == BinOpKind.RSHIFT:
             return self._prop(f"{self._use_helper('py_rshift_i64')}({l_code}, {r_code})")
 
-        if checked:
+        if checked and op in (BinOpKind.ADD, BinOpKind.SUB, BinOpKind.MULT):
+            if self._ranges is not None and self._ranges.fits(expr):
+                return f"({l_code} {op.value} {r_code})"
             if op == BinOpKind.ADD:
                 return self._prop(f"{self._use_helper('py_checked_add')}({l_code}, {r_code})")
             if op == BinOpKind.SUB:
@@ -677,10 +729,90 @@ class _ExprsMixin:
             return f"{cmp}.is_some_and(std::cmp::Ordering::{method})"
         return f"({left_code} {op.value} {right_code})"
 
+    def _is_char(self, expr: Expr) -> bool:
+        if isinstance(expr, ConstExpr):
+            return isinstance(expr.value, str) and len(expr.value) == 1
+        if isinstance(expr, VarExpr):
+            return expr.name in self._chars
+        return (
+            isinstance(expr, IndexExpr)
+            and isinstance(expr.value, VarExpr)
+            and expr.value.name in self._texts
+        )
+
+    def _char_of(self, expr: Expr, *, checked: bool) -> str | None:
+        """A text of one character as a Rust `char`, if it is known to be one."""
+        if isinstance(expr, ConstExpr):
+            one = isinstance(expr.value, str) and len(expr.value) == 1
+            return _rust_char(expr.value) if one else None
+        if isinstance(expr, VarExpr):
+            return _rust_ident(expr.name) if expr.name in self._chars else None
+        if (
+            isinstance(expr, IndexExpr)
+            and isinstance(expr.value, VarExpr)
+            and expr.value.name in self._texts
+        ):
+            byte = self._row_element(expr.value, expr.index)
+            if byte is not None:
+                # The text is ASCII. The mask tells rustc too.
+                return f"char::from({byte} & 0x7f)"
+            text = self._texts[expr.value.name]
+            ref = self._emit_ref_expr(expr.value, checked=checked)
+            idx = _strip_outer_parens(self._emit_expr(expr.index, checked=checked))
+            return self._prop(f"{text}.at({ref}, {idx})")
+        return None
+
+    def _text_view(self, expr: Expr, *, checked: bool, brief: bool = True) -> str | None:
+        """`&str` of a text that exists already or fits on the stack. In the second case it lives
+        only as long as the expression around it, which `brief` allows."""
+        if (
+            isinstance(expr, SliceExpr)
+            and expr.step is None
+            and isinstance(expr.value, VarExpr)
+            and expr.value.name in self._texts
+        ):
+            text = self._texts[expr.value.name]
+            ref = self._emit_ref_expr(expr.value, checked=checked)
+            start, stop = (
+                "None" if at is None else f"Some({self._emit_expr(at, checked=checked)})"
+                for at in (expr.start, expr.stop)
+            )
+            return f"{text}.slice({ref}, {start}, {stop})"
+        if brief and not isinstance(expr, ConstExpr):
+            char = self._char_of(expr, checked=checked)
+            if char is not None:
+                return f"(&*{char}.encode_utf8(&mut [0_u8; 4]))"
+        return None
+
+    def _shown(self, expr: Expr, *, checked: bool) -> str:
+        """`str(expr)` as something that `format!` can write, without a copy where possible."""
+        while (
+            isinstance(expr, CallExpr)
+            and expr.is_builtin
+            and expr.func_name == "str"
+            and len(expr.args) == 1
+            and expr.args[0].ty in (Type.INT, Type.STR)
+        ):
+            expr = expr.args[0]
+        if expr.ty == Type.INT:
+            return self._emit_expr(expr, checked=checked)
+        if expr.ty != Type.STR:
+            return self._emit_str_of(expr, checked=checked)
+        found = self._char_of(expr, checked=checked) or self._text_view(expr, checked=checked)
+        return found or self._emit_ref_expr(expr, checked=checked)
+
+    def _emit_str_arg(self, expr: Expr, *, checked: bool, brief: bool = True) -> str:
+        """Argument for a `&str` parameter, without a copy where that is possible."""
+        view = self._text_view(expr, checked=checked, brief=brief)
+        return view if view is not None else self._emit_ref_expr(expr, checked=checked)
+
     def _emit_str_view(self, expr: Expr, *, checked: bool) -> str:
         if isinstance(expr, ConstExpr):
             assert isinstance(expr.value, str)
             return _rust_str(expr.value)
+        view = self._text_view(expr, checked=checked)
+        if view is not None:
+            return view
         return f"({self._emit_ref_expr(expr, checked=checked)}).as_str()"
 
     def _emit_compare(self, expr: CompareExpr, *, checked: bool) -> str:
@@ -688,6 +820,19 @@ class _ExprsMixin:
             op = expr.ops[0]
             if op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
                 comp = expr.comparators[0]
+                if comp.ty == Type.STR:
+                    char = self._char_of(expr.left, checked=checked)
+                    neg = "!" if op == CmpOpKind.NOT_IN else ""
+                    if isinstance(comp, ConstExpr) and char is not None and comp.value:
+                        assert isinstance(comp.value, str)
+                        options = " | ".join(map(_rust_char, dict.fromkeys(comp.value)))
+                        return f"({neg}matches!({char}, {options}))"
+                    if char is not None:
+                        text = self._emit_str_view(comp, checked=checked)
+                        return f"({neg}{text}.contains({char}))"
+                    text = self._emit_str_view(comp, checked=checked)
+                    part = self._emit_str_view(expr.left, checked=checked)
+                    return f"({neg}{text}.contains({part}))"
                 if (
                     isinstance(comp.ty, ListType)
                     and expr.left.ty == Type.INT
@@ -705,7 +850,12 @@ class _ExprsMixin:
                     op, l_code, expr.left.ty, r_code, expr.comparators[0].ty
                 )
             if expr.left.ty == Type.STR and expr.comparators[0].ty == Type.STR:
-                # Compare as &str so that literals do not allocate.
+                # Compare characters or &str, so that nothing is allocated.
+                chars = [
+                    self._char_of(e, checked=checked) for e in (expr.left, expr.comparators[0])
+                ]
+                if None not in chars:
+                    return f"({chars[0]} {op.value} {chars[1]})"
                 l_code = self._emit_str_view(expr.left, checked=checked)
                 r_code = self._emit_str_view(expr.comparators[0], checked=checked)
                 return f"({l_code} {op.value} {r_code})"
@@ -719,33 +869,41 @@ class _ExprsMixin:
 
         # Chained comparison: bind each operand once in short-circuiting nested blocks.
         operands: list[Expr] = [expr.left, *expr.comparators]
+        ordered = not {CmpOpKind.IN, CmpOpKind.NOT_IN, CmpOpKind.IS, CmpOpKind.IS_NOT} & {*expr.ops}
+        texts = ordered and all(o.ty == Type.STR for o in operands)
+        chars = texts and all(self._is_char(o) for o in operands)
+
+        def operand(op: Expr) -> str:
+            if op.ty.is_copy:
+                return self._emit_expr(op, checked=checked)
+            if chars:
+                return self._char_of(op, checked=checked) or ""
+            if not texts:
+                return self._emit_ref_expr(op, checked=checked)
+            if isinstance(op, ConstExpr):
+                return self._emit_str_view(op, checked=checked)
+            return self._emit_str_arg(op, checked=checked, brief=False)
+
+        kind = ": &str" if texts and not chars else ""
         first_tmp = self._next_tmp("cmp")
-        first_is_copy = operands[0].ty.is_copy
-        first_val = (
-            self._emit_expr(operands[0], checked=checked)
-            if first_is_copy
-            else self._emit_ref_expr(operands[0], checked=checked)
-        )
+        first_val = operand(operands[0])
 
         def build_chain(idx: int, prev_tmp: str, prev_ty: PyrsType) -> str:
             cur_tmp = self._next_tmp("cmp")
             cur_op = operands[idx + 1]
-            cur_val = (
-                self._emit_expr(cur_op, checked=checked)
-                if cur_op.ty.is_copy
-                else self._emit_ref_expr(cur_op, checked=checked)
-            )
+            cur_val = operand(cur_op)
             cur_ty = cur_op.ty
             cmp_expr = self._emit_compare_pair(expr.ops[idx], prev_tmp, prev_ty, cur_tmp, cur_ty)
             if idx == len(expr.ops) - 1:
-                return f"{{ let {cur_tmp} = {cur_val}; {_strip_outer_parens(cmp_expr)} }}"
+                return f"{{ let {cur_tmp}{kind} = {cur_val}; {_strip_outer_parens(cmp_expr)} }}"
             rest = build_chain(idx + 1, cur_tmp, cur_ty)
-            return f"{{ let {cur_tmp} = {cur_val}; {cmp_expr} && {rest} }}"
+            return f"{{ let {cur_tmp}{kind} = {cur_val}; {cmp_expr} && {rest} }}"
 
         inner = build_chain(0, first_tmp, operands[0].ty)
-        return f"{{ let {first_tmp} = {first_val}; {inner} }}"
+        return f"{{ let {first_tmp}{kind} = {first_val}; {inner} }}"
 
-    def _emit_comp_iter_source(self, iterable: Expr, *, checked: bool) -> str:
+    def _emit_comp_iter_source(self, iterable: Expr, *, checked: bool, borrow: bool = False) -> str:
+        """What a comprehension goes through; `borrow` asks for references to the elements."""
         if (
             isinstance(iterable, CallExpr)
             and iterable.is_builtin
@@ -766,12 +924,12 @@ class _ExprsMixin:
             return self._prop(f"PyRange::new({s0}, {s1}, {s2})")
         if _is_char_list(iterable):
             ref = self._emit_ref_expr(iterable.args[0], checked=checked)
-            return f"({ref}).chars().map(|__c| __c.to_string())"
+            return f"({ref}).chars()" + ("" if borrow else ".map(|__c| __c.to_string())")
         it_ref = self._emit_ref_expr(iterable, checked=checked)
         if iterable.ty == Type.STR:
-            return f"({it_ref}).chars().map(|__c| __c.to_string())"
+            return f"({it_ref}).chars()" + ("" if borrow else ".map(|__c| __c.to_string())")
         if isinstance(iterable.ty, (ListType, SetType)):
-            return f"({it_ref}).iter().cloned()"
+            return f"({it_ref}).iter()" + ("" if borrow else ".cloned()")
         if isinstance(iterable.ty, DictType):
             return f"({it_ref}).keys().cloned()"
         raise AssertionError(f"Unsupported comprehension iterable: {iterable.ty!r}")
@@ -783,8 +941,10 @@ class _ExprsMixin:
     def _emit_seq_comp(self, expr: ListCompExpr | SetCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("comp")
         target = _rust_ident(expr.target)
-        src = self._emit_comp_iter_source(expr.iterable, checked=checked)
-        with self._shadowing(expr.target):
+        borrow = self._only_reads(expr.target, expr.target_ty, expr.iterable, (expr.elt, expr.cond))
+        char = self._binds_char(expr.target, expr.iterable)
+        src = self._emit_comp_iter_source(expr.iterable, checked=checked, borrow=borrow or char)
+        with self._shadowing(expr.target, borrowed=borrow, char=char):
             elt_code = self._emit_expr(expr.elt, checked=checked)
             cond_code = (
                 _strip_outer_parens(self._emit_expr(expr.cond, checked=checked))
@@ -792,6 +952,8 @@ class _ExprsMixin:
                 else None
             )
         if isinstance(expr, ListCompExpr):
+            if cond_code is None:
+                return self._emit_full_comp(expr, out_tmp, src, elt_code, checked=checked)
             init = f"let mut {out_tmp}: {expr.ty.rust_type()} = Vec::new();"
             push = f"{out_tmp}.push({elt_code});"
         else:
@@ -805,9 +967,46 @@ class _ExprsMixin:
         body = self._poll(expr) + body
         return f"{{ {init} for {mut}{target} in {src} {{ {body} }} {out_tmp} }}"
 
+    def _emit_full_comp(
+        self, expr: ListCompExpr, out: str, src: str, elt: str, *, checked: bool
+    ) -> str:
+        """A list comprehension without `if`, whose length is known before."""
+        target = self._mut_if_changed(expr.target, expr.elt) + _rust_ident(expr.target)
+        ty = expr.ty.rust_type()
+        poll = self._poll(expr)
+        simple_range = (
+            isinstance(expr.iterable, CallExpr)
+            and expr.iterable.is_builtin
+            and expr.iterable.func_name == "__range"
+            and len(expr.iterable.args) < 3
+        )
+        if simple_range and poll and not any(map(self._calls_function, walk(expr))):
+            part = self._next_tmp("part")
+            poll = self._poll(expr, by=f"({part}.end - {part}.start) as u32")
+            plain = (VarExpr, ConstExpr, BinOpExpr, UnaryOpExpr, CompareExpr, BoolOpExpr, IfExpExpr)
+            if "?" in elt or not all(isinstance(n, plain) for n in walk(expr.elt)):
+                fill = f"{out}.reserve({part}.clone().count()); "
+                fill += f"for {target} in {part} {{ {out}.push({elt}); }}"
+            else:
+                fill = f"{out}.extend({part}.map(|{target}| {elt}));"
+            parts = self._use_helper("PyParts")
+            codes = [self._emit_expr(arg, checked=checked) for arg in expr.iterable.args]
+            ends = ", ".join(codes if len(codes) == 2 else ["0_i64", *codes])
+            return (
+                f"{{ let mut {out}: {ty} = Vec::new(); "
+                f"for {part} in {parts}::new({ends}) {{ {poll}{fill} }} {out} }}"
+            )
+        given = self._next_tmp("given")
+        room = f"Vec::with_capacity({given}.size_hint().0.min(1 << 16))"
+        return (
+            # `match` keeps what `src` borrows from until the end.
+            f"match {src} {{ {given} => {{ let mut {out}: {ty} = {room}; "
+            f"for {target} in {given} {{ {poll}{out}.push({elt}); }} {out} }} }}"
+        )
+
     def _emit_dict_comp(self, expr: DictCompExpr, *, checked: bool) -> str:
         out_tmp = self._next_tmp("dcomp")
-        init = f"let mut {out_tmp}: {expr.ty.rust_type()} = indexmap::IndexMap::new();"
+        init = f"let mut {out_tmp}: {expr.ty.rust_type()} = PyDictMap::default();"
         with self._shadowing(expr.key_target, expr.val_target or expr.key_target):
             k_code = self._emit_expr(expr.key_expr, checked=checked)
             v_code = self._emit_expr(expr.val_expr, checked=checked)

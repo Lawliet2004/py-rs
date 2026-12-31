@@ -26,6 +26,12 @@ mod core_impl {
         Interrupt(String),
     }
 
+    impl From<Box<CoreError>> for CoreError {
+        fn from(err: Box<CoreError>) -> Self {
+            *err
+        }
+    }
+
     /// How many steps loops take before they look for signals, such as Ctrl-C.
     pub const PY_STEPS: u32 = 4096;
 
@@ -80,7 +86,7 @@ mod core_impl {
     /// Let Python handle Ctrl-C and other signals. Loops call this every few thousand steps.
     #[cold]
     #[inline(never)]
-    fn py_check_signals() -> Result<(), CoreError> {
+    fn py_check_signals() -> Result<(), Box<CoreError>> {
         use pyo3::types::PyAnyMethods;
         const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
         let (last, mut main) = SIGNALS.get();
@@ -106,11 +112,11 @@ mod core_impl {
         SIGNALS.set((Some(std::time::Instant::now()), main));
         handled.map_err(|err| {
             INTERRUPT.set(Some(err));
-            CoreError::Interrupt(String::new())
+            Box::new(CoreError::Interrupt(String::new()))
         })
     }
 
-    pub fn sum_to_n(n: i64) -> Result<i64, CoreError> {
+    pub fn sum_to_n(n: i64) -> Result<i64, Box<CoreError>> {
         let mut __pyrs_steps: u32 = PY_STEPS;
         let mut total: i64 = 0_i64;
         for __pyrs_part_0 in PyParts::new(0_i64, n) {
@@ -131,8 +137,8 @@ mod golden_sum {
     use pyo3::exceptions::{PyKeyboardInterrupt, PyOverflowError, PyValueError, PyZeroDivisionError};
     use pyo3::prelude::*;
 
-    fn map_err(err: CoreError) -> PyErr {
-        match err {
+    fn map_err(err: impl Into<CoreError>) -> PyErr {
+        match err.into() {
             CoreError::ZeroDivision(msg) => PyZeroDivisionError::new_err(msg),
             CoreError::Value(msg) => PyValueError::new_err(msg),
             CoreError::Overflow(msg) => PyOverflowError::new_err(msg),
