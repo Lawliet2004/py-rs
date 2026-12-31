@@ -171,6 +171,8 @@ class _BuiltinsMixin:
             best = self._next_tmp("best")
             better = "is_lt" if expr.pick == "min" else "is_gt"
             replace = f"{self._ordering(kty, '&__k', '&__b.0')}.{better}()"
+            if kty == Type.FLOAT:  # nothing is smaller or larger than NaN
+                replace = f"__k {'<' if expr.pick == 'min' else '>'} __b.0"
             loop = (
                 f"let mut {best}: Option<({kty.rust_type()}, {elem.rust_type()})> = None; "
                 f"for {kp} in ({it_ref}).iter().cloned() {{ let __k = {kcode}; "
@@ -209,6 +211,25 @@ class _BuiltinsMixin:
     ) -> str:
         """Stable in-place sort. `reverse=True` keeps equal elements in order, as CPython does."""
         fwd = self._ordering(ty, f"&a{field}" if field else "a", f"&b{field}" if field else "b")
+        nan = self._has_nan(ty, f"__x{field}")
+        if nan is not None:
+            check = f"({target}).len() > 1 && ({target}).iter().any(|__x| {nan})"
+            check = self._prop(f"{self._use_helper('py_check_sortable')}({check})")
+            sort = self._emit_sort(target, fwd, reverse, checked=checked)
+            return f"{{ {check}; {sort} }}"
+        return self._emit_sort(target, fwd, reverse, checked=checked)
+
+    @classmethod
+    def _has_nan(cls, ty: PyrsType, place: str) -> str | None:
+        """Rust condition for a NaN in a value that is sorted; None if there cannot be one."""
+        if ty == Type.FLOAT:
+            return f"{place}.is_nan()"
+        if isinstance(ty, TupleType):
+            parts = [cls._has_nan(e, f"{place}.{i}") for i, e in enumerate(ty.elems)]
+            return " || ".join(p for p in parts if p is not None) or None
+        return None
+
+    def _emit_sort(self, target: str, fwd: str, reverse: Expr | None, *, checked: bool) -> str:
         if reverse is None:
             return f"{target}.sort_by(|a, b| {fwd})"
         rev = self._emit_expr(reverse, checked=checked)
@@ -229,10 +250,11 @@ class _BuiltinsMixin:
             )
         target = self._mut_if_changed(expr.target, (expr.elt, expr.cond)) + target
         acc = self._next_tmp("red")
+        poll = self._poll(expr)
         if expr.func == "next":
             step = f"{{ {acc} = Some({elt_code}); break; }}"
             step = f"if {cc} {step}" if cc is not None else step
-            loop = f"for {target} in {src} {{ {step} }}"
+            loop = f"for {target} in {src} {{ {poll}{step} }}"
             start = f"let mut {acc}: Option<{expr.ty.rust_type()}> = None;"
             if expr.default is None:
                 end = f"{acc}.ok_or_else(|| CoreError::StopIteration(String::new()))"
@@ -243,12 +265,16 @@ class _BuiltinsMixin:
             step = f"if {elt_code} {{ {acc} = true; break; }}"
             if cc is not None:
                 step = f"if {cc} {{ {step} }}"
-            return f"{{ let mut {acc}: bool = false; for {target} in {src} {{ {step} }} {acc} }}"
+            return (
+                f"{{ let mut {acc}: bool = false; for {target} in {src} {{ {poll}{step} }} {acc} }}"
+            )
         if expr.func == "all":
             step = f"if !({elt_code}) {{ {acc} = false; break; }}"
             if cc is not None:
                 step = f"if {cc} {{ {step} }}"
-            return f"{{ let mut {acc}: bool = true; for {target} in {src} {{ {step} }} {acc} }}"
+            return (
+                f"{{ let mut {acc}: bool = true; for {target} in {src} {{ {poll}{step} }} {acc} }}"
+            )
         # sum
         zero = "0.0_f64" if expr.ty == Type.FLOAT else "0_i64"
         targets = {expr.target} if _over_array(expr.iterable) else set()
@@ -263,7 +289,7 @@ class _BuiltinsMixin:
             add = f"{guard}{{ {add} }}" if guard else add
             return (
                 f"{{ {before}let mut {acc} = {self._use_helper('PyFloatSum')}::new(0.0_f64); "
-                f"for {target} in {src} {{ {add} }} {after}{acc}.finish() }}"
+                f"for {target} in {src} {{ {poll}{add} }} {after}{acc}.finish() }}"
             )
         if checked and expr.ty == Type.INT:
             helper = self._use_helper("py_checked_add")
@@ -276,7 +302,7 @@ class _BuiltinsMixin:
             step = f"if {cc} {{ {step} }}"
         return (
             f"{{ {before}let mut {acc}: {expr.ty.rust_type()} = {zero}; "
-            f"for {target} in {src} {{ {step} }} {after}{acc} }}"
+            f"for {target} in {src} {{ {poll}{step} }} {after}{acc} }}"
         )
 
     def _int_if_empty(self, name: str) -> tuple[str, str, str]:
@@ -408,9 +434,11 @@ class _BuiltinsMixin:
             tmp = self._next_tmp("item")
             with self._shadowing(tmp):
                 shown = self._emit_str_of(VarExpr(tmp, expr.args[0].ty.elem), checked=checked)
-            return f"({src}).map(|{tmp}| {shown}).collect::<Vec<String>>().join({sep})"
+            parts = f"({src}).map(|{tmp}| {shown}).collect::<Vec<String>>()"
+            return self._prop(f"{self._use_helper('py_str_join')}({sep}, &{parts})")
         if name == "__range":
-            return f"({self._emit_comp_iter_source(expr, checked=checked)}).collect::<Vec<i64>>()"
+            source = self._emit_comp_iter_source(expr, checked=checked)
+            return self._prop(f"{self._use_helper('py_collect')}({source})")
         if name == "__flatten":
             nested = self._emit_expr(expr.args[0], checked=checked)
             return f"({nested}).into_iter().flatten().collect::<Vec<_>>()"
@@ -440,17 +468,17 @@ class _BuiltinsMixin:
             src = self._emit_comp_iter_source(expr.args[0], checked=checked)
             off = self._emit_expr(expr.args[1], checked=checked) if len(expr.args) == 2 else "0_i64"
             tmp = self._next_tmp("start")
-            return (
-                f"{{ let {tmp}: i64 = {off}; ({src}).enumerate()"
-                f".map(|(__i, __v)| (__i as i64 + {tmp}, __v)).collect::<Vec<_>>() }}"
-            )
+            items = f"({src}).enumerate().map(|(__i, __v)| (__i as i64 + {tmp}, __v))"
+            found = self._prop(f"{self._use_helper('py_collect')}({items})")
+            return f"{{ let {tmp}: i64 = {off}; {found} }}"
         if name == "zip":
             srcs = [self._emit_comp_iter_source(a, checked=checked) for a in expr.args]
             names = [f"__z{i}" for i in range(len(srcs))]
             chain, pat = f"({srcs[0]})", names[0]
             for src, var in zip(srcs[1:], names[1:], strict=True):
                 chain, pat = f"{chain}.zip({src})", f"({pat}, {var})"
-            return f"{chain}.map(|{pat}| ({', '.join(names)})).collect::<Vec<_>>()"
+            items = f"{chain}.map(|{pat}| ({', '.join(names)}))"
+            return self._prop(f"{self._use_helper('py_collect')}({items})")
         if name == "len":
             arg = expr.args[0]
             if isinstance(arg.ty, TupleType):
@@ -529,7 +557,7 @@ class _BuiltinsMixin:
             if not expr.args:
                 return "Vec::new()"
             src = self._emit_comp_iter_source(expr.args[0], checked=checked)
-            return f"({src}).collect::<Vec<_>>()"
+            return self._prop(f"{self._use_helper('py_collect')}({src})")
         if name == "dict":
             if not expr.args:
                 return "indexmap::IndexMap::new()"

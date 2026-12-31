@@ -57,6 +57,7 @@ def eject_crate(
             abi3=abi3,
             optimize_release=True,
             uses_indexmap="indexmap::" in rust_src,
+            uses_stacker="stacker::" in rust_src,
         ),
         encoding="utf-8",
     )

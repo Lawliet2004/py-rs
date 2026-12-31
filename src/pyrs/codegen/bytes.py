@@ -6,7 +6,7 @@ from typing import Any
 
 from pyrs.ir import CallExpr
 
-_FALLIBLE = frozenset("byte from_items zeros index has split to_int of_int".split())
+_FALLIBLE = frozenset("byte from_items zeros index has split join replace to_int of_int".split())
 
 BYTES_SUPPORT = """\
     #[derive(PartialEq, Eq, Hash, Clone)]

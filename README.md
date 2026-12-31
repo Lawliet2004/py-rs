@@ -8,7 +8,7 @@
 
 ## Why py-rs?
 
-Python is fast to write but slow on CPU-bound loops. Reaching for native speed usually means learning Rust/C++, maintaining hybrid syntax, or living with FFI boilerplate. `py-rs` compiles a strict, statically typed subset of standard Python directly into readable, safe Rust 2024 + PyO3 0.30 (`#![forbid(unsafe_code)]`) with automatic GIL release.
+Python is fast to write but slow on CPU-bound loops. Reaching for native speed usually means learning Rust/C++, maintaining hybrid syntax, or living with FFI boilerplate. `py-rs` compiles a strict, statically typed subset of standard Python directly into readable, safe Rust 2024 + PyO3 0.30 (`#![forbid(unsafe_code)]`) with automatic GIL release (functions with NumPy arguments keep the GIL unless you set `nogil_arrays`).
 
 | Tool | Tradeoff | How `py-rs` differs |
 | :--- | :--- | :--- |

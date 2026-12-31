@@ -77,6 +77,7 @@ BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "RecursionError",
         "AttributeError",
         "StopIteration",
+        "MemoryError",
     }
 )
 
@@ -99,6 +100,7 @@ RAISABLE_BUILTIN_EXCEPTIONS: frozenset[str] = frozenset(
         "ArithmeticError",
         "AttributeError",
         "StopIteration",
+        "MemoryError",
     }
 )
 

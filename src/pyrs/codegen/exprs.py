@@ -255,33 +255,14 @@ class _ExprsMixin:
                         f"({list_ref}).iter().map(|&__x| __x as {dt}))"
                     )
                 return f"ndarray::Array1::<{dt}>::from_vec((*({list_ref})).clone())"
-            if expr.ty.ndim == 1:
-                n = self._emit_expr(expr.args[0], checked=checked)
-                dim_n = self._prop(
-                    f"{{ let __d = {n}; if __d < 0 {{ "
-                    'Err(CoreError::Value("negative dimensions are not allowed".to_string())) '
-                    "} else { Ok(__d as usize) } }"
-                )
-                shape_code = f"({dim_n},)"
-            else:
-                r = self._emit_expr(expr.args[0], checked=checked)
-                c = self._emit_expr(expr.args[1], checked=checked)
-                dim_r = self._prop(
-                    f"{{ let __d = {r}; if __d < 0 {{ "
-                    'Err(CoreError::Value("negative dimensions are not allowed".to_string())) '
-                    "} else { Ok(__d as usize) } }"
-                )
-                dim_c = self._prop(
-                    f"{{ let __d = {c}; if __d < 0 {{ "
-                    'Err(CoreError::Value("negative dimensions are not allowed".to_string())) '
-                    "} else { Ok(__d as usize) } }"
-                )
-                shape_code = f"({dim_r}, {dim_c})"
-            if dt == "bool":
-                fill = "true" if expr.kind == "ones" else "false"
-                return f"ndarray::Array{expr.ty.ndim}::<bool>::from_elem({shape_code}, {fill})"
-            ctor = "ones" if expr.kind == "ones" else "zeros"
-            return f"ndarray::Array{expr.ty.ndim}::<{dt}>::{ctor}({shape_code})"
+            self._use_helper("arrays")
+            sizes = ", ".join(
+                self._prop(f"arrays::size({self._emit_expr(a, checked=checked)})")
+                for a in expr.args
+            )
+            one = expr.kind == "ones"
+            value = str(one).lower() if dt == "bool" else f"{int(one)}_{dt}"
+            return self._prop(f"arrays::full(ndarray::Ix{expr.ty.ndim}({sizes}), {value})")
 
         if isinstance(expr, ArrayAttrExpr):
             arr_ref = self._emit_ref_expr(expr.array, checked=checked)
@@ -569,7 +550,7 @@ class _ExprsMixin:
                 else:
                     n_c = self._emit_expr(expr.left, checked=checked)
                     l_ref = self._emit_ref_expr(expr.right, checked=checked)
-                return f"{helper}({l_ref}, {n_c})"
+                return self._prop(f"{helper}({l_ref}, {n_c})")
         if isinstance(expr.ty, FrozenSetType):
             plain = replace(expr, ty=SetType(expr.ty.elem))
             return self._frozen(self._emit_binop(plain, checked=checked))
@@ -596,7 +577,7 @@ class _ExprsMixin:
             else:
                 n_c = self._emit_expr(expr.left, checked=checked)
                 s_ref = self._emit_ref_expr(expr.right, checked=checked)
-            return f"{helper}({s_ref}, {n_c})"
+            return self._prop(f"{helper}({s_ref}, {n_c})")
 
         if op == BinOpKind.DIV and expr.left.ty == Type.INT and expr.right.ty == Type.INT:
             l_code = _strip_outer_parens(self._emit_expr(expr.left, checked=checked))
@@ -821,6 +802,7 @@ class _ExprsMixin:
         else:
             body = push
         mut = self._mut_if_changed(expr.target, (expr.elt, expr.cond))
+        body = self._poll(expr) + body
         return f"{{ {init} for {mut}{target} in {src} {{ {body} }} {out_tmp} }}"
 
     def _emit_dict_comp(self, expr: DictCompExpr, *, checked: bool) -> str:
@@ -840,6 +822,7 @@ class _ExprsMixin:
             body = f"if {cond_code} {{ {ins} }}"
         else:
             body = ins
+        body = self._poll(expr) + body
         if expr.val_target is not None:
             kt = self._mut_if_changed(expr.key_target, parts) + _rust_ident(expr.key_target)
             vt = self._mut_if_changed(expr.val_target, parts) + _rust_ident(expr.val_target)

@@ -65,6 +65,15 @@ from pyrs.ir import (
     walk,
 )
 
+_WITH_ELSE = (
+    WhileStmt,
+    ForRangeStmt,
+    ForEachStmt,
+    ForEnumerateStmt,
+    ForZipStmt,
+    ForDictItemsStmt,
+)
+
 
 def _is_cheap_key(key: Expr) -> bool:
     """Keys that may be evaluated twice without side effects or extra failures."""
@@ -462,11 +471,16 @@ class _StmtsMixin:
             if stmt.test == ConstExpr(True, Type.BOOL):
                 # `loop` lets rustc see that code after it is only reached through `break`.
                 return self._emit_loop_with_orelse(
-                    f"{pad}loop {{", stmt.body, (), indent=indent, checked=checked
+                    f"{pad}loop {{", stmt, stmt.body, (), indent=indent, checked=checked
                 )
             cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))
             return self._emit_loop_with_orelse(
-                f"{pad}while {cond} {{", stmt.body, stmt.orelse, indent=indent, checked=checked
+                f"{pad}while {cond} {{",
+                stmt,
+                stmt.body,
+                stmt.orelse,
+                indent=indent,
+                checked=checked,
             )
 
         if isinstance(stmt, ForRangeStmt):
@@ -487,8 +501,23 @@ class _StmtsMixin:
                 step_code = self._emit_expr(stmt.step, checked=checked)
                 iter_code = self._prop(f"PyRange::new({start_code}, {stop_code}, {step_code})")
 
+            if stmt.step is None and self._poll(stmt) and not self._has_long_parts(stmt):
+                # Counting each of these short steps would take longer than the steps.
+                part = self._next_tmp("part")
+                parts = f"{self._use_helper('PyParts')}::new({start_code}, {stop_code})"
+                return self._emit_loop_with_orelse(
+                    f"{pad}for {mut_kw}{target} in {part} {{",
+                    stmt,
+                    stmt.body,
+                    stmt.orelse,
+                    indent=indent,
+                    checked=checked,
+                    parts=(part, parts),
+                )
+
             return self._emit_loop_with_orelse(
                 f"{pad}for {mut_kw}{target} in {iter_code} {{",
+                stmt,
                 stmt.body,
                 stmt.orelse,
                 indent=indent,
@@ -505,6 +534,7 @@ class _StmtsMixin:
                 rev = ".rev()" if stmt.reversed_iter else ""
                 return self._emit_loop_with_orelse(
                     f"{pad}for {mut_kw}{target} in {src}{rev} {{",
+                    stmt,
                     stmt.body,
                     stmt.orelse,
                     indent=indent,
@@ -523,6 +553,7 @@ class _StmtsMixin:
                     return self._emit_loop_with_orelse(
                         f"{pad}for {mut_kw}{target} in "
                         f"({iter_ref}).keys().cloned().collect::<Vec<_>>() {{",
+                        stmt,
                         stmt.body,
                         stmt.orelse,
                         indent=indent,
@@ -542,6 +573,7 @@ class _StmtsMixin:
                         f"{pad}let mut {pos} = {first};",
                         *self._emit_loop_with_orelse(
                             f"{pad}while let Some({mut_kw}{target}) = {get} {{",
+                            stmt,
                             stmt.body,
                             stmt.orelse,
                             indent=indent,
@@ -586,6 +618,7 @@ class _StmtsMixin:
             try:
                 return setup + self._emit_loop_with_orelse(
                     f"{pad}for {mut_kw}{target} in {iter_code} {{",
+                    stmt,
                     stmt.body,
                     stmt.orelse,
                     indent=indent,
@@ -631,7 +664,13 @@ class _StmtsMixin:
                     source = f"({iter_ref}).iter().cloned()"
                 hdr = f"{pad}for ({raw_i}, {v_mut}{v_ident}) in {source}.enumerate() {{"
             return head + self._emit_loop_with_orelse(
-                hdr, stmt.body, stmt.orelse, indent=indent, checked=checked, body_prefix=prefix
+                hdr,
+                stmt,
+                stmt.body,
+                stmt.orelse,
+                indent=indent,
+                checked=checked,
+                body_prefix=prefix,
             )
 
         if isinstance(stmt, ForZipStmt):
@@ -652,6 +691,7 @@ class _StmtsMixin:
                     f"{pad}let mut {pos} = 0_usize;",
                     *self._emit_loop_with_orelse(
                         f"{pad}while let ({', '.join(pats)}) = ({', '.join(gets)}) {{",
+                        stmt,
                         stmt.body,
                         stmt.orelse,
                         indent=indent,
@@ -668,6 +708,7 @@ class _StmtsMixin:
                 pat = f"({pat}, {_mut(t, m)}{_rust_ident(t)})"
             return zip_setup + self._emit_loop_with_orelse(
                 f"{pad}for {pat} in {chain} {{",
+                stmt,
                 stmt.body,
                 stmt.orelse,
                 indent=indent,
@@ -713,6 +754,7 @@ class _StmtsMixin:
             try:
                 return self._emit_loop_with_orelse(
                     f"{pad}for {pat} in {iter_code} {{",
+                    stmt,
                     stmt.body,
                     stmt.orelse,
                     indent=indent,
@@ -825,8 +867,8 @@ class _StmtsMixin:
                     self._finally_stack = saved_f
             if self._loop_break_flag is not None:
                 lines.append(f"{pad}{self._loop_break_flag} = true;")
-            if self._loop_label is not None:
-                lines.append(f"{pad}break '{self._loop_label};")
+            if self._break_label is not None:
+                lines.append(f"{pad}break '{self._break_label};")
             else:
                 lines.append(f"{pad}break;")
             return lines
@@ -924,17 +966,19 @@ class _StmtsMixin:
             pat = self._matching_patterns(h.exc_names)
             if pat == "_":
                 has_catch_all = True
+                # A 64-bit limit is not an error CPython would raise, so `except Exception`
+                # must not turn it into a wrong answer. Neither may it stop Ctrl-C.
+                passed = "CoreError::Interrupt(_)"
                 if not limit_handled:
-                    # A 64-bit limit is not an error CPython would raise, so `except Exception`
-                    # must not turn it into a wrong answer.
-                    limit = self._next_tmp("limit")
-                    lines.append(f"{ipad}    Err({limit} @ CoreError::Limit(_)) => {{")
-                    lines.extend(
-                        self._raise_err_expr(
-                            limit, pad=ipad + "        ", indent=inner_indent + 8, checked=checked
-                        )
+                    passed = f"(CoreError::Limit(_) | {passed})"
+                limit = self._next_tmp("limit")
+                lines.append(f"{ipad}    Err({limit} @ {passed}) => {{")
+                lines.extend(
+                    self._raise_err_expr(
+                        limit, pad=ipad + "        ", indent=inner_indent + 8, checked=checked
                     )
-                    lines.append(f"{ipad}    }}")
+                )
+                lines.append(f"{ipad}    }}")
             elif "CoreError::Limit" in pat:
                 limit_handled = True
             err_bind = self._next_tmp("exc")
@@ -1024,13 +1068,16 @@ class _StmtsMixin:
     def _emit_loop_with_orelse(
         self,
         header: str,
+        loop: Stmt,
         body: tuple[Stmt, ...],
         orelse: tuple[Stmt, ...],
         *,
         indent: int,
         checked: bool,
         body_prefix: list[str] | None = None,
+        parts: tuple[str, str] | None = None,
     ) -> list[str]:
+        """`parts` names the ranges, and where they come from, that a loop goes through in turn."""
         pad = " " * indent
         lines: list[str] = []
         flag: str | None = None
@@ -1038,28 +1085,63 @@ class _StmtsMixin:
             flag = self._next_tmp("broke")
             lines.append(f"{pad}let mut {flag}: bool = false;")
         loop_lbl = self._next_tmp("loop") if self._loop_needs_label(body) else None
+        break_lbl = loop_lbl
+        ends = [f"{pad}}}"]
+        if parts is not None:
+            part, source = parts
+            break_lbl = self._next_tmp("parts") if self._breaks(body) else None
+            label = f"'{break_lbl}: " if break_lbl is not None else ""
+            poll = self._poll(loop, by=f"({part}.end - {part}.start) as u32")
+            lines.append(f"{pad}{label}for {part} in {source} {{")
+            lines += self._on_lines(poll, pad)
+            header, indent = f"    {header}", indent + 4
+            ends.insert(0, f"{pad}    }}")
+        inner = " " * indent
         if loop_lbl is not None:
-            lines.append(f"{pad}'{loop_lbl}: {header.lstrip()}")
+            lines.append(f"{inner}'{loop_lbl}: {header.lstrip()}")
         else:
             lines.append(header)
         if body_prefix:
             lines.extend(body_prefix)
-        prev_flag = self._loop_break_flag
-        prev_lbl = self._loop_label
-        self._loop_break_flag = flag
-        self._loop_label = loop_lbl
+        if parts is None:
+            lines += self._on_lines(self._poll(loop), inner)
+        saved = self._loop_break_flag, self._loop_label, self._break_label
+        self._loop_break_flag, self._loop_label, self._break_label = flag, loop_lbl, break_lbl
         self._loop_depth += 1
         try:
             for s in body:
                 lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
         finally:
             self._loop_depth -= 1
-            self._loop_label = prev_lbl
-            self._loop_break_flag = prev_flag
-        lines.append(f"{pad}}}")
+            self._loop_break_flag, self._loop_label, self._break_label = saved
+        lines += ends
         if orelse and flag is not None:
             lines.append(f"{pad}if !{flag} {{")
             for s in orelse:
-                lines.extend(self._emit_stmt(s, indent=indent + 4, checked=checked))
+                lines.extend(self._emit_stmt(s, indent=len(pad) + 4, checked=checked))
             lines.append(f"{pad}}}")
         return lines
+
+    @staticmethod
+    def _on_lines(poll: str, pad: str) -> list[str]:
+        """`if due { check?; }` as a statement of its own in the body of a loop."""
+        if not poll:
+            return []
+        test, check = poll.rstrip().removesuffix(" }").split(" { ", 1)
+        return [f"{pad}    {test} {{", f"{pad}        {check}", f"{pad}    }}"]
+
+    def _breaks(self, stmts: tuple[Stmt, ...]) -> bool:
+        """Whether `break` leaves the loop that these statements are the body of."""
+        return any(
+            isinstance(s, BreakStmt)
+            or (isinstance(s, IfStmt) and self._breaks((*s.body, *s.orelse)))
+            or (
+                isinstance(s, TryStmt)
+                and self._breaks(
+                    (*s.body, *s.orelse, *s.finalbody, *(x for h in s.handlers for x in h.body))
+                )
+            )
+            # The `else` of an inner loop belongs to this one.
+            or (isinstance(s, _WITH_ELSE) and self._breaks(s.orelse))
+            for s in stmts
+        )

@@ -1,6 +1,6 @@
 [package]
 name = "pyrs_rt"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 
 [lib]
@@ -9,3 +9,4 @@ path = "src/lib.rs"
 
 [dependencies]
 indexmap = "2"
+stacker = "0.1"

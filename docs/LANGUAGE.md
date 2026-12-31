@@ -95,6 +95,11 @@ the same as NumPy's to the last bit.
   `stack`, `hstack`, `vstack`, `column_stack`, `allclose`, `array_equal`, and `norm`, `det`, `inv`
   and `solve` of `np.linalg`.
 
+A function that takes arrays holds the GIL while it runs, because another Python thread could change
+an array that compiled code is reading. `@rust(nogil_arrays=True)`,
+`pyrs.accelerate(nogil_arrays=True)` and `--nogil-arrays` let such functions run in parallel; then no
+other thread may touch the arrays meanwhile. All other functions always release the GIL.
+
 Limits: no warnings such as `RuntimeWarning: divide by zero`; a single element is a Python number, so
 `a[0] / 0` raises and `a[0] + 1` can overflow; a `float32` array with a number of unknown type is
 refused; a part of a 2-D array with more than 8192 elements cannot be summed (a limit error, or
@@ -131,6 +136,10 @@ depends on it:
 | Integers beyond 64 bits | `OverflowError`, or the Python function with a fallback | Any size |
 | `int` where a `float` is declared or possible: `return 0` in a function `-> float`, `max(x, 0)`, `eps: float = 1` | Becomes a `float`. `accelerate()` and `fallback=True` leave such a function to CPython; `pyrs report` says which number to write as `0.0` | Stays an `int` |
 | A negative power of an `int`, `2 ** -1` | `OverflowError`, or the Python function with a fallback | A `float` |
+| Sorting numbers with NaN | `OverflowError`, or the Python function with a fallback | An order that depends on its algorithm |
+| NaN in `x in xs`, `xs.count(x)`, `xs == ys` | Never equal | Equal if it is the same object |
+| Ctrl-C and other exceptions from signal handlers | Leave compiled code within about 0.1 s; `finally` runs, `except` does not see them | `except` can catch them |
+| No memory left while a list, dict or text grows step by step | Ends the process. One operation that asks for too much, such as `[0] * n`, raises `MemoryError` | `MemoryError` |
 | `sum()` of no floats, `math.prod([])` of floats | `0.0`, `1.0`; the Python function with a fallback | `0`, `1` |
 | Order of a `set` of numbers, or of tuples of them | The same, except in rare cases: numbers that share a slot of the table in a literal such as `{1, 9, 17}`, or after Python code removed elements from a set that compiled code then changes | Follows from the values |
 | Order of a `set` with text | Different on each run | Different on each run |

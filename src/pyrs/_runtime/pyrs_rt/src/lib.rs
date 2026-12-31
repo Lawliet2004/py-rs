@@ -28,6 +28,9 @@ pub enum CoreError {
     Arithmetic(String),
     Attribute(String),
     StopIteration(String),
+    Memory(String),
+    /// Ctrl-C or another signal. Like `Limit`, no `except` in compiled code sees it.
+    Interrupt(String),
     /// An exception raised by Python code that compiled code called, such as `print`. The
     /// original exception object is kept aside and raised again at the boundary.
     Python(String),
@@ -55,9 +58,36 @@ impl CoreError {
             | CoreError::Arithmetic(m)
             | CoreError::Attribute(m)
             | CoreError::StopIteration(m)
+            | CoreError::Memory(m)
+            | CoreError::Interrupt(m)
             | CoreError::Python(m)
             | CoreError::Custom(_, m) => m.clone(),
         }
+    }
+}
+
+/// Raise `MemoryError` for `count` items of `size` bytes that do not fit into memory. An allocation
+/// that fails later on would end the process.
+#[inline]
+pub fn py_check_memory(count: usize, size: usize) -> Result<(), CoreError> {
+    const SMALL: usize = 1 << 24;
+    match count.checked_mul(size) {
+        Some(bytes) if bytes <= SMALL => Ok(()),
+        bytes => py_try_memory(bytes),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn py_try_memory(bytes: Option<usize>) -> Result<(), CoreError> {
+    let mut probe: Vec<u8> = Vec::new();
+    let fits = bytes.is_some_and(|n| probe.try_reserve_exact(n).is_ok());
+    // Without this the compiler may drop the unused allocation and assume that it worked.
+    std::hint::black_box(&mut probe);
+    if fits {
+        Ok(())
+    } else {
+        Err(CoreError::Memory(String::new()))
     }
 }
 
@@ -556,39 +586,42 @@ pub fn py_str_find(s: &str, sub: &str) -> i64 {
 }
 
 #[inline]
-pub fn py_str_zfill(s: &str, width: i64) -> String {
+pub fn py_str_zfill(s: &str, width: i64) -> Result<String, CoreError> {
     let len = s.chars().count() as i64;
     if width <= len {
-        return s.to_string();
+        return Ok(s.to_string());
     }
     let pad = (width - len) as usize;
-    if let Some(rest) = s.strip_prefix('-') {
+    py_check_memory(pad, 1)?;
+    Ok(if let Some(rest) = s.strip_prefix('-') {
         format!("-{}{rest}", "0".repeat(pad))
     } else if let Some(rest) = s.strip_prefix('+') {
         format!("+{}{rest}", "0".repeat(pad))
     } else {
         format!("{}{s}", "0".repeat(pad))
-    }
+    })
 }
 
 #[inline]
-pub fn py_str_ljust(s: &str, width: i64) -> String {
+pub fn py_str_ljust(s: &str, width: i64) -> Result<String, CoreError> {
     let len = s.chars().count() as i64;
     if width <= len {
-        s.to_string()
-    } else {
-        format!("{s}{}", " ".repeat((width - len) as usize))
+        return Ok(s.to_string());
     }
+    let pad = (width - len) as usize;
+    py_check_memory(pad, 1)?;
+    Ok(format!("{s}{}", " ".repeat(pad)))
 }
 
 #[inline]
-pub fn py_str_rjust(s: &str, width: i64) -> String {
+pub fn py_str_rjust(s: &str, width: i64) -> Result<String, CoreError> {
     let len = s.chars().count() as i64;
     if width <= len {
-        s.to_string()
-    } else {
-        format!("{}{s}", " ".repeat((width - len) as usize))
+        return Ok(s.to_string());
     }
+    let pad = (width - len) as usize;
+    py_check_memory(pad, 1)?;
+    Ok(format!("{}{s}", " ".repeat(pad)))
 }
 
 #[inline]
@@ -742,24 +775,55 @@ pub fn py_list_remove<T: PartialEq>(xs: &mut Vec<T>, val: &T) -> Result<(), Core
 }
 
 #[inline]
-pub fn py_list_repeat<T: Clone>(xs: &[T], n: i64) -> Vec<T> {
+pub fn py_list_repeat<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, CoreError> {
     if n <= 0 || xs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let count = n as usize;
-    let mut out = Vec::with_capacity(xs.len().saturating_mul(count));
+    let total = xs.len().saturating_mul(count);
+    py_check_memory(total, size_of::<T>())?;
+    let mut out = Vec::with_capacity(total);
     for _ in 0..count {
         out.extend_from_slice(xs);
     }
-    out
+    Ok(out)
 }
 
 #[inline]
-pub fn py_str_repeat(s: &str, n: i64) -> String {
+pub fn py_str_repeat(s: &str, n: i64) -> Result<String, CoreError> {
     if n <= 0 || s.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
-    s.repeat(n as usize)
+    if n > i64::MAX / s.chars().count() as i64 {
+        return Err(CoreError::Overflow(
+            "repeated string is too long".to_string(),
+        ));
+    }
+    py_check_memory(n as usize, s.len())?;
+    Ok(s.repeat(n as usize))
+}
+
+/// `sep.join(parts)`.
+#[inline]
+pub fn py_str_join(sep: &str, parts: &[String]) -> Result<String, CoreError> {
+    py_check_memory(parts.len(), sep.len())?;
+    Ok(parts.join(sep))
+}
+
+/// `s.replace(old, new)`.
+#[inline]
+pub fn py_str_replace(s: &str, old: &str, new: &str) -> Result<String, CoreError> {
+    py_check_replace(s, old, new, usize::MAX)?;
+    Ok(s.replace(old, new))
+}
+
+#[inline]
+fn py_check_replace(s: &str, old: &str, new: &str, limit: usize) -> Result<(), CoreError> {
+    let most = (s.len() / old.len().max(1) + 1).min(limit);
+    if most.saturating_mul(new.len()) <= 1 << 24 {
+        return Ok(());
+    }
+    py_check_memory(s.matches(old).take(limit).count(), new.len())
 }
 
 #[inline]
@@ -976,8 +1040,29 @@ impl PyRange {
     }
 }
 
+/// `list(items)`, where `items` can be a range that is far too long.
+#[inline]
+pub fn py_collect<T>(items: impl Iterator<Item = T>) -> Result<Vec<T>, CoreError> {
+    py_check_memory(items.size_hint().0, size_of::<T>())?;
+    Ok(items.collect())
+}
+
 impl Iterator for PyRange {
     type Item = i64;
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (low, high) = if self.step > 0 {
+            (self.current, self.stop)
+        } else {
+            (self.stop, self.current)
+        };
+        if self.done || low >= high {
+            return (0, Some(0));
+        }
+        let left = high.abs_diff(low).div_ceil(self.step.unsigned_abs());
+        usize::try_from(left).map_or((usize::MAX, None), |n| (n, Some(n)))
+    }
 
     #[inline]
     fn next(&mut self) -> Option<i64> {
@@ -1305,6 +1390,17 @@ pub fn py_round_ndigits(x: f64, ndigits: i64) -> Result<f64, CoreError> {
     Ok(rounded)
 }
 
+/// CPython's order of values with NaN depends on the comparisons its algorithm happens to make.
+#[inline]
+pub fn py_check_sortable(has_nan: bool) -> Result<(), CoreError> {
+    if has_nan {
+        return Err(CoreError::Limit(
+            "the order of numbers with NaN is only known to CPython".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Total order used by `sorted()`: numeric order, `-0.0 == 0.0`, NaN last.
 #[inline]
 pub fn py_cmp_f64(a: &f64, b: &f64) -> std::cmp::Ordering {
@@ -1536,7 +1632,18 @@ pub fn py_float_str(x: f64) -> String {
         return fix_exponent(&format!("{x:e}"));
     }
     let s = format!("{x}");
-    if s.contains('.') { s } else { format!("{s}.0") }
+    let Some(point) = s.find('.') else {
+        return format!("{s}.0");
+    };
+    // Where two shortest forms are equally close, Rust takes the upper one and CPython the even
+    // one, which is what rounding to that many decimals gives. Such numbers have 15 digits or more.
+    if s.len() > 15 {
+        let even = format!("{x:.prec$}", prec = s.len() - point - 1);
+        if even != s && even.parse() == Ok(x) {
+            return even;
+        }
+    }
+    s
 }
 
 /// Rewrite Rust's `1.5e7` exponent style as C's `1.5e+07`.
@@ -2579,6 +2686,10 @@ impl FormatSpec {
         if i + 1 < c.len() {
             return Err(bad());
         }
+        py_check_memory(width, fill.len_utf8())?;
+        if ty != Some('s') {
+            py_check_memory(prec.unwrap_or(0), 1)?;
+        }
         Ok(Self {
             fill,
             align,
@@ -2684,10 +2795,33 @@ fn trim_zeros(s: &str) -> String {
     )
 }
 
+/// No `f64` has more decimals than this. Rust itself refuses a precision beyond 65535.
+const EXACT_DECIMALS: usize = 1100;
+
+/// `%.{prec}f` for any precision.
+fn fixed_point(x: f64, prec: usize) -> String {
+    let mut text = format!("{x:.prec$}", prec = prec.min(EXACT_DECIMALS));
+    text.extend(std::iter::repeat_n(
+        '0',
+        prec.saturating_sub(EXACT_DECIMALS),
+    ));
+    text
+}
+
+/// `%.{prec}e` for any precision, with Rust's form of the exponent.
+fn scientific(x: f64, prec: usize) -> String {
+    let text = format!("{x:.prec$e}", prec = prec.min(EXACT_DECIMALS));
+    if prec <= EXACT_DECIMALS {
+        return text;
+    }
+    let (digits, exp) = text.split_at(text.find('e').unwrap_or(text.len()));
+    format!("{digits}{}{exp}", "0".repeat(prec - EXACT_DECIMALS))
+}
+
 /// C-style `%g` conversion; `dot_zero` selects the variant used when no type code is given.
 fn format_general(x: f64, prec: usize, alt: bool, dot_zero: bool) -> String {
     let p = prec.max(1);
-    let sci = format!("{x:.prec$e}", prec = p - 1);
+    let sci = scientific(x, p - 1);
     let exp: i64 = sci
         .split_once('e')
         .and_then(|(_, e)| e.parse().ok())
@@ -2697,7 +2831,7 @@ fn format_general(x: f64, prec: usize, alt: bool, dot_zero: bool) -> String {
         let fixed = fix_exponent(&sci);
         return if alt { fixed } else { trim_zeros(&fixed) };
     }
-    let text = format!("{x:.prec$}", prec = (p as i64 - 1 - exp).max(0) as usize);
+    let text = fixed_point(x, (p as i64 - 1 - exp).max(0) as usize);
     let text = if alt { text } else { trim_zeros(&text) };
     if dot_zero && !text.contains('.') {
         format!("{text}.0")
@@ -2720,9 +2854,9 @@ pub fn py_format_f64(x: f64, spec: &str) -> Result<String, CoreError> {
         "inf".to_string()
     } else {
         match lower {
-            Some('f') => format!("{mag:.prec$}"),
-            Some('%') => format!("{:.prec$}", mag * 100.0),
-            Some('e') => fix_exponent(&format!("{mag:.prec$e}")),
+            Some('f') => fixed_point(mag, prec),
+            Some('%') => fixed_point(mag * 100.0, prec),
+            Some('e') => fix_exponent(&scientific(mag, prec)),
             Some(_) => format_general(mag, prec, f.alt, false),
             None => match f.prec {
                 Some(p) => format_general(mag, p, f.alt, true),
@@ -2730,6 +2864,9 @@ pub fn py_format_f64(x: f64, spec: &str) -> Result<String, CoreError> {
             },
         }
     };
+    if f.alt && x.is_finite() && !body.contains('.') {
+        body.insert(body.find('e').unwrap_or(body.len()), '.'); // `#` keeps the point
+    }
     if f.ty == Some('%') {
         body.push('%');
     }
@@ -2816,18 +2953,8 @@ pub fn py_str_splitn(s: &str, sep: &str, maxsplit: i64) -> Result<Vec<String>, C
 }
 
 #[inline]
-pub fn py_str_center(s: &str, width: i64) -> String {
-    let len = s.chars().count() as i64;
-    if width <= len {
-        return s.to_string();
-    }
-    let pad = width - len;
-    let left = pad / 2 + (pad & width & 1);
-    format!(
-        "{}{s}{}",
-        " ".repeat(left as usize),
-        " ".repeat((pad - left) as usize)
-    )
+pub fn py_str_center(s: &str, width: i64) -> Result<String, CoreError> {
+    py_str_pad(s, width, " ", '^')
 }
 
 // ---------------------------------------------------------------------------
@@ -4909,12 +5036,12 @@ pub fn py_str_endswith_in(s: &str, suffix: &str, start: i64, stop: Option<i64>) 
 }
 
 #[inline]
-pub fn py_str_replacen(s: &str, old: &str, new: &str, count: i64) -> String {
+pub fn py_str_replacen(s: &str, old: &str, new: &str, count: i64) -> Result<String, CoreError> {
     if count < 0 {
-        s.replace(old, new)
-    } else {
-        s.replacen(old, new, count as usize)
+        return py_str_replace(s, old, new);
     }
+    py_check_replace(s, old, new, count as usize)?;
+    Ok(s.replacen(old, new, count as usize))
 }
 
 fn fill_char(fill: &str) -> Result<char, CoreError> {
@@ -4941,6 +5068,7 @@ pub fn py_str_pad(s: &str, width: i64, fill: &str, align: char) -> Result<String
         '>' => pad,
         _ => pad / 2 + (pad & width & 1),
     };
+    py_check_memory(pad as usize, fill.len_utf8())?;
     let run = |n: i64| std::iter::repeat_n(fill, n as usize).collect::<String>();
     Ok(format!("{}{s}{}", run(left), run(pad - left)))
 }
@@ -4978,7 +5106,14 @@ pub fn py_str_splitn_ws(s: &str, maxsplit: i64) -> Vec<String> {
 }
 
 #[inline]
-pub fn py_str_expandtabs(s: &str, tabsize: i64) -> String {
+pub fn py_str_expandtabs(s: &str, tabsize: i64) -> Result<String, CoreError> {
+    if i32::try_from(tabsize).is_err() {
+        return Err(CoreError::Overflow(
+            "Python int too large to convert to C int".to_string(),
+        ));
+    }
+    let tabs = s.bytes().filter(|b| *b == b'\t').count();
+    py_check_memory(tabs, tabsize.max(0) as usize)?;
     let mut out = String::with_capacity(s.len());
     let mut col = 0_i64;
     for c in s.chars() {
@@ -5000,7 +5135,7 @@ pub fn py_str_expandtabs(s: &str, tabsize: i64) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `value in range(start, stop, step)`.
@@ -5087,31 +5222,78 @@ pub fn py_check_unpack_items(got: usize, want: usize) -> Result<(), CoreError> {
 // Recursion guard
 // ---------------------------------------------------------------------------
 
+/// How many steps loops take before they look for signals, such as Ctrl-C.
+pub const PY_STEPS: u32 = 4096;
+
+/// Take `by` steps from those that are left; whether it is time to look for signals.
+#[inline]
+pub fn py_is_due(left: &mut u32, by: u32) -> bool {
+    let rest = left.checked_sub(by);
+    *left = rest.unwrap_or(PY_STEPS);
+    rest.is_none()
+}
+
+/// `start..stop` in parts of at most 4096 steps, so that the steps themselves need no counter.
+pub struct PyParts {
+    next: i64,
+    stop: i64,
+}
+
+impl PyParts {
+    #[inline]
+    pub fn new(start: i64, stop: i64) -> Self {
+        Self { next: start, stop }
+    }
+}
+
+impl Iterator for PyParts {
+    type Item = std::ops::Range<i64>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.stop {
+            return None;
+        }
+        let part = self.next..self.stop.min(self.next.saturating_add(4096));
+        self.next = part.end;
+        Some(part)
+    }
+}
+
 thread_local! {
-    static PYRS_STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The lowest address that calls may use on this thread, and how many calls there were.
+    static PYRS_STACK: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Raise `RecursionError` before native recursion can overflow the C stack and kill the process.
+/// `true` now and then, when it is time to look for signals.
 #[inline(never)]
-pub fn py_check_recursion() -> Result<(), CoreError> {
-    const LIMIT: usize = if cfg!(windows) {
-        768 * 1024
-    } else {
-        4 * 1024 * 1024
-    };
+pub fn py_check_recursion() -> Result<bool, CoreError> {
     let marker = 0_u8;
     let here = std::ptr::from_ref(&marker) as usize;
-    let base = PYRS_STACK_BASE.get();
-    if base == 0 || here > base {
-        PYRS_STACK_BASE.set(here);
-        return Ok(());
+    let (lowest, calls) = PYRS_STACK.get();
+    if lowest == 0 {
+        PYRS_STACK.set((py_stack_end(here), calls));
+        return py_check_recursion();
     }
-    if base - here > LIMIT {
+    if here < lowest {
         return Err(CoreError::Recursion(
             "maximum recursion depth exceeded".to_string(),
         ));
     }
-    Ok(())
+    PYRS_STACK.set((lowest, calls.wrapping_add(1)));
+    Ok(calls % (1 << 14) == 1)
+}
+
+/// Threads can have much smaller stacks than the main one, and only the system knows how large
+/// they are. Some room is left for what a function calls, such as `print`.
+#[cold]
+fn py_stack_end(here: usize) -> usize {
+    const ROOM: usize = 128 * 1024;
+    let left = stacker::remaining_stack().unwrap_or(1024 * 1024);
+    here.saturating_sub(left)
+        .saturating_add(ROOM.min(left / 2))
+        .max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -5383,6 +5565,55 @@ mod tests {
     }
 
     #[test]
+    fn impossible_allocations_are_errors() {
+        assert_eq!(py_check_memory(10, 8), Ok(()));
+        let failed = Err(CoreError::Memory(String::new()));
+        assert_eq!(py_check_memory(usize::MAX, 8), failed);
+        assert_eq!(py_check_memory(1 << 58, 8), failed);
+        assert!(py_list_repeat(&[0_i64], 1 << 58).is_err());
+        assert!(py_collect(0..i64::MAX).is_err());
+        assert!(py_collect(PyRange::new(i64::MAX, i64::MIN, -1).unwrap()).is_err());
+    }
+
+    #[test]
+    fn ranges_know_their_length() {
+        for (start, stop, step) in [(0, 10, 3), (10, 0, -3), (5, 5, 1), (0, 9, 3), (1, 0, 1)] {
+            let range = PyRange::new(start, stop, step).unwrap();
+            let (low, high) = range.size_hint();
+            assert_eq!(high, Some(low));
+            assert_eq!(range.count(), low);
+        }
+    }
+
+    #[test]
+    fn parts_cover_a_range() {
+        for (start, stop) in [
+            (0, 0),
+            (-5, 9000),
+            (0, 4096),
+            (i64::MAX - 5000, i64::MAX),
+            (3, 1),
+        ] {
+            let all: Vec<i64> = PyParts::new(start, stop).flatten().collect();
+            assert_eq!(all, (start..stop).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn floats_print_like_cpython() {
+        assert_eq!(
+            py_float_str(-855_344_932_257_178.0 - 0.25),
+            "-855344932257178.2"
+        );
+        assert_eq!(
+            py_float_str(8_388_608.0 + 1.0 / 1024.0),
+            "8388608.000976562"
+        );
+        assert_eq!(py_float_str(0.1), "0.1");
+        assert_eq!(py_float_str(1e16), "1e+16");
+    }
+
+    #[test]
     fn long_chains_do_not_overflow_the_stack() {
         let mut head: Option<Item> = None;
         for value in 0..1_000_000 {
@@ -5495,7 +5726,7 @@ mod tests {
         assert_eq!(py_int_bit_length(-37), 6);
         assert_eq!(py_int_bit_count(-7), 3);
         assert_eq!(py_str_title("hello world"), "Hello World");
-        assert_eq!(py_str_center("ab", 5), "  ab ");
+        assert_eq!(py_str_center("ab", 5).unwrap(), "  ab ");
         assert!(py_str_isdigit("²3"));
         assert!(!py_str_isdigit("½"));
         assert_eq!(

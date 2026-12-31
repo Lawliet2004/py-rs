@@ -67,6 +67,7 @@ SUPPORT_FUNCTIONS = frozenset(
         "py", "drop", "map_err", "check_distinct", "fill_set", "inexact", "kept_order", "mismatch",
         "reaches", "set_parts", "set_table", "write_rows", "np_call", "python_error",
         "python_error_is", "take_python_error", "hash_unordered", "set_python_version",
+        "take_interrupt",
     }
 )  # fmt: skip
 
@@ -735,6 +736,52 @@ ARRAY_HELPER_DEFS: dict[str, str] = {
         })
         .map_err(python_error)
     }""",
+    "py_check_signals": """\
+    thread_local! {
+        /// When this thread last looked for signals, and whether Python handles them on it.
+        static SIGNALS: std::cell::Cell<(Option<std::time::Instant>, Option<bool>)> =
+            const { std::cell::Cell::new((None, None)) };
+        static INTERRUPT: std::cell::RefCell<Option<pyo3::PyErr>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The exception that a signal handler raised while compiled code ran.
+    pub fn take_interrupt() -> Option<pyo3::PyErr> {
+        INTERRUPT.with_borrow_mut(Option::take)
+    }
+
+    /// Let Python handle Ctrl-C and other signals. Loops call this every few thousand steps.
+    #[cold]
+    #[inline(never)]
+    fn py_check_signals() -> Result<(), CoreError> {
+        use pyo3::types::PyAnyMethods;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+        let (last, mut main) = SIGNALS.get();
+        if main == Some(false) {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let Some(last) = last else {
+            SIGNALS.set((Some(now), main));
+            return Ok(());
+        };
+        if now.duration_since(last) < PAUSE {
+            return Ok(());
+        }
+        let handled = pyo3::Python::attach(|py| {
+            if main.is_none() {
+                let threading = pyo3::types::PyModule::import(py, "threading")?;
+                let first = threading.call_method0("main_thread")?.getattr("ident")?;
+                main = Some(threading.call_method0("get_ident")?.eq(first)?);
+            }
+            py.check_signals()
+        });
+        SIGNALS.set((Some(std::time::Instant::now()), main));
+        handled.map_err(|err| {
+            INTERRUPT.set(Some(err));
+            CoreError::Interrupt(String::new())
+        })
+    }""",
     # The accessors below leave the check of the bounds to ndarray, and ask this one only for the
     # error: a second check before each access makes kernels such as convolutions 3 times slower.
     "py_arr_at": """\
@@ -852,6 +899,7 @@ EXC_TO_VARIANT: dict[str, str] = {
     "ArithmeticError": "Arithmetic",
     "AttributeError": "Attribute",
     "StopIteration": "StopIteration",
+    "MemoryError": "Memory",
 }
 
 EXC_TO_PYO3: dict[str, str] = {
@@ -870,6 +918,7 @@ EXC_TO_PYO3: dict[str, str] = {
     "ArithmeticError": "pyo3::exceptions::PyArithmeticError",
     "AttributeError": "pyo3::exceptions::PyAttributeError",
     "StopIteration": "pyo3::exceptions::PyStopIteration",
+    "MemoryError": "pyo3::exceptions::PyMemoryError",
 }
 
 # An exception whose class lives in a Python module, looked up there as `raise` would.

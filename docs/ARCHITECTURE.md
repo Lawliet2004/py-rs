@@ -111,6 +111,8 @@ py-rs/
 ## 4. Architecture Highlights
 
 - **Pure Core + Thin Boundary**: `core_impl` uses PyO3 only to call Python (`print`, `random`, some NumPy functions) and enforces `#![forbid(unsafe_code)]`; `#[pymodule]` handles `#[pyclass]` wrappers, `FromPyObject`/`IntoPyObject` unions, zero-copy `rust-numpy` views, `py.detach` GIL release, and `CoreError` -> `PyErr` mapping.
+- **Safe Limits**: `py_check_memory` turns allocations that cannot work into `MemoryError`, `py_check_recursion` compares the stack pointer with the real end of the thread's stack (from the `stacker` crate), and long loops call `py_check_signals` every 4096 steps. Loops that end with a container, or index one with their own variable, skip that (`_may_run_long` in `codegen/rust.py`).
+- **NumPy Borrows Keep the GIL**: functions that borrow arrays run without `py.detach`, unless `nogil_arrays` is set.
 - **Flow-Sensitive Move & Borrow Analysis (`src/pyrs/frontend/moves.py`)**: Infers `BORROW` (`&T`), `BORROW_MUT` (`&mut T`), and `OWNED` (`T`) parameter modes across the module call graph and rejects use-after-move and silent boundary container mutations.
 - **Labeled-Block Exception Lowering**: `try`/`except`/`else`/`finally` compiles to labeled Rust blocks with an error-sink stack so `return`/`break`/`continue` work natively without closures.
 - **Distribution (`src/pyrs/builder/packaging.py`, `src/pyrs/stubs.py`)**: `pyrs eject` and `pyrs wheel` emit maturin-ready PyO3 crates with `.pyi` typing stubs and `abi3-py311` wheels.

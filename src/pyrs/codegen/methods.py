@@ -161,7 +161,7 @@ class _MethodsMixin:
         if method == "count":
             ref_q = self._emit_ref_expr(expr.receiver, checked=checked)
             val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-            return f"(({ref_q}).iter().filter(|x| *x == {val_ref}).count() as i64)"
+            return f"(({ref_q}).iter().filter(|__x| *__x == {val_ref}).count() as i64)"
         place = self._emit_place_mut(expr.receiver, checked=checked)
         if method == "clear":
             return f"({place}).clear()"
@@ -204,7 +204,7 @@ class _MethodsMixin:
             if method == "count":
                 ref_xs = self._emit_ref_expr(expr.receiver, checked=checked)
                 val_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"(({ref_xs}).iter().filter(|x| *x == {val_ref}).count() as i64)"
+                return f"(({ref_xs}).iter().filter(|__x| *__x == {val_ref}).count() as i64)"
             return self._emit_list_mutation(expr, checked=checked)
 
         if isinstance(expr.receiver.ty, SetType):
@@ -315,7 +315,7 @@ class _MethodsMixin:
             if method == "center":
                 helper = self._use_helper("py_str_center")
                 w = self._emit_expr(expr.args[0], checked=checked)
-                return f"{helper}({ref_s}, {w})"
+                return self._prop(f"{helper}({ref_s}, {w})")
             if method == "rpartition":
                 helper = self._use_helper("py_str_rpartition")
                 sep_ref = self._emit_ref_expr(expr.args[0], checked=checked)
@@ -333,7 +333,8 @@ class _MethodsMixin:
             if method == "replacen":
                 old, new = (self._emit_str_view(a, checked=checked) for a in expr.args[:2])
                 count = self._emit_expr(expr.args[2], checked=checked)
-                return f"{self._use_helper('py_str_replacen')}({ref_s}, {old}, {new}, {count})"
+                helper = self._use_helper("py_str_replacen")
+                return self._prop(f"{helper}({ref_s}, {old}, {new}, {count})")
             if method.startswith("pad"):
                 width = self._emit_expr(expr.args[0], checked=checked)
                 fill = self._emit_str_view(expr.args[1], checked=checked)
@@ -345,7 +346,8 @@ class _MethodsMixin:
                 return self._prop(f"{self._use_helper('py_str_rsplitn')}({ref_s}, {sep}, {limit})")
             if method in ("splitn_ws", "expandtabs"):
                 n = self._emit_expr(expr.args[0], checked=checked)
-                return f"{self._use_helper(f'py_str_{method}')}({ref_s}, {n})"
+                call = f"{self._use_helper(f'py_str_{method}')}({ref_s}, {n})"
+                return call if method == "splitn_ws" else self._prop(call)
             if method == "isspace":
                 helper = self._use_helper("py_is_space")
                 return f"(!({ref_s}).is_empty() && ({ref_s}).chars().all({helper}))"
@@ -368,19 +370,20 @@ class _MethodsMixin:
             if method == "replace":
                 a0_ref = self._emit_ref_expr(expr.args[0], checked=checked)
                 a1_ref = self._emit_ref_expr(expr.args[1], checked=checked)
-                return f"({ref_s}).replace(({a0_ref}).as_str(), ({a1_ref}).as_str())"
+                helper = self._use_helper("py_str_replace")
+                return self._prop(f"{helper}({ref_s}, {a0_ref}, {a1_ref})")
             if method == "zfill":
                 helper = self._use_helper("py_str_zfill")
                 w = self._emit_expr(expr.args[0], checked=checked)
-                return f"{helper}({ref_s}, {w})"
+                return self._prop(f"{helper}({ref_s}, {w})")
             if method == "ljust":
                 helper = self._use_helper("py_str_ljust")
                 w = self._emit_expr(expr.args[0], checked=checked)
-                return f"{helper}({ref_s}, {w})"
+                return self._prop(f"{helper}({ref_s}, {w})")
             if method == "rjust":
                 helper = self._use_helper("py_str_rjust")
                 w = self._emit_expr(expr.args[0], checked=checked)
-                return f"{helper}({ref_s}, {w})"
+                return self._prop(f"{helper}({ref_s}, {w})")
             if method == "partition":
                 helper = self._use_helper("py_str_partition")
                 sep_ref = self._emit_ref_expr(expr.args[0], checked=checked)
@@ -397,7 +400,7 @@ class _MethodsMixin:
                 return self._prop(f"{helper}({ref_s}, {arg_ref})")
             if method == "join":
                 arg_ref = self._emit_ref_expr(expr.args[0], checked=checked)
-                return f"({arg_ref}).join(({ref_s}).as_str())"
+                return self._prop(f"{self._use_helper('py_str_join')}({ref_s}, {arg_ref})")
 
         if isinstance(expr.receiver.ty, DictType):
             if method == "copy":

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-COMPILER_VERSION = "1.2.0"
+COMPILER_VERSION = "1.2.1"
 
 
 @dataclass(frozen=True)
@@ -81,8 +81,9 @@ def _runtime_content_hash() -> str:
     """Hash runtime crate sources so edits invalidate cached compiled modules."""
     crate = RUNTIME_DIR / "pyrs_rt"
     template = RUNTIME_DIR / "pyrs_template"
+    modules = [RUNTIME_DIR / "arrays.rs", RUNTIME_DIR / "bytes.rs"]
     return _hash_files(
-        [crate / "Cargo.toml", *(crate / "src").rglob("*.rs"), template / "Cargo.lock"]
+        [crate / "Cargo.toml", *(crate / "src").rglob("*.rs"), template / "Cargo.lock", *modules]
     )
 
 
@@ -106,6 +107,7 @@ def compute_cache_key(
     compat_mode: str = "strict",
     source_name: str = "",
     exports: frozenset[str] | None = None,
+    nogil_arrays: bool = False,
 ) -> str:
     """Hash normalized AST plus toolchain/ABI/runtime identity into a deterministic cache key."""
     # Line numbers and the file name end up in the binary only when locations are requested.
@@ -124,6 +126,7 @@ def compute_cache_key(
             f"use_runtime_crate={int(use_runtime_crate)}",
             f"rt_hash={rt_hash}",
             f"source_locations={int(source_locations)}",
+            f"nogil_arrays={int(nogil_arrays)}",
             f"compat_mode={compat_mode}",
             f"source_name={source_name if source_locations else ''}",
             f"exports={sorted(exports) if exports is not None else 'public'}",

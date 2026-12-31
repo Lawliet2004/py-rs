@@ -1,6 +1,6 @@
 # Roadmap state
 
-Updated 2026-12-27, version 1.2.0. "Done" means compiled, tested against CPython on Python 3.12 to
+Updated 2026-12-31, version 1.2.1. "Done" means compiled, tested against CPython on Python 3.12 to
 3.14, and documented in [LANGUAGE.md](LANGUAGE.md).
 
 | Wave | Scope | State | What is missing |
@@ -11,7 +11,7 @@ Updated 2026-12-27, version 1.2.0. "Done" means compiled, tested against CPython
 | 3 | Classes, inheritance, generics, `with`, `match`, exceptions | Mostly done | Metaclasses, `ExceptionGroup`, `__exit__` that stops an exception, `IntEnum`, `TypedDict` |
 | 4 | Projects of several files | Partly done | `pyrs run`, standalone programs |
 | 5 | Dynamic values (`Any`), inference without annotations | Not started | A function without annotations stays on CPython |
-| 6 | `async`, threads | Not started | Compiled functions release the GIL, so Python threads run them in parallel |
+| 6 | `async`, threads | Not started | Compiled functions release the GIL, so Python threads run them in parallel; with NumPy arguments only if `nogil_arrays` is set |
 | 7 | Standard library in Rust | Partly done | `re`, `json`, `datetime`, `decimal`, `struct`, `hashlib` and others |
 | 8 | Files, network, databases | CPython only | `open()` and similar calls stay on CPython |
 | 9 | Third-party libraries | NumPy only | NumPy arrays of more than two dimensions; every other library stays on CPython |
@@ -23,5 +23,7 @@ Updated 2026-12-27, version 1.2.0. "Done" means compiled, tested against CPython
    `accelerate()`, also from other files. Today such functions stay on CPython.
 2. `re` with literal patterns and `json.dumps`.
 3. Module variables that change (`global`).
-4. Cheaper passing of large lists, bounds checks and text loops.
-5. An external security review of the build cache, which loads native code.
+4. Cheaper passing of large lists, bounds checks and text loops. `s[i]` in a loop over a long text,
+   and reading rows of a `list[dict[...]]`, are slower than CPython today.
+5. Loading prebuilt modules on machines without `rustc`.
+6. An external security review of the build cache, which loads native code.

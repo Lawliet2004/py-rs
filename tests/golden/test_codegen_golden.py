@@ -23,12 +23,103 @@ mod core_impl {
         ZeroDivision(String),
         Value(String),
         Overflow(String),
+        Interrupt(String),
+    }
+
+    /// How many steps loops take before they look for signals, such as Ctrl-C.
+    pub const PY_STEPS: u32 = 4096;
+
+    /// Take `by` steps from those that are left; whether it is time to look for signals.
+    #[inline]
+    pub fn py_is_due(left: &mut u32, by: u32) -> bool {
+        let rest = left.checked_sub(by);
+        *left = rest.unwrap_or(PY_STEPS);
+        rest.is_none()
+    }
+
+    /// `start..stop` in parts of at most 4096 steps, so that the steps themselves need no counter.
+    pub struct PyParts {
+        next: i64,
+        stop: i64,
+    }
+
+    impl PyParts {
+        #[inline]
+        pub fn new(start: i64, stop: i64) -> Self {
+            Self { next: start, stop }
+        }
+    }
+
+    impl Iterator for PyParts {
+        type Item = std::ops::Range<i64>;
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.next >= self.stop {
+                return None;
+            }
+            let part = self.next..self.stop.min(self.next.saturating_add(4096));
+            self.next = part.end;
+            Some(part)
+        }
+    }
+
+    thread_local! {
+        /// When this thread last looked for signals, and whether Python handles them on it.
+        static SIGNALS: std::cell::Cell<(Option<std::time::Instant>, Option<bool>)> =
+            const { std::cell::Cell::new((None, None)) };
+        static INTERRUPT: std::cell::RefCell<Option<pyo3::PyErr>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The exception that a signal handler raised while compiled code ran.
+    pub fn take_interrupt() -> Option<pyo3::PyErr> {
+        INTERRUPT.with_borrow_mut(Option::take)
+    }
+
+    /// Let Python handle Ctrl-C and other signals. Loops call this every few thousand steps.
+    #[cold]
+    #[inline(never)]
+    fn py_check_signals() -> Result<(), CoreError> {
+        use pyo3::types::PyAnyMethods;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+        let (last, mut main) = SIGNALS.get();
+        if main == Some(false) {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let Some(last) = last else {
+            SIGNALS.set((Some(now), main));
+            return Ok(());
+        };
+        if now.duration_since(last) < PAUSE {
+            return Ok(());
+        }
+        let handled = pyo3::Python::attach(|py| {
+            if main.is_none() {
+                let threading = pyo3::types::PyModule::import(py, "threading")?;
+                let first = threading.call_method0("main_thread")?.getattr("ident")?;
+                main = Some(threading.call_method0("get_ident")?.eq(first)?);
+            }
+            py.check_signals()
+        });
+        SIGNALS.set((Some(std::time::Instant::now()), main));
+        handled.map_err(|err| {
+            INTERRUPT.set(Some(err));
+            CoreError::Interrupt(String::new())
+        })
     }
 
     pub fn sum_to_n(n: i64) -> Result<i64, CoreError> {
+        let mut __pyrs_steps: u32 = PY_STEPS;
         let mut total: i64 = 0_i64;
-        for i in 0_i64..n {
-            total += i;
+        for __pyrs_part_0 in PyParts::new(0_i64, n) {
+            if py_is_due(&mut __pyrs_steps, (__pyrs_part_0.end - __pyrs_part_0.start) as u32) {
+                py_check_signals()?;
+            }
+            for i in __pyrs_part_0 {
+                total += i;
+            }
         }
         Ok(total)
     }
@@ -37,7 +128,7 @@ mod core_impl {
 #[pyo3::pymodule]
 mod golden_sum {
     use super::core_impl::{self, CoreError};
-    use pyo3::exceptions::{PyOverflowError, PyValueError, PyZeroDivisionError};
+    use pyo3::exceptions::{PyKeyboardInterrupt, PyOverflowError, PyValueError, PyZeroDivisionError};
     use pyo3::prelude::*;
 
     fn map_err(err: CoreError) -> PyErr {
@@ -45,6 +136,8 @@ mod golden_sum {
             CoreError::ZeroDivision(msg) => PyZeroDivisionError::new_err(msg),
             CoreError::Value(msg) => PyValueError::new_err(msg),
             CoreError::Overflow(msg) => PyOverflowError::new_err(msg),
+            CoreError::Interrupt(msg) => core_impl::take_interrupt()
+                .unwrap_or_else(|| PyKeyboardInterrupt::new_err(msg)),
         }
     }
 

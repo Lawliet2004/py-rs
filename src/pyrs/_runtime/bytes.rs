@@ -1,5 +1,5 @@
 //! `bytes` and `bytearray`, kept as lists of numbers from 0 to 255.
-use super::CoreError;
+use super::{CoreError, py_check_memory};
 
 fn value(text: &str) -> CoreError {
     CoreError::Value(text.to_string())
@@ -19,7 +19,11 @@ pub fn from_items(items: &[i64], kind: &str) -> Result<Vec<i64>, CoreError> {
 }
 
 pub fn zeros(n: i64) -> Result<Vec<i64>, CoreError> {
-    if n < 0 { Err(value("negative count")) } else { Ok(vec![0; n as usize]) }
+    if n < 0 {
+        return Err(value("negative count"));
+    }
+    py_check_memory(n as usize, size_of::<i64>())?;
+    Ok(vec![0; n as usize])
 }
 
 fn position(len: usize, index: i64, text: &str) -> Result<usize, CoreError> {
@@ -156,20 +160,22 @@ pub fn words(b: &[i64]) -> Vec<Vec<i64>> {
     b.split(is_space).filter(|w| !w.is_empty()).map(<[i64]>::to_vec).collect()
 }
 
-pub fn join(sep: &[i64], parts: &[Vec<i64>]) -> Vec<i64> {
-    parts.join(sep)
+pub fn join(sep: &[i64], parts: &[Vec<i64>]) -> Result<Vec<i64>, CoreError> {
+    py_check_memory(parts.len(), size_of_val(sep))?;
+    Ok(parts.join(sep))
 }
 
-pub fn replace(b: &[i64], old: &[i64], new: &[i64]) -> Vec<i64> {
+pub fn replace(b: &[i64], old: &[i64], new: &[i64]) -> Result<Vec<i64>, CoreError> {
     if !old.is_empty() {
-        return pieces(b, old).join(new);
+        return join(new, &pieces(b, old));
     }
+    py_check_memory(b.len() + 1, size_of_val(new))?;
     let mut out = new.to_vec();
     for v in b {
         out.push(*v);
         out.extend_from_slice(new);
     }
-    out
+    Ok(out)
 }
 
 fn strip_where(b: &[i64], left: bool, right: bool, drop: impl Fn(&i64) -> bool) -> Vec<i64> {
@@ -254,6 +260,7 @@ pub fn of_int(n: i64, length: i64, order: &str, signed: bool) -> Result<Vec<i64>
     if i128::from(needed) > bits && !(n == 0 && length == 0) {
         return Err(CoreError::Overflow("int too big to convert".to_string()));
     }
+    py_check_memory(length as usize, size_of::<i64>())?;
     let all = n.to_be_bytes();
     let fill = if n < 0 { 255 } else { 0 };
     let mut out: Vec<i64> = (0..length as usize)

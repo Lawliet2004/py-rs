@@ -340,8 +340,8 @@ class _ArraysMixin:
         assert isinstance(expr.ty, ArrayType)
         value = _cast(args[0], _dtype(expr.args[0].ty), expr.ty.dtype)
         sizes = ", ".join(self._prop(f"arrays::size({n})") for n in args[1:])
-        shape = f"({sizes},)" if len(args) == 2 else f"({sizes})"
-        return f"ndarray::Array{expr.ty.ndim}::from_elem({shape}, {value})"
+        dim = f"ndarray::Ix{expr.ty.ndim}({sizes})"
+        return self._prop(f"arrays::full({dim}, {value})")
 
     def _array_table(
         self, expr: CallExpr, name: str, args: list[str], setup: list[str], *, checked: bool

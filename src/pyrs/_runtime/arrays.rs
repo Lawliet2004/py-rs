@@ -1,6 +1,6 @@
 //! NumPy's array operations, with NumPy's results: the same element types, the same layout of
 //! new arrays, the same order of additions and the same error messages.
-use super::CoreError;
+use super::{CoreError, py_check_memory};
 use ndarray::{Array, ArrayView, ArrayViewMut, Axis, Dimension, Ix1, Ix2, Slice};
 
 fn shape_text(shape: &[usize]) -> String {
@@ -77,6 +77,7 @@ pub fn zip<A: Copy, B: Copy, R, D: Dimension, E: Dimension, O: Dimension>(
     f: impl Fn(A, B) -> R,
 ) -> Result<Array<R, O>, CoreError> {
     let shape: O = dim_of(&joint_shape(a.shape(), b.shape())?);
+    check_shape::<R>(shape.slice())?;
     let orders = [by_column(&a), by_column(&b)];
     let flip = orders.contains(&Some(true)) && !orders.contains(&Some(false));
     let (mut x, mut y) = (spread(&a, &shape)?, spread(&b, &shape)?);
@@ -504,7 +505,29 @@ pub fn count(start: i64, stop: i64, step: i64) -> Result<Array<i64, Ix1>, CoreEr
     }
     let (start, stop, step) = (start as i128, stop as i128, step as i128);
     let n = (stop - start + step - step.signum()) / step;
+    check_shape::<i64>(&[usize::try_from(n.max(0)).unwrap_or(usize::MAX)])?;
     Ok((0..n.max(0)).map(|i| (start + i * step) as i64).collect())
+}
+
+/// Raise `MemoryError` before an array that is too large ends the process.
+fn check_shape<A>(shape: &[usize]) -> Result<(), CoreError> {
+    let filled = shape.iter().filter(|n| **n > 0).try_fold(size_of::<A>(), |all, n| all.checked_mul(*n));
+    if filled.is_none_or(|bytes| bytes > isize::MAX as usize) {
+        return Err(CoreError::Value(
+            "array is too big; `arr.size * arr.dtype.itemsize` is larger than the maximum \
+             possible size."
+                .to_string(),
+        ));
+    }
+    py_check_memory(shape.iter().product(), size_of::<A>()).map_err(|_| {
+        CoreError::Memory(format!("Unable to allocate an array with shape {}", shape_text(shape)))
+    })
+}
+
+/// `np.full(shape, value)`.
+pub fn full<A: Clone, D: Dimension>(shape: D, value: A) -> Result<Array<A, D>, CoreError> {
+    check_shape::<A>(shape.slice())?;
+    Ok(Array::from_elem(shape, value))
 }
 
 pub fn size(n: i64) -> Result<usize, CoreError> {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from pyrs.builder.cache import clean_cache
@@ -119,6 +120,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wheel.add_argument("--debug", action="store_true")
     p_wheel.add_argument("--no-abi3", action="store_true", help="Disable abi3-py311 feature")
 
+    for command in (p_build, p_emit, p_eject, p_wheel):
+        command.add_argument(
+            "--nogil-arrays",
+            action="store_true",
+            help="Release the GIL in functions with NumPy arguments. No other thread may change "
+            "the arrays meanwhile",
+        )
+
     p_clean = sub.add_parser("clean-cache", help="Clear cached compiled modules")
     p_clean.add_argument("--cache-dir", type=Path, default=None, help="Override cache directory")
     p_clean.add_argument(
@@ -143,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                 cache_dir=args.cache_dir,
                 checked_overflow=not args.wrapping_overflow,
                 release=not args.debug,
+                nogil_arrays=args.nogil_arrays,
             )
             total_ms = (time.perf_counter() - t0) * 1000.0
             status = "cache hit" if artifact.cache_hit else "compiled"
@@ -165,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
                 module_name=mod_name,
                 checked_overflow=not args.wrapping_overflow,
             )
-            print(emit_module(module_ir), end="")
+            print(emit_module(replace(module_ir, nogil_arrays=args.nogil_arrays)), end="")
             return 0
 
         if args.command == "check":
@@ -198,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
                 module_name=mod_name,
                 checked_overflow=not args.wrapping_overflow,
             )
+            module_ir = replace(module_ir, nogil_arrays=args.nogil_arrays)
             out = eject_crate(module_ir, args.output_dir, abi3=not args.no_abi3)
             print(f"pyrs: ejected crate '{mod_name}' -> {out}")
             return 0
@@ -211,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                 module_name=mod_name,
                 checked_overflow=not args.wrapping_overflow,
             )
+            module_ir = replace(module_ir, nogil_arrays=args.nogil_arrays)
             whl = build_wheel(
                 module_ir,
                 args.output_dir,

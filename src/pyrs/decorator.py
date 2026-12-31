@@ -68,6 +68,7 @@ def build_file(
     checked_overflow: bool = True,
     wrapping_overflow: bool = False,
     release: bool = True,
+    nogil_arrays: bool = False,
 ) -> CompiledArtifact:
     """Compile an entire typed Python file into a single native `.so`/`.pyd` extension module."""
     effective_checked = False if wrapping_overflow else checked_overflow
@@ -81,6 +82,7 @@ def build_file(
 
     parsed = load_project_file(path)
     module_ir = lower_module(parsed, module_name=mod_name, checked_overflow=effective_checked)
+    module_ir = replace(module_ir, nogil_arrays=nogil_arrays)
     rustc_ver = get_rustc_version()
     cache_key = compute_cache_key(
         parsed.module,
@@ -90,6 +92,7 @@ def build_file(
         use_runtime_crate=_find_runtime_crate() is not None,
         source_locations=_env_source_locations(),
         source_name=str(path),
+        nogil_arrays=nogil_arrays,
     )
     # Include module_name in the key so building the same file under different names stays distinct.
     scoped_key = f"{mod_name}_{cache_key[:24]}"
@@ -115,6 +118,7 @@ def _compile_decorated(
     release: bool,
     fallback: bool = False,
     source_locations: bool = False,
+    nogil_arrays: bool = False,
 ) -> Callable[..., Any]:
     try:
         parsed, name = parse_decorated(fn)
@@ -128,6 +132,7 @@ def _compile_decorated(
             decorated=name,
             home=fn.__module__,
             exact_arguments=fallback and checked_overflow,
+            nogil_arrays=nogil_arrays,
         )
     except (PyrsCompileError, PyrsBuildError, OSError) as exc:
         if fallback:
@@ -164,6 +169,7 @@ def _build_and_load(
     decorated: str | None = None,
     home: str | None = None,
     exact_arguments: bool = False,
+    nogil_arrays: bool = False,
 ) -> tuple[ModuleType, ModuleIR, CompiledArtifact]:
     """Compile a parsed module into an extension named after its content and import it."""
     variant = {f"exceptions from {home}"} if home is not None else set()
@@ -177,6 +183,7 @@ def _build_and_load(
         source_locations=source_locations,
         source_name=parsed.filename,
         exports=exports | variant,
+        nogil_arrays=nogil_arrays,
     )
     module_name = f"pyrs_fn_{cache_key[:16]}"
     module_ir = lower_module(
@@ -187,7 +194,7 @@ def _build_and_load(
         home=home,
         exact_numbers=exact_arguments,
     )
-    module_ir = replace(module_ir, exact_arguments=exact_arguments)
+    module_ir = replace(module_ir, exact_arguments=exact_arguments, nogil_arrays=nogil_arrays)
     if decorated is not None:
         check_classes(module_ir, decorated, parsed.filename)
     artifact = compile_module_ir(
@@ -206,6 +213,7 @@ def build_parsed(
     exports: frozenset[str],
     cache_dir: str | Path | None = None,
     home: str | None = None,
+    nogil_arrays: bool = False,
 ) -> tuple[ModuleType, ModuleIR]:
     """Compile and load `parsed`, exposing the functions named in `exports`."""
     mod, module_ir, _ = _build_and_load(
@@ -217,6 +225,7 @@ def build_parsed(
         source_locations=_env_source_locations(),
         home=home,
         exact_arguments=True,
+        nogil_arrays=nogil_arrays,
     )
     return mod, module_ir
 
@@ -236,6 +245,7 @@ def rust(
     release: bool = True,
     fallback: bool = False,
     source_locations: bool = False,
+    nogil_arrays: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
 
 
@@ -249,12 +259,16 @@ def rust(
     release: bool = True,
     fallback: bool = False,
     source_locations: bool = False,
+    nogil_arrays: bool = False,
 ) -> Any:
     """Compile a strict typed Python function to safe Rust via PyO3 with disk caching.
 
     With `fallback=True` the original function stays available: it is used when compilation is not
     possible, and for calls whose arguments or results Rust cannot represent (such as integers
     beyond 64 bits).
+
+    Functions that take NumPy arrays hold the GIL, as another thread could change the array. With
+    `nogil_arrays=True` they run in parallel, and keeping other threads away is up to the caller.
     """
     effective_checked = False if wrapping_overflow else checked_overflow
     if fn is not None:
@@ -265,6 +279,7 @@ def rust(
             release=release,
             fallback=fallback,
             source_locations=source_locations,
+            nogil_arrays=nogil_arrays,
         )
 
     def decorator(target: Callable[..., Any]) -> Callable[..., Any]:
@@ -275,6 +290,7 @@ def rust(
             release=release,
             fallback=fallback,
             source_locations=source_locations,
+            nogil_arrays=nogil_arrays,
         )
 
     return decorator

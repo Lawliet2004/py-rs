@@ -6,7 +6,7 @@ import re
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 
 from pyrs.codegen.arrays import _ArraysMixin
 from pyrs.codegen.builtins import _BuiltinsMixin
@@ -43,24 +43,39 @@ from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
     RUNS_PYTHON,
     ArrayType,
+    BinOpExpr,
+    BinOpKind,
+    BoolOpExpr,
     ByteArrayType,
     BytesType,
     CallExpr,
     ClassIR,
     ClassType,
+    CompareExpr,
     ConstDeclIR,
     ConstExpr,
     ConstRefExpr,
     ConstructExpr,
+    ContinueStmt,
     DequeType,
+    DictCompExpr,
     DictType,
     Expr,
     ExprStmt,
     FieldAccessExpr,
+    ForDictItemsStmt,
+    ForEachStmt,
+    ForEnumerateStmt,
+    ForRangeStmt,
+    ForZipStmt,
     FrozenSetType,
     FunctionIR,
+    GenReduceExpr,
     IfExpExpr,
+    IfStmt,
+    IndexAssignStmt,
     IndexExpr,
+    ListCompExpr,
     ListType,
     MethodCallExpr,
     ModuleIR,
@@ -70,9 +85,13 @@ from pyrs.ir import (
     PositionExpr,
     PyrsType,
     ReturnStmt,
+    SetCompExpr,
     SetType,
     SomeExpr,
+    SortedCallExpr,
+    StaticMethodCallExpr,
     Stmt,
+    TryStmt,
     TupleLitExpr,
     TupleType,
     Type,
@@ -82,6 +101,7 @@ from pyrs.ir import (
     UnwrapOptExpr,
     VarExpr,
     VarTupleType,
+    WhileStmt,
     called_functions,
     contains_float,
     element_types,
@@ -110,12 +130,40 @@ _VARIANT_TO_PYEXC = {
     "Arithmetic": "PyArithmeticError",
     "Attribute": "PyAttributeError",
     "StopIteration": "PyStopIteration",
+    "Memory": "PyMemoryError",
+    "Interrupt": "PyKeyboardInterrupt",
     "Python": "PyRuntimeError",
 }
 
 
 def _has_var_tuple(ty: PyrsType) -> bool:
     return isinstance(ty, VarTupleType) or any(_has_var_tuple(t) for t in element_types(ty))
+
+
+_STEPS = "__pyrs_steps"
+_COMPREHENSIONS = (ListCompExpr, SetCompExpr, DictCompExpr, GenReduceExpr)
+_LOOPS = (
+    WhileStmt,
+    ForRangeStmt,
+    ForEachStmt,
+    ForEnumerateStmt,
+    ForZipStmt,
+    ForDictItemsStmt,
+    *_COMPREHENSIONS,
+)
+
+# What these contain may not run in every step.
+_MAY_SKIP = (*_LOOPS, IfStmt, TryStmt, IfExpExpr, BoolOpExpr, SortedCallExpr)
+
+
+def _has_few_steps(loop: object) -> bool:
+    """`for i in range(3)`, as in a loop over neighbours."""
+    if not isinstance(loop, ForRangeStmt):
+        return False
+    start, stop = loop.start, loop.stop
+    if not isinstance(start, ConstExpr) or not isinstance(stop, ConstExpr):
+        return False
+    return abs(int(stop.value) - int(start.value)) <= 64  # type: ignore[arg-type]
 
 
 # A variable, a field or a literal: evaluating it does nothing.
@@ -125,6 +173,52 @@ _PLAIN_CODE = re.compile(r"[&*(]*[\w.]+\)*|\(\)")
 def _outside_core(ty: PyrsType) -> str:
     """The Rust type of a parameter as written outside of `core_impl`."""
     return ty.rust_type().replace("SetTable<", "core_impl::SetTable<")
+
+
+def _ends_with_container(loop: ForRangeStmt, row: str | None = None) -> bool:
+    """Whether each step uses `xs[i]`, so that the loop cannot go on after the last element.
+
+    With `row`, whether each step uses an element in this row of an array.
+    """
+    if loop.is_mut:
+        return False
+
+    def is_name(index: object, name: str) -> bool:
+        if isinstance(index, BinOpExpr) and index.op in (BinOpKind.ADD, BinOpKind.SUB):
+            return isinstance(index.right, ConstExpr) and is_name(index.left, name)
+        return isinstance(index, VarExpr) and index.name == name
+
+    def is_position(index: object) -> bool:
+        parts = index.elements if isinstance(index, TupleLitExpr) else (index,)
+        names = [loop.target, *([row] if row is not None else [])]
+        return all(any(is_name(p, name) for p in parts) for name in names)
+
+    def always_indexes(node: object) -> bool:
+        if isinstance(node, tuple):
+            return any(map(always_indexes, node))
+        if not is_dataclass(node) or isinstance(node, _MAY_SKIP):
+            return False
+        if isinstance(node, CompareExpr) and len(node.ops) > 1:
+            return always_indexes(node.left)  # `a < b < xs[i]` stops early
+        if isinstance(node, IndexExpr) and isinstance(node.value.ty, DictType):
+            return False
+        if isinstance(node, IndexAssignStmt) and isinstance(node.container_ty, DictType):
+            return False
+        if isinstance(node, (IndexExpr, IndexAssignStmt)) and is_position(node.index):
+            return True
+        return any(always_indexes(getattr(node, f.name)) for f in fields(node))
+
+    for stmt in loop.body:
+        if always_indexes(stmt):
+            return True
+        if any(isinstance(n, ContinueStmt) for n in walk(stmt)):
+            return False
+    return False
+
+
+def _is_borrowed_array(p: ParamIR) -> bool:
+    """Whether Python threads could change the argument while compiled code reads it."""
+    return isinstance(p.ty, ArrayType) and p.mode != ParamMode.OWNED
 
 
 class _RustEmitter(
@@ -159,10 +253,13 @@ class _RustEmitter(
         self._given: tuple[Expr, str] | None = None
         self._loop_break_flag: str | None = None
         self._loop_label: str | None = None
+        self._break_label: str | None = None  # another one if the loop runs in parts
         self._loop_depth: int = 0
         self._try_label: str | None = None
         self._active_exc_var: str | None = None
         self._finally_stack: list[tuple[tuple[Stmt, ...], int]] = []
+        self._in_function = False
+        self._break_label: str | None = None  # where the loop runs inside of another one
         self._helpers: list[str] = []
         self._helper_set: set[str] = set()
         self._tmp_counter = 0
@@ -247,6 +344,47 @@ class _RustEmitter(
             if self._exc_ancestors(ce.name) & target_set:
                 pats.append(f"CoreError::Custom({ce.exc_id}_u32, _)")
         return " | ".join(pats)
+
+    def _poll(self, loop: object, *, by: str | None = None) -> str:
+        """Code for each step of a loop that looks for signals now and then, such as Ctrl-C."""
+        if not self._in_function or not self._may_run_long(loop):
+            return ""
+        if by is None:
+            calls = any(map(self._calls_function, walk(loop)))
+            by = "256" if calls else "1"  # the functions may have loops of their own
+        due = self._use_helper("py_is_due")
+        check = self._prop(f"{self._use_helper('py_check_signals')}()")
+        return f"if {due}(&mut {_STEPS}, {by}) {{ {check}; }} "
+
+    def _may_run_long(self, loop: object) -> bool:
+        """Whether a loop needs a look at signals: not if it is over a container or a few numbers,
+        and only does simple things."""
+        simple = not isinstance(loop, WhileStmt)
+        if isinstance(loop, ForRangeStmt):
+            simple = _has_few_steps(loop) or _ends_with_container(loop)
+            inner = next((s for s in loop.body if isinstance(s, ForRangeStmt)), None)
+            if not simple and inner is not None and _ends_with_container(inner, loop.target):
+                # `a[i, j]`: both loops together end with the array.
+                others = replace(loop, body=tuple(s for s in loop.body if s is not inner))
+                return self._has_long_parts(others) or self._has_long_parts(inner)
+        if isinstance(loop, _COMPREHENSIONS):
+            simple = not isinstance(loop.iterable, CallExpr) or loop.iterable.func_name != "__range"
+        return not simple or self._has_long_parts(loop)
+
+    def _has_long_parts(self, loop: object) -> bool:
+        return any(
+            self._calls_function(n) or (isinstance(n, _LOOPS) and not _has_few_steps(n))
+            for n in walk(loop)
+            if n is not loop
+        )
+
+    @staticmethod
+    def _calls_function(node: object) -> bool:
+        if isinstance(node, CallExpr):
+            return not node.is_builtin
+        if isinstance(node, StaticMethodCallExpr):
+            return True
+        return isinstance(node, MethodCallExpr) and isinstance(node.receiver.ty, ClassType)
 
     def _bail(self, err_code: str) -> str:
         """Diverging Rust expression that raises `err_code` from the current position."""
@@ -738,6 +876,16 @@ class _RustEmitter(
                     "            CoreError::Python(msg) => core_impl::take_python_error()\n"
                     f"                .unwrap_or_else(|| {exc}::new_err(msg)),"
                 )
+            elif v == "Memory":
+                arms += [  # CPython gives no text
+                    f"            CoreError::Memory(msg) if msg.is_empty() => {exc}::new_err(()),",
+                    f"            CoreError::Memory(msg) => {exc}::new_err(msg),",
+                ]
+            elif v == "Interrupt" and "py_check_signals" in self._helper_set:
+                arms.append(
+                    "            CoreError::Interrupt(msg) => core_impl::take_interrupt()\n"
+                    f"                .unwrap_or_else(|| {exc}::new_err(msg)),"
+                )
             elif v == "KeyRepr":
                 # Rebuild the key so that `exc.args[0]` equals the missing one.
                 arms.append(
@@ -812,8 +960,10 @@ class _RustEmitter(
         array_helpers = [ARRAY_HELPER_DEFS[h] for h in self._helpers if h in ARRAY_HELPER_DEFS]
         if "arrays" in self._helpers:
             array_helpers.append(array_module())
+            self._use_helper("py_check_memory")
         if "bytes" in self._helpers:
             array_helpers.append(byte_module())
+            self._use_helper("py_check_memory")
         core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
         body = "\n".join([*core_blocks, *py_blocks])
 
@@ -855,10 +1005,18 @@ class _RustEmitter(
             {_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"}
             | ({"PyTypeError"} if self._writes_back or self._reads_exactly else set())
         )
+        shared = any(
+            _is_borrowed_array(p)
+            for f in self.module.functions
+            if not f.is_private
+            for p in f.params
+        )
+        # On a Python without a GIL, importing the module switches the GIL on.
+        needs_gil = "(gil_used = true)" if shared and not self.module.nogil_arrays else ""
         lines.extend(
             [
                 "",
-                "#[pyo3::pymodule]",
+                f"#[pyo3::pymodule{needs_gil}]",
                 f"mod {_rust_ident(self.module.name)} {{",
                 "    use super::core_impl::{self, CoreError};",
                 f"    use pyo3::exceptions::{{{', '.join(exc_imports)}}};",
@@ -1088,7 +1246,10 @@ class _RustEmitter(
             else self._py_rust_type(fn.return_ty)
         )
         fname = _function_ident(fn.name)
-        call_expr = f"{py}.detach(|| core_impl::{fname}({call_args})).map_err(map_err)"
+        call = f"core_impl::{fname}({call_args})"
+        if self.module.nogil_arrays or not any(map(_is_borrowed_array, fn.params)):
+            call = f"{py}.detach(|| {call})"
+        call_expr = f"{call}.map_err(map_err)"
         if changed:
             others = [p for p in fn.params if p not in changed and is_mutable(p.ty)]
             places = ", ".join(f"&{_rust_ident(p.name)}" for p in changed)
@@ -1180,7 +1341,10 @@ class _RustEmitter(
             if p.name in fn.cursors:
                 body_lines.append(f"        let mut {_rust_ident(p.name)} = {_rust_ident(p.name)};")
         if fn.name in self._recursive_fns:
-            body_lines.append(f"        {self._use_helper('py_check_recursion')}()?;")
+            deep = self._use_helper("py_check_recursion")
+            look = self._use_helper("py_check_signals")
+            body_lines.append(f"        if {deep}()? {{ {look}()?; }}")
+        self._in_function = True
         for idx, stmt in enumerate(fn.body):
             is_tail = idx == len(fn.body) - 1 and isinstance(stmt, ReturnStmt)
             if is_tail:
@@ -1190,6 +1354,9 @@ class _RustEmitter(
                 )
             else:
                 body_lines.extend(self._emit_stmt(stmt, indent=8, checked=fn.checked_overflow))
+        self._in_function = False
+        if any(_STEPS in line for line in body_lines):
+            body_lines.insert(0, f"        let mut {_STEPS}: u32 = {self._use_helper('PY_STEPS')};")
 
         if fn.return_ty == Type.VOID and (not fn.body or not isinstance(fn.body[-1], ReturnStmt)):
             body_lines.append("        Ok(())")

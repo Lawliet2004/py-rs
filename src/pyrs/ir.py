@@ -13,7 +13,7 @@ RUST_TYPE_NAMES = frozenset(
         "Clone", "Copy", "Debug", "Default", "Drop", "Eq", "Ord", "PartialEq", "PartialOrd",
         "Fn", "FnMut", "FnOnce", "From", "Into", "Iterator", "IntoIterator", "Extend", "Send",
         "Sync", "Sized", "ToString", "ToOwned", "AsRef", "AsMut", "TryFrom", "TryInto",
-        "FormatSpec", "Python", "Bound", "Py", "PyRepr", "PyRange", "PyFloatSum",
+        "FormatSpec", "Python", "Bound", "Py", "PyRepr", "PyRange", "PyParts", "PyFloatSum",
         "SetTable", "Slot", "PyHasher", "SetIter", "SetIntoIter",
     }
 )  # fmt: skip
@@ -1197,6 +1197,7 @@ class ModuleIR:
     uses_numpy: bool = False
     source_filename: str | None = None
     exact_arguments: bool = False  # `1` is no `float`: such calls go back to the Python function
+    nogil_arrays: bool = False  # the caller promises that no thread changes arrays meanwhile
 
 
 # --- Traversal helpers ---

@@ -520,12 +520,14 @@ def accelerate(
     *,
     cache_dir: str | Path | None = None,
     strict: bool = False,
+    nogil_arrays: bool = False,
 ) -> AccelerationReport:
     """Replace every compilable function of a module with a native version.
 
     Pass a module, a module name, or nothing to accelerate the calling module (put the call at the
     end of the file). Functions that use libraries or unsupported syntax are left untouched.
-    With `strict=False`, a missing Rust toolchain only produces a warning.
+    With `strict=False`, a missing Rust toolchain only produces a warning. `nogil_arrays` is
+    explained at `rust`.
     """
     from pyrs.decorator import build_parsed
 
@@ -571,7 +573,11 @@ def accelerate(
         unit = replace(parsed, module=ast.Module(body=body, type_ignores=[]))
         try:
             native, module_ir = build_parsed(
-                unit, exports=frozenset(names), cache_dir=cache_dir, home=module.__name__
+                unit,
+                exports=frozenset(names),
+                cache_dir=cache_dir,
+                home=module.__name__,
+                nogil_arrays=nogil_arrays,
             )
         except (PyrsCompileError, PyrsBuildError, OSError) as exc:
             if strict:

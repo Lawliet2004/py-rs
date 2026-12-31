@@ -87,6 +87,7 @@ def _render_cargo_toml(
     optimize_release: bool = False,
     runtime_crate_path: Path | None = None,
     uses_indexmap: bool = True,
+    uses_stacker: bool = False,
 ) -> str:
     features = ['"extension-module"']
     if uses_indexmap:
@@ -100,6 +101,8 @@ def _render_cargo_toml(
         deps.append(f'pyrs_rt = {{ path = "{escaped_rt}" }}')
     if uses_indexmap:
         deps.append('indexmap = "2"')
+    if uses_stacker:
+        deps.append('stacker = "0.1"')
     if uses_numpy:
         deps.append('numpy = "0.30.0"')
         deps.append('ndarray = "0.17"')
