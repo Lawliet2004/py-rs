@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 from types import ModuleType
 
+from pyrs.builder.cache import verify_cache_safety
 from pyrs.errors import PyrsBuildError
 
 _LOADED_MODULES: dict[tuple[str, Path], ModuleType] = {}
@@ -14,6 +15,7 @@ _LOADED_MODULES: dict[tuple[str, Path], ModuleType] = {}
 
 def load_extension(module_name: str, so_path: Path) -> ModuleType:
     """Load a compiled `.so`/`.pyd` PyO3 extension module and cache it in memory."""
+    verify_cache_safety(so_path)
     resolved = so_path.resolve()
     key = (module_name, resolved)
     cached = _LOADED_MODULES.get(key)

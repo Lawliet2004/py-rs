@@ -300,6 +300,12 @@ def _rewrite_classes(body: list[ast.stmt], fail: Fail) -> list[ast.stmt]:
             replace_class_constants(n, rewriter) if isinstance(n, ast.FunctionDef) else n
             for n in out
         ]
+        for n in out:
+            if isinstance(n, ast.ClassDef):  # `kind: Kind = Kind.A`
+                n.body = [
+                    replace_class_constants(f, rewriter) if isinstance(f, ast.AnnAssign) else f
+                    for f in n.body
+                ]
     return out
 
 

@@ -219,6 +219,8 @@ class _StmtsMixin:
             if not isinstance(stmt.value, TupleLitExpr):
                 val_code = _strip_outer_parens(val_code)
             ident = _rust_ident(stmt.target)
+            if stmt.target in self._fn_globals_written:
+                return [f"{pad}*__g_{ident} = {val_code};"]
             if stmt.is_declaration:
                 mut_kw = _mut(stmt.target, stmt.is_mut)
                 return [f"{pad}let {mut_kw}{ident}: {stmt.target_ty.rust_type()} = {val_code};"]
@@ -447,6 +449,8 @@ class _StmtsMixin:
 
         if isinstance(stmt, AugAssignStmt):
             ident = _rust_ident(stmt.target)
+            is_glob = stmt.target in self._fn_globals_written
+            place = f"(*__g_{ident})" if is_glob else ident
             if isinstance(stmt.target_ty, ListType) and stmt.op == BinOpKind.ADD:
                 grow = MethodCallExpr(
                     VarExpr(stmt.target, stmt.target_ty), "extend", (stmt.value,), Type.VOID
@@ -455,13 +459,13 @@ class _StmtsMixin:
             if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
                 char = self._char_of(stmt.value, checked=checked)
                 if char is not None:
-                    return [f"{pad}{ident}.push({char});"]
+                    return [f"{pad}{place}.push({char});"]
                 if isinstance(stmt.value, (ConstExpr, SliceExpr)):
                     part = self._emit_str_view(stmt.value, checked=checked)
-                    return [f"{pad}{ident}.push_str({part});"]
+                    return [f"{pad}{place}.push_str({part});"]
             rhs = _strip_outer_parens(self._emit_expr(stmt.value, checked=checked))
             if stmt.target_ty == Type.STR and stmt.op == BinOpKind.ADD:
-                return [f"{pad}{ident}.push_str(&({rhs}));"]
+                return [f"{pad}{place}.push_str(&({rhs}));"]
             if (
                 not checked
                 and stmt.target_ty == Type.INT
@@ -475,14 +479,14 @@ class _StmtsMixin:
                     BinOpKind.BIT_XOR,
                 )
             ):
-                return [f"{pad}{ident} {stmt.op.value}= {rhs};"]
+                return [f"{pad}{place} {stmt.op.value}= {rhs};"]
             if stmt.target_ty == Type.FLOAT and stmt.op in (
                 BinOpKind.ADD,
                 BinOpKind.SUB,
                 BinOpKind.MULT,
             ):
                 rhs_f = f"({rhs} as f64)" if stmt.value.ty == Type.INT else rhs
-                return [f"{pad}{ident} {stmt.op.value}= {rhs_f};"]
+                return [f"{pad}{place} {stmt.op.value}= {rhs_f};"]
             synthetic = BinOpExpr(
                 op=stmt.op,
                 left=VarExpr(stmt.target, stmt.target_ty),
@@ -490,7 +494,7 @@ class _StmtsMixin:
                 ty=stmt.target_ty,
             )
             val_code = self._emit_expr(synthetic, checked=checked)
-            return [f"{pad}{ident} = {val_code};"]
+            return [f"{pad}{place} = {val_code};"]
 
         if isinstance(stmt, IfStmt):
             cond = _strip_outer_parens(self._emit_expr(stmt.test, checked=checked))

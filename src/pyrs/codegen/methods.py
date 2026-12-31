@@ -518,10 +518,15 @@ class _MethodsMixin:
             code = self._emit_expr(expr.receiver, checked=checked)
             return f"({code}.is_finite() && {code}.fract() == 0.0)"
 
+        if expr.receiver.ty == Type.RE_MATCH and method in ("group", "start", "end", "span"):
+            recv = self._emit_ref_expr(expr.receiver, checked=checked)
+            arg = self._emit_expr(expr.args[0], checked=checked)
+            return self._prop(f"({recv}).{method}({arg})")
+
         if isinstance(expr.receiver.ty, ClassType):
             if method == "copy":
                 ref_c = self._emit_ref_expr(expr.receiver, checked=checked)
-                return f"(*({ref_c})).clone()"
+                return self._emit_new_copy(f"(*({ref_c})).clone()", expr.ty, deep=False)
             mname = _rust_ident(method)
             args_c = ", ".join(self._emit_expr(a, checked=checked) for a in expr.args)
             if self._is_self_mut(expr.receiver.ty.name, method):

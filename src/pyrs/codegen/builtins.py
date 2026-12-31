@@ -6,6 +6,7 @@ from pyrs.codegen.helpers import (
     _deep_ident,
     _function_ident,
     _rust_ident,
+    _rust_str,
     _strip_outer_parens,
 )
 from pyrs.frontend.effects import are_apart
@@ -390,6 +391,12 @@ class _BuiltinsMixin:
                         taken = self._taken_field(a, self._given[1], checked=checked)
                     arg_strs.append(taken or self._emit_expr(a, checked=checked))
             fname = _function_ident(expr.func_name)
+            if callee is not None:
+                for g in callee.globals_written:
+                    arg_strs.append(f"__g_{_rust_ident(g)}")
+                for g in callee.globals_read:
+                    if g not in callee.globals_written:
+                        arg_strs.append(f"&*__g_{_rust_ident(g)}")
             if (
                 self._has_stack
                 and callee is not None
@@ -433,8 +440,20 @@ class _BuiltinsMixin:
             flush = self._emit_expr(expr.args[1], checked=checked)
             self._use_helper("python_error")
             return self._prop(f"{self._use_helper('py_print')}({text}, {flush})")
+        if name == "__json_dumps":
+            self._use_helper("json_rt")
+            self._use_helper("py_float_str")
+            obj = self._emit_ref_expr(expr.args[0], checked=checked)
+            ea = self._emit_expr(expr.args[1], checked=checked)
+            sk = self._emit_expr(expr.args[2], checked=checked)
+            isep = self._emit_str_view(expr.args[3], checked=checked)
+            ksep = self._emit_str_view(expr.args[4], checked=checked)
+            return f"json_rt::dumps({obj}, {ea}, {sk}, {isep}, {ksep})"
+        if name.startswith("re:"):
+            return self._emit_re_op(expr, checked=checked)
         if name in ("__copy", "__deepcopy"):
-            return self._emit_copied(expr.args[0], checked=checked)
+            made = self._emit_copied(expr.args[0], checked=checked)
+            return self._emit_new_copy(made, expr.ty, deep=name == "__deepcopy")
         if name == "__python":
             return self._emit_python_call(expr, checked=checked)
         if name == "__join_str":
@@ -727,3 +746,41 @@ class _BuiltinsMixin:
             return acc
 
         raise AssertionError(f"Unhandled builtin call: {expr!r}")
+
+    def _emit_re_op(self, expr: CallExpr, *, checked: bool) -> str:
+        """Emit a `re.*` call with a compile-time literal pattern cached in `OnceLock`."""
+        self._use_helper("regex_rt")
+        op = expr.func_name.split(":", 1)[1]
+        assert isinstance(expr.args[0], ConstExpr) and isinstance(expr.args[0].value, str)
+        assert isinstance(expr.args[1], ConstExpr) and isinstance(expr.args[1].value, int)
+        pat = _rust_str(expr.args[0].value)
+        flags = expr.args[1].value
+        re_expr = (
+            "{ static __RE: std::sync::OnceLock<regex_rt::Regex> = std::sync::OnceLock::new(); "
+            f"__RE.get_or_init(|| regex_rt::Regex::new({pat}, {flags})) }}"
+        )
+        if op in ("search", "match", "fullmatch"):
+            method = "match_start" if op == "match" else op
+            text = self._emit_str_view(expr.args[2], checked=checked)
+            return f"{re_expr}.{method}({text})"
+        if op == "findall_str":
+            text = self._emit_str_view(expr.args[2], checked=checked)
+            return f"{re_expr}.findall_str({text})"
+        if op.startswith("findall_tuple:"):
+            k = int(op.split(":")[1])
+            text = self._emit_str_view(expr.args[2], checked=checked)
+            picks = ", ".join("__g.next().unwrap_or_default()" for _ in range(k))
+            return (
+                f"{re_expr}.findall_groups({text}).into_iter().map(|__v| {{ "
+                f"let mut __g = __v.into_iter(); ({picks}) }}).collect::<Vec<_>>()"
+            )
+        if op == "sub":
+            repl = self._emit_str_view(expr.args[2], checked=checked)
+            text = self._emit_str_view(expr.args[3], checked=checked)
+            count = self._emit_expr(expr.args[4], checked=checked)
+            return f"{re_expr}.sub({repl}, {text}, {count})"
+        if op == "split":
+            text = self._emit_str_view(expr.args[2], checked=checked)
+            maxsplit = self._emit_expr(expr.args[3], checked=checked)
+            return f"{re_expr}.split({text}, {maxsplit})"
+        raise AssertionError(f"Unhandled re op: {op}")

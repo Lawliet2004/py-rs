@@ -26,6 +26,7 @@ from pyrs.ir import (
     UnaryOpExpr,
     UnaryOpKind,
     UnionType,
+    contains_any,
     walk,
 )
 
@@ -313,6 +314,12 @@ class _ObjectsMixin:
         return False
 
     def _require_equality(self, ty: PyrsType, node: ast.AST) -> None:
+        if contains_any(ty):
+            raise self._err(
+                node,
+                f"Comparing '{ty}' may call Python __eq__ on arbitrary objects",
+                hint="Use 'is' / 'is not' for identity checks on Any values",
+            )
         if self._holds_array(ty):
             raise self._err(
                 node,

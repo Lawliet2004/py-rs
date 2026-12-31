@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ast
+from typing import TypeGuard
 
-from pyrs.frontend.constants import EXACT_NUMBERS, NotConstant, evaluate, literal
+from pyrs.frontend.constants import EXACT_NUMBERS, NotConstant, evaluate, infer_type, literal
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.types import (
     _make_compile_error,
@@ -12,7 +13,9 @@ from pyrs.frontend.types import (
 from pyrs.ir import (
     MUTATING_METHODS,
     BytesType,
+    ClassType,
     ConstExpr,
+    ConstructExpr,
     DictType,
     Expr,
     FrozenSetType,
@@ -93,6 +96,17 @@ def _parse_dataclass_decorator(
     return None
 
 
+def _is_enum_member(node: ast.expr, ty: ClassType) -> TypeGuard[ast.Call]:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == ty.name
+        and len(node.args) == 2
+        and all(isinstance(a, ast.Constant) for a in node.args)
+        and not node.keywords
+    )
+
+
 def _parse_field_default(
     val_node: ast.expr,
     fty: PyrsType,
@@ -124,6 +138,13 @@ def _parse_field_default(
                 val_node,
                 "field() only supports default_factory=list|dict|set in py-rs",
             )
+    if isinstance(fty, ClassType) and _is_enum_member(val_node, fty):
+        # A member is a constructor call of literals by now, see plain_classes.py.
+        parts = tuple(
+            _parse_field_default(a, infer_type(a.value) or Type.STR, parsed)[0]
+            for a in val_node.args
+        )
+        return ConstructExpr(fty.name, tuple(p for p in parts if p), fty), None
     neg = False
     inner = val_node
     if isinstance(inner, ast.UnaryOp) and isinstance(inner.op, ast.USub):

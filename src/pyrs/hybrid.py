@@ -116,6 +116,7 @@ def _lower(
             replace(parsed, module=module),
             module_name="pyrs_probe",
             exports=exports,
+            home="pyrs_probe" if exports is not None else None,
             exact_numbers=True,
         )
     except PyrsCompileError as exc:
@@ -124,9 +125,14 @@ def _lower(
         return "Function is nested too deeply to analyse"
 
 
-def _accepts(parsed: ParsedSource, body: list[ast.stmt]) -> str | None:
-    """Return None if `body` compiles as a module, else the reason it does not."""
+def _accepts(parsed: ParsedSource, body: list[ast.stmt], name: str | None = None) -> str | None:
+    """Return None if `body` compiles as a module, else the reason it does not.
+
+    A module that only gives away the function `name` can do more with objects of its classes.
+    """
     result = _lower(parsed, body)
+    if isinstance(result, str) and name is not None:
+        result = _lower(parsed, body, frozenset({name}))
     return result if isinstance(result, str) else None
 
 
@@ -178,14 +184,31 @@ def _plan(
     for node in body:
         for name in bound_names(node):
             times_bound[name] = times_bound.get(name, 0) + 1
-    rebound = {n for n, count in times_bound.items() if count > 1}
-    rebound |= {g for n in ast.walk(parsed.module) if isinstance(n, ast.Global) for g in n.names}
+    rebound_top = {n for n, count in times_bound.items() if count > 1}
+    global_names = {
+        g for n in ast.walk(parsed.module) if isinstance(n, ast.Global) for g in n.names
+    }
+    rebound = rebound_top | global_names
+    mutable_globals: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in global_names and node.target.id not in rebound_top:
+                mutable_globals.add(node.target.id)
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in global_names
+            and node.targets[0].id not in rebound_top
+            and isinstance(node.value, (ast.Constant, ast.UnaryOp))
+        ):
+            mutable_globals.add(node.targets[0].id)
 
     # A module needs at least one function to be compiled.
     probe = ast.parse("def pyrs_probe() -> None:\n    pass").body[0]
     shared: list[ast.stmt] = []
     constants: dict[str, Any] = {}
-    opaque: set[str] = set(rebound)
+    opaque: set[str] = set(rebound - mutable_globals)
     for name, const in prepared.constants.items():
         node = as_literal(const)
         if name not in stale and constant_is_safe(parsed, name, node, probe):
@@ -224,10 +247,17 @@ def _plan(
         if isinstance(node, ast.ClassDef) and node.name in usable_classes:
             continue
         names = bound_names(node)
-        usable = (
-            isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.ClassDef))
-            and not names & (rebound | patched)
-            and _accepts(parsed, [*exceptions, node, probe]) is None
+        is_mut_global = bool(names) and names <= mutable_globals and not names & patched
+        usable = isinstance(
+            node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.ClassDef)
+        ) and (
+            (
+                not names & (rebound | patched)
+                and _accepts(parsed, [*exceptions, node, probe]) is None
+            )
+            or (
+                is_mut_global and _accepts(parsed, [*exceptions, node, probe], "pyrs_probe") is None
+            )
         )
         if usable:
             shared.append(node)
@@ -279,7 +309,11 @@ def _plan(
                     reason += f" ({reasons[blocked[0]]})"
             else:
                 body = plan.closure(name)
-                found = _accepts(parsed, [*body, probe] if name in classes else body)
+                found = (
+                    _accepts(parsed, [*body, probe])
+                    if name in classes
+                    else _accepts(parsed, body, name)
+                )
                 if found is None:
                     continue
                 reason = found

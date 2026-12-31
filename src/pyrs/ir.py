@@ -14,7 +14,7 @@ RUST_TYPE_NAMES = frozenset(
         "Fn", "FnMut", "FnOnce", "From", "Into", "Iterator", "IntoIterator", "Extend", "Send",
         "Sync", "Sized", "ToString", "ToOwned", "AsRef", "AsMut", "TryFrom", "TryInto",
         "FormatSpec", "Python", "Bound", "Py", "PyRepr", "PyRange", "PyParts", "PyFloatSum",
-        "SetTable", "Slot", "PyHasher", "SetIter", "SetIntoIter",
+        "SetTable", "Slot", "PyHasher", "SetIter", "SetIntoIter", "PyVal",
     }
 )  # fmt: skip
 
@@ -44,6 +44,8 @@ class Type(StrEnum):
     FLOAT = "float"
     BOOL = "bool"
     STR = "str"
+    ANY = "Any"
+    RE_MATCH = "re.Match"
     VOID = "None"
     UNKNOWN = "?"  # element type of an empty literal until inference pins it down
 
@@ -53,6 +55,8 @@ class Type(StrEnum):
             Type.FLOAT: "f64",
             Type.BOOL: "bool",
             Type.STR: "String",
+            Type.ANY: "PyVal",
+            Type.RE_MATCH: "regex_rt::Match",
             Type.VOID: "()",
             Type.UNKNOWN: "_",
         }[self]
@@ -1119,6 +1123,8 @@ class FunctionIR:
     cache_limit: int | None = None
     method: str | None = None  # "Class.name" if this is a method, see lift.py
     from_python: bool = False  # a method that Python code can call
+    globals_read: tuple[str, ...] = ()  # module-level mutable variables read
+    globals_written: tuple[str, ...] = ()  # module-level mutable variables written
 
     @property
     def title(self) -> str:
@@ -1131,6 +1137,12 @@ class ConstDeclIR:
     name: str
     ty: PyrsType
     value: Expr
+
+
+@dataclass(frozen=True)
+class GlobalVarIR:
+    name: str
+    ty: PyrsType
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1197,8 @@ class ClassIR:
     shows_fields: bool = True
     own_iterator: bool = False  # __iter__ returns the object itself
     shown: str = ""  # its name in the source, if that is a different one
+    home: tuple[str, str] | None = None  # module and name of Python's own class, see mirrors.py
+    keeps_origin: bool = False  # instances remember the Python object they were read from
 
 
 @dataclass(frozen=True)
@@ -1192,10 +1206,12 @@ class ModuleIR:
     name: str
     functions: tuple[FunctionIR, ...]
     constants: tuple[ConstDeclIR, ...] = ()
+    globals: tuple[GlobalVarIR, ...] = ()
     exceptions: tuple[CustomExceptionIR, ...] = ()
     classes: tuple[ClassIR, ...] = ()
     uses_numpy: bool = False
     source_filename: str | None = None
+    home_module: str | None = None
     exact_arguments: bool = False  # `1` is no `float`: such calls go back to the Python function
     nogil_arrays: bool = False  # the caller promises that no thread changes arrays meanwhile
 
@@ -1229,6 +1245,17 @@ def walk(node: object) -> Iterator[object]:
 def called_functions(body: tuple[Stmt, ...]) -> set[str]:
     """Names of module functions called anywhere in `body`."""
     return {n.func_name for n in walk(body) if isinstance(n, CallExpr) and not n.is_builtin}
+
+
+def contains_any(node: object) -> bool:
+    """Whether `Type.ANY` appears anywhere inside a type or IR node."""
+    if node == Type.ANY:
+        return True
+    if isinstance(node, tuple):
+        return any(contains_any(item) for item in node)
+    if is_dataclass(node) and not isinstance(node, type):
+        return any(contains_any(getattr(node, f.name)) for f in fields(node))
+    return False
 
 
 def contains_float(ty: PyrsType) -> bool:
@@ -1376,7 +1403,7 @@ def is_mutable(ty: PyrsType) -> bool:
         return not ty.frozen
     if isinstance(ty, FrozenSetType):
         return is_mutable(ty.elem)
-    return isinstance(ty, (ListType, DictType, SetType, ArrayType))
+    return ty == Type.ANY or isinstance(ty, (ListType, DictType, SetType, ArrayType))
 
 
 def element_types(ty: PyrsType) -> tuple[PyrsType, ...]:

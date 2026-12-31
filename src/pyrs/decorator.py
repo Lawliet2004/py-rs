@@ -10,11 +10,17 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, overload
 
-from pyrs.builder.cache import compute_cache_key
+from pyrs.builder.cache import (
+    compute_cache_key,
+    compute_prebuilt_key,
+    find_prebuilt_so,
+)
 from pyrs.builder.cargo import (
     CompiledArtifact,
     _find_runtime_crate,
+    _no_build_mode,
     compile_module_ir,
+    extension_suffix,
     get_rustc_version,
 )
 from pyrs.builder.loader import load_extension
@@ -174,18 +180,19 @@ def _build_and_load(
     """Compile a parsed module into an extension named after its content and import it."""
     variant = {f"exceptions from {home}"} if home is not None else set()
     variant |= {"exact arguments"} if exact_arguments else set()
-    cache_key = compute_cache_key(
+    use_rt = _find_runtime_crate() is not None
+    profile = "release" if release else "debug"
+    prebuilt_key = compute_prebuilt_key(
         parsed.module,
         checked_overflow=checked_overflow,
-        rustc_version=get_rustc_version(),
-        profile="release" if release else "debug",
-        use_runtime_crate=_find_runtime_crate() is not None,
+        profile=profile,
+        use_runtime_crate=use_rt,
         source_locations=source_locations,
         source_name=parsed.filename,
         exports=exports | variant,
         nogil_arrays=nogil_arrays,
     )
-    module_name = f"pyrs_fn_{cache_key[:16]}"
+    module_name = f"pyrs_fn_{prebuilt_key[:16]}"
     module_ir = lower_module(
         parsed,
         module_name=module_name,
@@ -197,14 +204,51 @@ def _build_and_load(
     module_ir = replace(module_ir, exact_arguments=exact_arguments, nogil_arrays=nogil_arrays)
     if decorated is not None:
         check_classes(module_ir, decorated, parsed.filename)
-    artifact = compile_module_ir(
-        module_ir,
-        cache_key=cache_key,
-        cache_dir=cache_dir,
-        release=release,
-        source_locations=source_locations,
-    )
-    return load_extension(module_name, artifact.so_path), module_ir, artifact
+
+    prebuilt_so = find_prebuilt_so(prebuilt_key, module_name, extension_suffix(), cache_dir)
+    if prebuilt_so is not None:
+        artifact = CompiledArtifact(
+            module_name=module_name,
+            cache_key=prebuilt_key,
+            rust_source=emit_module(
+                module_ir, use_runtime_crate=use_rt, source_locations=source_locations
+            ),
+            crate_dir=prebuilt_so.parent,
+            so_path=prebuilt_so,
+            cache_hit=True,
+            build_time_ms=0.0,
+        )
+    else:
+        if _no_build_mode():
+            from pyrs.errors import PyrsBuildError
+
+            raise PyrsBuildError(
+                f"PYRS_NO_BUILD=1 is set and no prebuilt artifact was found in cache for "
+                f"'{module_name}'"
+            )
+        cache_key = compute_cache_key(
+            parsed.module,
+            checked_overflow=checked_overflow,
+            rustc_version=get_rustc_version(),
+            profile=profile,
+            use_runtime_crate=use_rt,
+            source_locations=source_locations,
+            source_name=parsed.filename,
+            exports=exports | variant,
+            nogil_arrays=nogil_arrays,
+        )
+        artifact = compile_module_ir(
+            module_ir,
+            cache_key=cache_key,
+            prebuilt_key=prebuilt_key,
+            cache_dir=cache_dir,
+            release=release,
+            source_locations=source_locations,
+        )
+    module = load_extension(module_name, artifact.so_path)
+    if any(c.home is not None for c in module_ir.classes):
+        module.__pyrs_forget_classes()  # the module that defines them may have been loaded again
+    return module, module_ir, artifact
 
 
 def build_parsed(

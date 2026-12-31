@@ -45,12 +45,15 @@ def is_rows(ty: PyrsType) -> bool:
     return isinstance(ty, ListType) and isinstance(ty.elem, ListType) and is_immutable(ty.elem.elem)
 
 
-def fixed_params(fn: FunctionIR) -> frozenset[str]:
-    """Container parameters that always name the object the caller passed."""
+def fixed_params(fn: FunctionIR, objects: Callable[[PyrsType], bool]) -> frozenset[str]:
+    """Parameters that always name the object the caller passed, if it can be written back.
+
+    `objects` tells whether that is so for the objects of a class.
+    """
     names = {
         p.name
         for p in fn.params
-        if is_writable(p.ty) or is_rows(p.ty) or isinstance(p.ty, ArrayType)
+        if is_writable(p.ty) or is_rows(p.ty) or isinstance(p.ty, ArrayType) or objects(p.ty)
     }
     for m in find_mutations(fn.body, call_modes=lambda _: (), self_mut=lambda *_: False):
         if m.kind == "rebind":

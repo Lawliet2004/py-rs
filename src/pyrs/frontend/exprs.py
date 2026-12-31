@@ -1383,6 +1383,10 @@ class _ExprsMixin:
                 left == Type.VOID and isinstance(right, OptionalType)
             ):
                 return
+            if (left == Type.ANY and right in (Type.ANY, Type.VOID)) or (
+                right == Type.ANY and left == Type.VOID
+            ):
+                return
             if left == Type.VOID and right == Type.VOID:
                 return
             raise self._err(

@@ -226,6 +226,8 @@ class _ExprsMixin:
                     parts.append(f"{_rust_ident(fld.name)}: {self._boxed(fld.ty)}::new({acode})")
                 else:
                     parts.append(f"{_rust_ident(fld.name)}: {acode}")
+            if cls_ir.keeps_origin:
+                parts.append("__origin: Default::default()")
             return f"{cname} {{ {', '.join(parts)} }}"
 
         if isinstance(expr, FieldAccessExpr):
@@ -283,6 +285,9 @@ class _ExprsMixin:
 
         if isinstance(expr, VarExpr):
             ident = _rust_ident(expr.name)
+            if expr.name in self._fn_globals:
+                g = f"__g_{ident}"
+                return f"(*{g})" if expr.ty.is_copy else f"(*{g}).clone()"
             if expr.name in self._chars:
                 return f"{ident}.to_string()"
             if expr.name in self._cursors:
@@ -690,6 +695,15 @@ class _ExprsMixin:
             if isinstance(right_ty, OptionalType):
                 method = "is_none()" if op == CmpOpKind.IS else "is_some()"
                 return f"({right_code}).{method}"
+            if left_ty == Type.ANY and right_ty == Type.ANY:
+                neg = "!" if op == CmpOpKind.IS_NOT else ""
+                return f"({neg}({left_code}).same({right_code}))"
+            if left_ty == Type.ANY and right_ty == Type.VOID:
+                neg = "!" if op == CmpOpKind.IS_NOT else ""
+                return f"({neg}({left_code}).is_none)"
+            if right_ty == Type.ANY and left_ty == Type.VOID:
+                neg = "!" if op == CmpOpKind.IS_NOT else ""
+                return f"({neg}({right_code}).is_none)"
             answer = "true" if op == CmpOpKind.IS else "false"
             return self._known(answer, left_code, right_code)
         if op in (CmpOpKind.IN, CmpOpKind.NOT_IN):
@@ -747,19 +761,20 @@ class _ExprsMixin:
             return _rust_char(expr.value) if one else None
         if isinstance(expr, VarExpr):
             return _rust_ident(expr.name) if expr.name in self._chars else None
-        if (
-            isinstance(expr, IndexExpr)
-            and isinstance(expr.value, VarExpr)
-            and expr.value.name in self._texts
-        ):
+        if isinstance(expr, IndexExpr) and expr.value.ty == Type.STR:
             byte = self._row_element(expr.value, expr.index)
             if byte is not None:
                 # The text is ASCII. The mask tells rustc too.
                 return f"char::from({byte} & 0x7f)"
-            text = self._texts[expr.value.name]
+            if isinstance(expr.value, VarExpr) and expr.value.name in self._texts:
+                text = self._texts[expr.value.name]
+                ref = self._emit_ref_expr(expr.value, checked=checked)
+                idx = _strip_outer_parens(self._emit_expr(expr.index, checked=checked))
+                return self._prop(f"{text}.at({ref}, {idx})")
+            helper = self._use_helper("py_str_char")
             ref = self._emit_ref_expr(expr.value, checked=checked)
             idx = _strip_outer_parens(self._emit_expr(expr.index, checked=checked))
-            return self._prop(f"{text}.at({ref}, {idx})")
+            return self._prop(f"{helper}({ref}, {idx})")
         return None
 
     def _text_view(self, expr: Expr, *, checked: bool, brief: bool = True) -> str | None:

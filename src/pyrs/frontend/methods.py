@@ -648,6 +648,21 @@ class _MethodsMixin:
                 f"'{inner.id}' may be None here, so '.{method}()' is not safe",
                 hint=f"Check 'if {inner.id} is not None' first",
             )
+        if receiver.ty == Type.RE_MATCH and method in ("group", "start", "end", "span"):
+            if node.keywords or len(node.args) > 1:
+                raise self._err(node, f"re.Match.{method}() expects 0 or 1 positional argument")
+            idx: Expr = ConstExpr(0, Type.INT)
+            if len(node.args) == 1:
+                idx = self._lower_expr(node.args[0], cur_init, expected_ty=Type.INT)
+                if idx.ty != Type.INT:
+                    raise self._err(node.args[0], f"re.Match.{method}() group index must be int")
+            res_ty: PyrsType = (
+                Type.STR
+                if method == "group"
+                else (TupleType((Type.INT, Type.INT)) if method == "span" else Type.INT)
+            )
+            return MethodCallExpr(receiver=receiver, method=method, args=(idx,), ty=res_ty)
+
         raise self._err(
             node,
             f"Type '{receiver.ty}' has no supported method '.{method}()'",

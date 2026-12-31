@@ -347,6 +347,15 @@ class _StmtsMixin:
                 self._define_nested(node, in_branch=in_nested_branch)
             elif isinstance(node, ast.Pass):
                 stmts.append(PassStmt())
+            elif isinstance(node, ast.Global):
+                for gname in node.names:
+                    if gname not in self.module_globals:
+                        raise self._err(
+                            node,
+                            f"Global variable '{gname}' cannot be modified by compiled code",
+                            hint="Declare it at module level with an immutable type",
+                        )
+                    self.declared_globals.add(gname)
             elif isinstance(node, ast.Expr):
                 if _is_docstring_stmt(node):
                     continue

@@ -55,6 +55,7 @@ TYPE_MAP: dict[str, Type] = {
     "float": Type.FLOAT,
     "bool": Type.BOOL,
     "str": Type.STR,
+    "Any": Type.ANY,
     "bytes": BytesType(Type.INT),
     "bytearray": ByteArrayType(Type.INT),
     "None": Type.VOID,

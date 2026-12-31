@@ -39,6 +39,7 @@ from pyrs.frontend.library import (
     load_library,
 )
 from pyrs.frontend.methods import NotAList, _MethodsMixin
+from pyrs.frontend.mirrors import classes_in, mark_mirrors
 from pyrs.frontend.more_methods import _MoreMethodsMixin
 from pyrs.frontend.moves import analyze_moves_and_borrows
 from pyrs.frontend.named_tuples import _NamedTuplesMixin
@@ -71,11 +72,11 @@ from pyrs.ir import (
     ClassType,
     ConstDeclIR,
     ConstExpr,
-    ConstructExpr,
     CustomExceptionIR,
     Expr,
     FieldIR,
     FunctionIR,
+    GlobalVarIR,
     ListType,
     MethodIR,
     ModuleIR,
@@ -122,6 +123,7 @@ class _FunctionLowerer(
         checked_overflow: bool,
         math_imports: MathImports,
         module_consts: dict[str, ConstDeclIR] | None = None,
+        module_globals: dict[str, PyrsType] | None = None,
         module_exceptions: dict[str, CustomExceptionIR] | None = None,
         module_classes: dict[str, ClassMeta] | None = None,
         numpy_aliases: frozenset[str] = frozenset({"np", "numpy"}),
@@ -151,6 +153,8 @@ class _FunctionLowerer(
         self.checked_overflow = checked_overflow
         self.math_imports = math_imports
         self.module_consts: dict[str, ConstDeclIR] = module_consts or {}
+        self.module_globals: dict[str, PyrsType] = module_globals or {}
+        self.declared_globals: set[str] = set()
         self.module_exceptions: dict[str, CustomExceptionIR] = module_exceptions or {}
         self.module_classes: dict[str, ClassMeta] = module_classes or {}
         self.numpy_aliases = numpy_aliases
@@ -230,6 +234,30 @@ class _FunctionLowerer(
         init_vars = set(self.param_names)
         declared_in_scope = set(self.param_names)
 
+        # Pre-scan `global` declarations and module-level mutable globals read without shadowing.
+        local_stores: set[str] = set()
+        for n in ast.walk(self.func):
+            if isinstance(n, ast.Global):
+                for gname in n.names:
+                    if gname not in self.module_globals:
+                        raise self._err(
+                            n,
+                            f"Global variable '{gname}' cannot be modified by compiled code",
+                            hint="Declare it at module level with an immutable type",
+                        )
+                    self.declared_globals.add(gname)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                local_stores.add(n.id)
+        active_globals = {
+            g: ty
+            for g, ty in self.module_globals.items()
+            if g not in self.param_names and (g in self.declared_globals or g not in local_stores)
+        }
+        for g, ty in active_globals.items():
+            self.var_types[g] = ty
+            init_vars.add(g)
+            declared_in_scope.add(g)
+
         # Lower body and determine definite returns + variable mutations/hoisting.
         stmts, _post_init, definitely_returns = self._lower_block(
             body_nodes,
@@ -249,7 +277,9 @@ class _FunctionLowerer(
             )
 
         # Rewrite declaration/mutability flags cleanly now that full mutation info is known.
-        final_stmts = self._finalize_stmts(stmts, declared_so_far=set(self.param_names))
+        final_stmts = self._finalize_stmts(
+            stmts, declared_so_far=set(self.param_names) | set(active_globals)
+        )
 
         if any(has_unknown(t) for n, t in self.var_types.items() if n not in self.captured_names):
             raise _UnresolvedEmpty
@@ -263,6 +293,24 @@ class _FunctionLowerer(
             )
             for name, ty in self.sig.params
         )
+        globals_read: list[str] = []
+        globals_written: list[str] = []
+        if active_globals:
+            from pyrs.ir import AssignStmt, AugAssignStmt, VarExpr, walk
+
+            seen_r: set[str] = set()
+            seen_w: set[str] = set()
+            for ir_node in walk(final_stmts):
+                if isinstance(ir_node, VarExpr) and ir_node.name in active_globals:
+                    seen_r.add(ir_node.name)
+                elif isinstance(ir_node, (AssignStmt, AugAssignStmt)) and (
+                    ir_node.target in self.declared_globals
+                ):
+                    seen_w.add(ir_node.target)
+                    if isinstance(ir_node, AugAssignStmt):
+                        seen_r.add(ir_node.target)
+            globals_read = sorted(seen_r)
+            globals_written = sorted(seen_w)
         return FunctionIR(
             name=self.sig.name,
             params=params,
@@ -270,6 +318,8 @@ class _FunctionLowerer(
             body=final_stmts,
             checked_overflow=self.checked_overflow,
             is_private=self.sig.name.startswith("_"),
+            globals_read=tuple(globals_read),
+            globals_written=tuple(globals_written),
         )
 
 
@@ -391,17 +441,6 @@ class _LoweredFunction:
     lowerer: _FunctionLowerer
 
 
-def _is_enum_member(node: ast.expr, ty: ClassType) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == ty.name
-        and len(node.args) == 2
-        and all(isinstance(a, ast.Constant) for a in node.args)
-        and not node.keywords
-    )
-
-
 def _extract_signature(
     func: ast.FunctionDef,
     parsed: ParsedSource,
@@ -472,15 +511,6 @@ def _extract_signature(
                 known = module_consts[raw.id].value
                 if isinstance(known, ConstExpr):
                     raw = ast.copy_location(ast.Constant(known.value), raw)
-            if isinstance(ty, ClassType) and _is_enum_member(raw, ty):
-                # A member is a constructor call of literals by now, see plain_classes.py.
-                literals = tuple(
-                    _parse_field_default(a, infer_type(a.value) or Type.STR, parsed)[0]
-                    for a in raw.args
-                )
-                if None not in literals:
-                    defaults[arg.arg] = ConstructExpr(ty.name, literals, ty)
-                    continue
             default, factory = _parse_field_default(raw, ty, parsed)
             if default is None or factory is not None:
                 raise err(raw, "Default values must be immutable literals")
@@ -859,6 +889,7 @@ def _lower_prepared(
     library_aliases: dict[str, str] = {}
     dataclass_nodes: list[tuple[ast.ClassDef, bool, bool]] = []
     module_consts: dict[str, ConstDeclIR] = {}
+    module_globals: dict[str, PyrsType] = {}
     module_exceptions: dict[str, CustomExceptionIR] = {}
     math_aliases: set[str] = {"math"}
     math_direct: dict[str, str] = {}
@@ -961,14 +992,35 @@ def _lower_prepared(
                     hint="Use @dataclass for structs or inherit from a built-in exception class",
                 )
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            # Module-level Final constant: `N: Final = 1024` or `N: Final[int] = 1024`
+            # Module-level Final constant: `N: Final = 1024` or `N: Final[int] = 1024`,
+            # or mutable module global (when `home` is set): `COUNT: int = 0`.
             ann = node.annotation
             is_final = (isinstance(ann, ast.Name) and ann.id == "Final") or (
                 isinstance(ann, ast.Subscript)
                 and isinstance(ann.value, ast.Name)
                 and ann.value.id == "Final"
             )
-            if not is_final or node.value is None:
+            if not is_final:
+                if home is not None:
+                    gname = node.target.id
+                    if gname in FORBIDDEN_IDENTS:
+                        raise _make_compile_error(
+                            parsed, node, f"Global variable name '{gname}' is reserved"
+                        )
+                    gty = _parse_type_annotation(
+                        ann, parsed=parsed, fallback_node=ann, allow_none=False
+                    )
+                    plain = gty.inner if isinstance(gty, OptionalType) else gty
+                    if plain in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR):
+                        module_globals[gname] = gty
+                        continue
+                raise _make_compile_error(
+                    parsed,
+                    node,
+                    "Module-level variables must be annotated with Final and initialized",
+                    hint="Example: LIMIT: Final = 1024",
+                )
+            if node.value is None:
                 raise _make_compile_error(
                     parsed,
                     node,
@@ -1018,6 +1070,43 @@ def _lower_prepared(
                         f"Final constant '{cname}' declared '{explicit_ty}' but got '{cty}'",
                     )
             module_consts[cname] = ConstDeclIR(name=cname, ty=cty, value=cval)
+        elif (
+            home is not None
+            and isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, (ast.Constant, ast.UnaryOp))
+        ):
+            gname = node.targets[0].id
+            if gname in FORBIDDEN_IDENTS:
+                raise _make_compile_error(
+                    parsed, node, f"Global variable name '{gname}' is reserved"
+                )
+            val_node = node.value
+            neg = False
+            if isinstance(val_node, ast.UnaryOp) and isinstance(val_node.op, ast.USub):
+                neg = True
+                val_node = val_node.operand
+            if isinstance(val_node, ast.Constant) and val_node.value is not None:
+                raw_v = val_node.value
+                if isinstance(raw_v, bool) and not neg:
+                    module_globals[gname] = Type.BOOL
+                    continue
+                if isinstance(raw_v, int):
+                    module_globals[gname] = Type.INT
+                    continue
+                if isinstance(raw_v, float):
+                    module_globals[gname] = Type.FLOAT
+                    continue
+                if isinstance(raw_v, str) and not neg:
+                    module_globals[gname] = Type.STR
+                    continue
+            raise _make_compile_error(
+                parsed,
+                node,
+                f"Unsupported module-level variable '{gname}'",
+                hint="Annotate mutable globals with int, float, bool, str, or Optional",
+            )
         elif isinstance(node, ast.ImportFrom) and node.module == "math":
             for alias in node.names:
                 known = set(MATH_FUNCTIONS) | MATH_CONSTANTS | load_library("_math_more").keys()
@@ -1323,6 +1412,7 @@ def _lower_prepared(
         exact_numbers=exact_numbers,
         math_imports=math_imports,
         module_consts=module_consts,
+        module_globals=module_globals,
         module_exceptions=module_exceptions,
         module_classes=module_classes,
         numpy_aliases=frozenset(numpy_aliases),
@@ -1422,19 +1512,71 @@ def _lower_prepared(
         if lowered_fn.lowerer.uses_numpy:
             module_uses_numpy = True
     lowered_func_list += _reachable_instances(instances, lowered_func_list, lowered_classes)
+    if module_globals:
+        # Propagate global reads/writes along module call edges until fixed point.
+        from pyrs.ir import called_functions
+
+        by_name = {f.name: f for f in lowered_func_list}
+        reads = {f.name: set(f.globals_read) for f in lowered_func_list}
+        writes = {f.name: set(f.globals_written) for f in lowered_func_list}
+        edges = {f.name: called_functions(f.body) & by_name.keys() for f in lowered_func_list}
+        changed_g = True
+        while changed_g:
+            changed_g = False
+            for name, callees in edges.items():
+                for callee in callees:
+                    if not reads[callee] <= reads[name]:
+                        reads[name] |= reads[callee]
+                        changed_g = True
+                    if not writes[callee] <= writes[name]:
+                        writes[name] |= writes[callee]
+                        changed_g = True
+        lowered_func_list = [
+            replace(
+                f,
+                globals_read=tuple(sorted(reads[f.name])),
+                globals_written=tuple(sorted(writes[f.name])),
+            )
+            for f in lowered_func_list
+        ]
     module_uses_numpy |= instances.uses_numpy
     if exports is not None:
         # Only classes that Python code can get hold of need a Python type.
         visible = _reachable_classes(lowered_func_list, lowered_classes)
         lowered_classes = [replace(c, exported=c.name in visible) for c in lowered_classes]
-    elif linked := {c.name: c for c, *_ in dataclass_nodes if source_of(c, parsed) is not parsed}:
+    # Objects of these classes stay Python's own.
+    generic_names = {n for g in prepared.generics.values() for n in g.copies.values()}
+    homes: dict[str, tuple[str, str]] = {}
+    for c, *_ in dataclass_nodes:
+        where = getattr(c, "pyrs_module", None) or (home if exports is not None else None)
+        if where is not None and c.name not in generic_names:
+            homes[c.name] = (where, getattr(c, "pyrs_name", c.name))
+    if exports is None:
+        # A compiled class would give away copies of what its fields hold.
+        known = {c.name: c for c in lowered_classes}
+        for c in lowered_classes:
+            if c.name not in homes:
+                parts = [f.ty for f in c.fields]
+                parts += [t for m in c.methods for t in (m.return_ty, *(p.ty for p in m.params))]
+                for name in set().union(*(classes_in(t, known) for t in parts)):
+                    homes.pop(name, None)
+    lowered_classes = mark_mirrors(lowered_classes, lowered_func_list, homes)
+    mirrors = {c.name for c in lowered_classes if c.home is not None}
+    linked = {
+        c.name: c
+        for c, *_ in dataclass_nodes
+        if source_of(c, parsed) is not parsed and c.name not in mirrors
+    }
+    if exports is None and linked:
         for name in sorted(_reachable_classes(lowered_func_list, lowered_classes) & linked.keys()):
             raise fail(
                 linked[name],
                 f"'{name}' comes from another file, whose objects a compiled copy cannot stand for",
                 "Pass plain values between Python and compiled functions",
             )
-        lowered_classes = [replace(c, exported=c.name not in linked) for c in lowered_classes]
+        lowered_classes = [
+            replace(c, exported=c.exported and c.name not in linked) for c in lowered_classes
+        ]
     generic_copies = {n for g in prepared.generics.values() for n in g.copies.values()}
     if exports is None and generic_copies:
         for name in sorted(_reachable_classes(lowered_func_list, lowered_classes) & generic_copies):
@@ -1453,9 +1595,11 @@ def _lower_prepared(
         name=module_name,
         functions=tuple(lowered_func_list),
         constants=tuple(module_consts.values()),
+        globals=tuple(GlobalVarIR(name=n, ty=t) for n, t in module_globals.items()),
         exceptions=tuple(module_exceptions.values()),
         classes=tuple(lowered_classes),
         uses_numpy=module_uses_numpy,
         source_filename=parsed.filename,
+        home_module=home,
     )
     return analyze_moves_and_borrows(module_ir, parsed)

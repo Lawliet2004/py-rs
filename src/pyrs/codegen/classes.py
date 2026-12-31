@@ -16,7 +16,9 @@ from pyrs.ir import (
     ClassIR,
     ClassType,
     ConstExpr,
+    ConstructExpr,
     DequeType,
+    Expr,
     ListType,
     MethodCallExpr,
     MethodIR,
@@ -25,6 +27,7 @@ from pyrs.ir import (
     ParamMode,
     PyrsType,
     Type,
+    contains_any,
     element_types,
     py_class_ident,
     walk,
@@ -32,7 +35,7 @@ from pyrs.ir import (
 
 
 def _opaque_repr(ty: PyrsType) -> bool:
-    if isinstance(ty, ArrayType):
+    if isinstance(ty, ArrayType) or ty == Type.ANY:
         return True
     return any(_opaque_repr(t) for t in element_types(ty))
 
@@ -70,7 +73,10 @@ class _ClassesMixin:
             else:
                 rty = fld.ty.rust_type()
             lines.append(f"        pub {fname}: {rty},")
+        if cls.keeps_origin:
+            lines.append("        pub __origin: Origin,")
         lines.append("    }")
+        lines += self._emit_fresh_method(cls)
 
         if cls.methods:
             lines.append("")
@@ -103,7 +109,10 @@ class _ClassesMixin:
         inner = [n for f in cls.fields for n in walk(f.ty) if isinstance(n, ClassType)]
         seen |= {cls.name}
         others = {n.name for n in inner} - seen
-        if any(isinstance(t, ArrayType) for f in cls.fields for t in walk(f.ty)):
+        if any(
+            contains_any(f.ty) or any(isinstance(t, ArrayType) for t in walk(f.ty))
+            for f in cls.fields
+        ):
             return False
         return all(self._is_comparable(self._class_map[n], seen) for n in others)
 
@@ -148,6 +157,11 @@ class _ClassesMixin:
             "            Ok(Self { inner })",
             "        }",
         ]
+
+    def _emit_outside(self, value: Expr) -> str:
+        """A default value, for code outside of `core_impl`."""
+        code = self._emit_expr(value, checked=False)
+        return f"core_impl::{code}" if isinstance(value, ConstructExpr) else code
 
     def _emit_class_attributes(self, cls: ClassIR) -> list[str]:
         """What Python code can read from the class itself, and tuple access for NamedTuple."""
@@ -418,7 +432,7 @@ class _ClassesMixin:
                     new_params.append(f"{fname}: {py_ty}")
                     val_core = self._py_to_core(fld.ty, fname)
                     if fld.default is not None and not isinstance(fld.default, NoneExpr):
-                        def_code = self._emit_expr(fld.default, checked=False)
+                        def_code = self._emit_outside(fld.default)
                         val_core = f"({val_core}).or_else(|| {def_code})"
                 else:
                     new_params.append(f"{fname}: Option<{py_ty}>")
@@ -430,7 +444,7 @@ class _ClassesMixin:
                         def_code = "core_impl::SetTable::new()"
                     else:
                         assert fld.default is not None
-                        def_code = self._emit_expr(fld.default, checked=False)
+                        def_code = self._emit_outside(fld.default)
                     conv = self._py_to_core(fld.ty, "__v")
                     val_core = f"{fname}.map(|__v| {conv}).unwrap_or_else(|| {def_code})"
             else:

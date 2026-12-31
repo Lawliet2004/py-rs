@@ -8,9 +8,10 @@ refused while compiling, with the place in the source and usually a hint. `pyrs.
 the Python function when an argument does not fit exactly: an `int` for a `float`, a `defaultdict`
 for a `dict`, a number beyond 64 bits.
 
-`pyrs.accelerate()` does not replace your classes. A function that takes or returns their objects stays
-on CPython, unless only compiled functions call it. `pyrs build FILE` compiles the classes of the file
-as well; objects of classes from other files cannot cross between Python and compiled code.
+`pyrs.accelerate()` leaves your classes as Python classes, while still compiling functions that take,
+mutate, or return their instances (including classes imported from other files). Python keeps exact
+object identity, and fields modified by compiled code are written back. `pyrs build FILE` compiles
+the classes of the file as well.
 
 ---
 
@@ -27,6 +28,7 @@ as well; objects of classes from other files cannot cross between Python and com
 | `set[T]`, `frozenset[T]` | `SetTable<T>`, `FrozenSet<T>` | A `frozenset` can be a key |
 | `tuple[A, B]`, `tuple[T, ...]` | `(A, B)`, `Vec<T>` | |
 | `T \| None`, `A \| B` | `Option<T>`, an `enum` | Narrowed by `is None`, `isinstance`, `match` and truth |
+| `Any` | `PyVal` | Opaque Python object passed through with identity (`is` / `is None`), usable in containers and class fields |
 | `collections.deque` | `VecDeque<T>` | Only inside of functions and in attributes; `maxlen=` for variables that are not passed on |
 | classes, dataclasses, `NamedTuple`, `Enum` | `struct` + `#[pyclass]` | See section 3 |
 | `Array1[T]`, `Array2[T]`, `NDArray[np.float64]` | `ndarray` views | Not copied; see section 5. `NDArray[...]` means one dimension |
@@ -73,6 +75,8 @@ starred assignment, slice assignment, comprehensions, f-strings, `%` and `.forma
 | `itertools` | `accumulate`, `chain`, `count`, `groupby`, `islice`, `pairwise`, `repeat`; `combinations`, `permutations` and `combinations_with_replacement` of 2 or 3; `product` of 2 or 3 |
 | `functools`, `operator`, `bisect`, `heapq` | `reduce`, `cache`, `lru_cache`; the usual operators; all functions, `nlargest`/`nsmallest` with `key=` |
 | `string`, `sys` | The constants of `string`, `sys.maxsize` |
+| `json` | `json.dumps()` (`ensure_ascii`, `sort_keys`, `separators`) |
+| `re` | `search`, `match`, `fullmatch`, `findall`, `sub`, `split` with literal patterns and constant flags (`IGNORECASE`, `MULTILINE`, `DOTALL`, `ASCII`), plus `Match.group/start/end/span` |
 | `random`, `time`, `statistics` | Run in Python: the same numbers for the same seed, but not faster. `statistics` needs floats for averages |
 
 Other modules can be imported. Only a function that uses them stays on CPython.

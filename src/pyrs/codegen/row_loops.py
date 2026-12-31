@@ -21,6 +21,7 @@ from pyrs.ir import (
     ConstExpr,
     DictCompExpr,
     Expr,
+    FieldAccessExpr,
     ForDictItemsStmt,
     ForEachStmt,
     ForEnumerateStmt,
@@ -114,7 +115,9 @@ class _RowLoopsMixin:
             if far is None:
                 return None
             if place.ty == Type.STR:
-                if not isinstance(place, VarExpr) or place.name not in self._texts:
+                is_text_var = isinstance(place, VarExpr) and place.name in self._texts
+                is_text_field = isinstance(place, FieldAccessExpr) and not place.is_property
+                if not (is_text_var or is_text_field):
                     return None
             elif type(place.ty) is not ListType or not place.ty.elem.is_copy:
                 return None
@@ -177,8 +180,13 @@ class _RowLoopsMixin:
         return frozenset(names), fine
 
     def _is_steady(self, place: Expr, changed: set[str]) -> bool:
-        """Whether a place is `xs`, or `rows[k]` with a `k` that the loop leaves alone."""
-        while isinstance(place, IndexExpr):
+        """Whether a place is `xs`, `self.text`, or `rows[k]` with `k` unchanged by the loop."""
+        while isinstance(place, (IndexExpr, FieldAccessExpr)):
+            if isinstance(place, FieldAccessExpr):
+                if place.is_property:
+                    return False
+                place = place.receiver
+                continue
             if type(place.value.ty) is not ListType:
                 return False
             index = place.index
@@ -212,9 +220,12 @@ class _RowLoopsMixin:
         parts = []
         for row in rows:
             if row.place.ty == Type.STR:
-                assert isinstance(row.place, VarExpr)
                 text = self._emit_ref_expr(row.place, checked=checked)
-                parts.append(f"{self._texts[row.place.name]}.row({text}, {hi}, {row.high})")
+                if isinstance(row.place, VarExpr) and row.place.name in self._texts:
+                    parts.append(f"{self._texts[row.place.name]}.row({text}, {hi}, {row.high})")
+                else:
+                    helper = self._use_helper("py_str_row")
+                    parts.append(f"{helper}({text}, {hi}, {row.high})")
                 continue
             mut = "_mut" if row.written else ""
             helper = self._use_helper(f"py_row{mut}")

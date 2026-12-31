@@ -80,9 +80,9 @@ def test_accelerate_replaces_only_what_compiles(tmp_path: Path) -> None:
     mod = _import(path)
     report = pyrs.accelerate(mod, cache_dir=tmp_path / "cache", strict=True)
 
-    assert report.compiled == ("_sq", "norm", "fact")
+    assert report.compiled == ("_sq", "norm", "fact", "get_x")
     assert "stays in Python" in report.skipped["uses_conf"]
-    assert "'Point'" in report.skipped["get_x"]
+    assert hasattr(mod.get_x, "__pyrs_compiled__")
     assert hasattr(mod.norm, "__pyrs_compiled__")
     assert (mod.norm.__name__, mod.norm.__doc__) == ("norm", "Doc.")
     assert mod.norm([3.0, 4.0]) == 5.0
@@ -99,7 +99,7 @@ def test_report_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     path.write_text(SOURCE)
     assert main(["report", str(path)]) == 0
     out = capsys.readouterr().out
-    assert "3 of 7 top-level functions compile to Rust" in out
+    assert "4 of 7 top-level functions compile to Rust" in out
 
 
 @rust

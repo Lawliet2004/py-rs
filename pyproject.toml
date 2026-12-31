@@ -35,6 +35,8 @@ pyrs = [
     "_runtime/Cargo.lock",
     "_runtime/arrays.rs",
     "_runtime/bytes.rs",
+    "_runtime/json_rt.rs",
+    "_runtime/regex_rt.rs",
     "_runtime/*/Cargo.toml",
     "_runtime/*/Cargo.lock",
     "_runtime/*/src/*.rs",

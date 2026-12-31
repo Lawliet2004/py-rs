@@ -11,6 +11,7 @@ from pyrs.frontend.cursors import find_cursors
 from pyrs.frontend.effects import Effects, are_apart, field_effects
 from pyrs.frontend.in_place import fixed_params, is_rows, is_writable, reshaped_params
 from pyrs.frontend.lift import lift_methods
+from pyrs.frontend.mirrors import holds_containers, is_writable_object
 from pyrs.frontend.parser import ParsedSource
 from pyrs.frontend.places import follow_elements
 from pyrs.frontend.updating import NotUpdatable, drop_unused_self, update_in_place
@@ -1132,8 +1133,16 @@ def _unshared_params(
 def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> ModuleIR:
     mut_class_methods: frozenset[tuple[str, str]] = frozenset()  # methods are functions here
     func_map = {fn.name: fn for fn in module.functions}
+    # Only functions that Python calls write to its objects.
+    writable = {
+        p.ty for fn in module.functions for p in fn.params if is_writable_object(p.ty, module)
+    }
+    fixed = {
+        fn.name: fixed_params(fn, lambda ty: ty in writable and not fn.is_private)  # noqa: B023
+        for fn in module.functions
+    }
     keep = {
-        fn.name: fixed_params(fn)
+        fn.name: fixed[fn.name]
         for fn in module.functions
         if keep_private or fn.method or not fn.is_private
     }
@@ -1144,11 +1153,11 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
         for fn in module.functions
         for p in fn.params
         if modes[fn.name][p.name] == ParamMode.BORROW_MUT
-        and p.name in fixed_params(fn)
+        and p.name in fixed[fn.name]
         and (
             is_writable(p.ty)
-            or isinstance(p.ty, ArrayType)
-            or (is_rows(p.ty) and (fn.name, p.name) not in reshaped)
+            or isinstance(p.ty, (ArrayType, ClassType))
+            or (fn.name, p.name) not in reshaped
         )
     }
 
@@ -1195,6 +1204,15 @@ def _analyze(module: ModuleIR, parsed: ParsedSource, *, keep_private: bool) -> M
                         "modified container, use a NumPy array, or prefix the helper with '_'."
                     ),
                 )
+
+        changed = [p for p in fn.params if fn_modes[p.name] == ParamMode.BORROW_MUT]
+        for p in fn.params:
+            if any(is_writable(c.ty) or is_rows(c.ty) for c in changed if c is not p):
+                if holds_containers(p.ty, module):
+                    raise PyrsCompileError(
+                        f"'{fn.title}' changes a container, which objects in '{p.name}' could hold",
+                        filename=parsed.filename,
+                    )
 
     for fn in module.functions:
         for n in walk(fn.body):

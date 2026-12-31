@@ -15,10 +15,13 @@ from pyrs.frontend.library import (
     unify,
 )
 from pyrs.frontend.narrowing import place_key
+from pyrs.frontend.regex import validate_pattern
 from pyrs.frontend.scopes import free_names, nested_functions
 from pyrs.frontend.types import FuncSig, _make_compile_error, _parse_type_annotation
 from pyrs.ir import (
     ArrayType,
+    ByteArrayType,
+    BytesType,
     CallableType,
     CallExpr,
     ClassType,
@@ -32,6 +35,8 @@ from pyrs.ir import (
     ListType,
     OptionalType,
     PyrsType,
+    SetType,
+    TupleType,
     Type,
     UnionType,
     VarExpr,
@@ -490,6 +495,10 @@ class _CallsMixin:
             return self._lower_deque(node, cur_init, expected_ty)
         if module == "copy" and name in ("copy", "deepcopy"):
             return self._lower_copy(name, node, cur_init)
+        if (module, name) == ("json", "dumps"):
+            return self._lower_json_dumps(node, cur_init)
+        if module == "re":
+            return self._lower_re_call(name, node, cur_init)
         if module == "dataclasses" and name in ("asdict", "astuple"):
             return self._lower_as_parts(name, node, cur_init, expected_ty)
         if (module, name) == ("dataclasses", "replace"):
@@ -535,6 +544,202 @@ class _CallsMixin:
         if not is_mutable(value.ty):
             return value
         return CallExpr(f"__{name}", (value,), value.ty, is_builtin=True)
+
+    @staticmethod
+    def _is_json_serializable(ty: PyrsType) -> bool:
+        if ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR, Type.VOID):
+            return True
+        if isinstance(ty, OptionalType):
+            return _CallsMixin._is_json_serializable(ty.inner)
+        if isinstance(ty, (BytesType, ByteArrayType, DequeType, SetType)):
+            return False
+        if isinstance(ty, ListType):
+            return _CallsMixin._is_json_serializable(ty.elem)
+        if isinstance(ty, TupleType):
+            return 1 <= len(ty.elems) <= 8 and all(
+                _CallsMixin._is_json_serializable(e) for e in ty.elems
+            )
+        if isinstance(ty, DictType):
+            return ty.key == Type.STR and _CallsMixin._is_json_serializable(ty.value)
+        return False
+
+    def _lower_json_dumps(self, node: ast.Call, cur_init: set[str]) -> Expr:
+        """`json.dumps(obj, *, ensure_ascii=True, sort_keys=False, separators=(', ', ': '))`."""
+        if len(node.args) != 1:
+            raise self._err(node, "json.dumps() takes one positional argument here")
+        obj = self._lower_expr(node.args[0], cur_init)
+        if not self._is_json_serializable(obj.ty):
+            raise self._err(
+                node.args[0],
+                f"json.dumps() cannot serialize values of type '{obj.ty}'",
+            )
+        ensure_ascii: Expr = ConstExpr(True, Type.BOOL)
+        sort_keys: Expr = ConstExpr(False, Type.BOOL)
+        item_sep: Expr = ConstExpr(", ", Type.STR)
+        key_sep: Expr = ConstExpr(": ", Type.STR)
+        for kw in node.keywords:
+            if kw.arg == "ensure_ascii":
+                ensure_ascii = self._lower_expr(kw.value, cur_init, expected_ty=Type.BOOL)
+                if ensure_ascii.ty != Type.BOOL:
+                    raise self._err(kw.value, "ensure_ascii must be a bool")
+            elif kw.arg == "sort_keys":
+                sort_keys = self._lower_expr(kw.value, cur_init, expected_ty=Type.BOOL)
+                if sort_keys.ty != Type.BOOL:
+                    raise self._err(kw.value, "sort_keys must be a bool")
+            elif kw.arg == "separators":
+                sep_expr = self._lower_expr(kw.value, cur_init)
+                if (
+                    not isinstance(kw.value, ast.Tuple)
+                    or len(kw.value.elts) != 2
+                    or not isinstance(sep_expr.ty, TupleType)
+                    or sep_expr.ty.elems != (Type.STR, Type.STR)
+                ):
+                    raise self._err(
+                        kw.value, "separators must be a 2-tuple of strings like (',', ':')"
+                    )
+                item_sep = self._lower_expr(kw.value.elts[0], cur_init, expected_ty=Type.STR)
+                key_sep = self._lower_expr(kw.value.elts[1], cur_init, expected_ty=Type.STR)
+            else:
+                raise self._err(kw, f"Unsupported json.dumps() keyword argument '{kw.arg}'")
+        return CallExpr(
+            "__json_dumps",
+            (obj, ensure_ascii, sort_keys, item_sep, key_sep),
+            Type.STR,
+            is_builtin=True,
+        )
+
+    def _const_re_flags(self, node: ast.expr) -> int:
+        """Evaluate a compile-time constant `re` flags expression (e.g. `re.I | re.M`)."""
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+        ):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self._const_re_flags(node.left) | self._const_re_flags(node.right)
+        target = self._library_target(node)
+        if target is not None and target[0] == "re" and target[1] in LIBRARY_CONSTANTS["re"]:
+            return int(LIBRARY_CONSTANTS["re"][target[1]])
+        raise self._err(node, "re flags must be a compile-time constant (e.g. re.IGNORECASE)")
+
+    def _lower_re_call(self, name: str, node: ast.Call, cur_init: set[str]) -> Expr:
+        """Lower `re.search/match/fullmatch/findall/sub/split` with a literal pattern."""
+        if not node.args or not (
+            isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        ):
+            raise self._err(node, f"re.{name}() requires a literal string pattern in py-rs")
+        pattern = node.args[0].value
+        kw_map: dict[str, ast.expr] = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise self._err(kw, f"Unsupported **kwargs in re.{name}()")
+            kw_map[kw.arg] = kw.value
+
+        flags = 0
+        if name in ("search", "match", "fullmatch", "findall"):
+            if len(node.args) < 2 or len(node.args) > 3:
+                raise self._err(node, f"re.{name}() expects 2 or 3 positional arguments")
+            text = self._lower_expr(node.args[1], cur_init, expected_ty=Type.STR)
+            if text.ty != Type.STR:
+                raise self._err(node.args[1], f"re.{name}() text must be str, got '{text.ty}'")
+            if len(node.args) == 3:
+                flags = self._const_re_flags(node.args[2])
+            if "flags" in kw_map:
+                flags = self._const_re_flags(kw_map.pop("flags"))
+            if kw_map:
+                raise self._err(node, f"Unsupported keyword arguments in re.{name}()")
+            try:
+                groups = validate_pattern(pattern, flags)
+            except ValueError as exc:
+                raise self._err(node.args[0], str(exc)) from exc
+            pat_expr = ConstExpr(pattern, Type.STR)
+            flags_expr = ConstExpr(flags, Type.INT)
+            if name in ("search", "match", "fullmatch"):
+                return CallExpr(
+                    f"re:{name}",
+                    (pat_expr, flags_expr, text),
+                    OptionalType(Type.RE_MATCH),
+                    is_builtin=True,
+                )
+            if groups <= 1:
+                return CallExpr(
+                    "re:findall_str",
+                    (pat_expr, flags_expr, text),
+                    ListType(Type.STR),
+                    is_builtin=True,
+                )
+            if groups > 8:
+                raise self._err(node.args[0], "re.findall() supports at most 8 capturing groups")
+            return CallExpr(
+                f"re:findall_tuple:{groups}",
+                (pat_expr, flags_expr, text),
+                ListType(TupleType((Type.STR,) * groups)),
+                is_builtin=True,
+            )
+
+        if name == "sub":
+            if len(node.args) < 3 or len(node.args) > 5:
+                raise self._err(node, "re.sub() expects 3 to 5 positional arguments")
+            repl = self._lower_expr(node.args[1], cur_init, expected_ty=Type.STR)
+            text = self._lower_expr(node.args[2], cur_init, expected_ty=Type.STR)
+            if repl.ty != Type.STR or text.ty != Type.STR:
+                raise self._err(node, "re.sub() replacement and text must be str")
+            count: Expr = ConstExpr(0, Type.INT)
+            if len(node.args) >= 4:
+                count = self._lower_expr(node.args[3], cur_init, expected_ty=Type.INT)
+            if len(node.args) == 5:
+                flags = self._const_re_flags(node.args[4])
+            if "count" in kw_map:
+                count = self._lower_expr(kw_map.pop("count"), cur_init, expected_ty=Type.INT)
+            if "flags" in kw_map:
+                flags = self._const_re_flags(kw_map.pop("flags"))
+            if kw_map or count.ty != Type.INT:
+                raise self._err(node, "Unsupported arguments in re.sub()")
+            try:
+                validate_pattern(pattern, flags)
+            except ValueError as exc:
+                raise self._err(node.args[0], str(exc)) from exc
+            return CallExpr(
+                "re:sub",
+                (ConstExpr(pattern, Type.STR), ConstExpr(flags, Type.INT), repl, text, count),
+                Type.STR,
+                is_builtin=True,
+            )
+
+        if name == "split":
+            if len(node.args) < 2 or len(node.args) > 4:
+                raise self._err(node, "re.split() expects 2 to 4 positional arguments")
+            text = self._lower_expr(node.args[1], cur_init, expected_ty=Type.STR)
+            if text.ty != Type.STR:
+                raise self._err(node.args[1], f"re.split() text must be str, got '{text.ty}'")
+            maxsplit: Expr = ConstExpr(0, Type.INT)
+            if len(node.args) >= 3:
+                maxsplit = self._lower_expr(node.args[2], cur_init, expected_ty=Type.INT)
+            if len(node.args) == 4:
+                flags = self._const_re_flags(node.args[3])
+            if "maxsplit" in kw_map:
+                maxsplit = self._lower_expr(kw_map.pop("maxsplit"), cur_init, expected_ty=Type.INT)
+            if "flags" in kw_map:
+                flags = self._const_re_flags(kw_map.pop("flags"))
+            if kw_map or maxsplit.ty != Type.INT:
+                raise self._err(node, "Unsupported arguments in re.split()")
+            try:
+                groups = validate_pattern(pattern, flags)
+            except ValueError as exc:
+                raise self._err(node.args[0], str(exc)) from exc
+            if groups > 0:
+                raise self._err(
+                    node.args[0], "re.split() with capturing groups is not supported in py-rs"
+                )
+            return CallExpr(
+                "re:split",
+                (ConstExpr(pattern, Type.STR), ConstExpr(flags, Type.INT), text, maxsplit),
+                ListType(Type.STR),
+                is_builtin=True,
+            )
+
+        raise self._err(node, f"Unsupported re.{name}()")
 
     def _lower_as_parts(
         self, name: str, node: ast.Call, cur_init: set[str], expected_ty: PyrsType | None

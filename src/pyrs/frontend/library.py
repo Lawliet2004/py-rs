@@ -76,11 +76,23 @@ LIBRARY_CONSTANTS: dict[str, dict[str, int | float | str]] = {
         "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
     },
     "sys": {"maxsize": 2**63 - 1},
+    "re": {
+        "IGNORECASE": 2,
+        "I": 2,
+        "MULTILINE": 8,
+        "M": 8,
+        "DOTALL": 16,
+        "S": 16,
+        "ASCII": 256,
+        "A": 256,
+    },
 }
 
 # Modules whose supported names come from the compiler itself.
 SPECIAL_NAMES: dict[str, frozenset[str]] = {
     "copy": frozenset({"copy", "deepcopy"}),
+    "json": frozenset({"dumps"}),
+    "re": frozenset({"search", "match", "fullmatch", "findall", "sub", "split"}),
     "random": frozenset({"randrange"}),
     "dataclasses": frozenset({"asdict", "astuple", "replace"}),
     "functools": frozenset({"cache", "lru_cache"}),

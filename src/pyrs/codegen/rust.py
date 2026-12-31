@@ -39,13 +39,30 @@ from pyrs.codegen.helpers import (
     exact_container,
 )
 from pyrs.codegen.methods import _MethodsMixin
+from pyrs.codegen.mirrors import (
+    LIMIT_REACHED,
+    MIRROR_SUPPORT,
+    ORIGIN,
+    PYVAL_CORE,
+    PYVAL_IN_PLACE,
+    PYVAL_PY,
+    READING_SUPPORT,
+    _MirrorsMixin,
+)
 from pyrs.codegen.ranges import ValueRanges
 from pyrs.codegen.row_loops import RowLoop, _RowLoopsMixin
-from pyrs.codegen.runtime_source import array_module, byte_module, inline_runtime
+from pyrs.codegen.runtime_source import (
+    array_module,
+    byte_module,
+    inline_runtime,
+    json_module,
+    regex_module,
+)
 from pyrs.codegen.stmts import _StmtsMixin
 from pyrs.codegen.used_keys import UsedKeys, _UsedKeysMixin
 from pyrs.frontend.effects import field_effects, iteration_changes
 from pyrs.frontend.in_place import is_rows, returned_param
+from pyrs.frontend.mirrors import mirrored
 from pyrs.ir import (
     RUNS_PYTHON,
     ArrayType,
@@ -113,6 +130,7 @@ from pyrs.ir import (
     VarTupleType,
     WhileStmt,
     called_functions,
+    contains_any,
     contains_float,
     element_types,
     find_mutations,
@@ -226,6 +244,12 @@ _PLAIN_CODE = re.compile(r"[&*(]*[\w.]+\)*|\(\)")
 
 def _outside_core(ty: PyrsType) -> str:
     """The Rust type of a parameter as written outside of `core_impl`."""
+    if ty == Type.ANY:
+        return "core_impl::PyVal"
+    if isinstance(ty, ClassType):
+        return f"core_impl::{_rust_ident(ty.name)}"
+    if type(ty) is ListType:
+        return f"Vec<{_outside_core(ty.elem)}>"
     return ty.rust_type().replace("SetTable<", "core_impl::SetTable<")
 
 
@@ -284,6 +308,7 @@ class _RustEmitter(
     _RowLoopsMixin,
     _UsedKeysMixin,
     _MethodsMixin,
+    _MirrorsMixin,
     _BuiltinsMixin,
 ):
     """Emit safe Rust 2024 + PyO3 0.30 code from a ModuleIR."""
@@ -302,6 +327,9 @@ class _RustEmitter(
         self._effects = field_effects(module.functions, self._call_modes)
         self._exc_map = {e.name: e for e in module.exceptions}
         self._class_map: dict[str, ClassIR] = {c.name: c for c in module.classes}
+        self._global_map: dict[str, PyrsType] = {g.name: g.ty for g in module.globals}
+        self._fn_globals: set[str] = set()
+        self._fn_globals_written: set[str] = set()
         self._union_types: dict[str, UnionType] = {}
         self._expr_mutated: set[str] = set()
         # Texts that the current loop does not change, and the `PyText` that indexes each.
@@ -333,6 +361,7 @@ class _RustEmitter(
         self._recursive_fns: set[str] = set()
         self._writes_back = False
         self._reads_exactly = False
+        self._reads_strictly = False  # whether a function changes objects of Python's classes
         self._python_sets = False  # the same for a `set`
         self._python_frozen = False  # whether a `frozenset` goes to or comes from Python
         self._python_bytes = False  # whether `bytes` go to or come from Python
@@ -838,6 +867,8 @@ class _RustEmitter(
 
     def _contains_class(self, ty: PyrsType) -> bool:
         """Whether values look different on the Python side and need converting."""
+        if isinstance(ty, ClassType) and self._class_map[ty.name].home is not None:
+            return False
         if isinstance(ty, (ClassType, UnionType, VarTupleType, ArrayType, SetType)):
             return True
         if isinstance(ty, ListType):
@@ -851,7 +882,11 @@ class _RustEmitter(
         return False
 
     def _py_rust_type(self, ty: PyrsType) -> str:
+        if ty == Type.ANY:
+            return "core_impl::PyVal"
         if isinstance(ty, ClassType):
+            if self._class_map[ty.name].home is not None:
+                return f"core_impl::{_rust_ident(ty.name)}"
             return py_class_ident(ty.name)
         if isinstance(ty, UnionType):
             return f"Py{ty.enum_name}"
@@ -1087,7 +1122,7 @@ class _RustEmitter(
         py_blocks += [self._emit_py_wrapper(f) for f in self.module.functions if not f.is_private]
         # Emitting bodies registers any union types they use.
         core_unions = [self._emit_core_union(u) for u in self._union_types.values()]
-        internal = {cls.name for cls in self.module.classes if not cls.exported}
+        internal = {c.name for c in self.module.classes if not c.exported and c.home is None}
         py_unions = [
             self._emit_py_union(u)
             for u in self._union_types.values()
@@ -1101,8 +1136,24 @@ class _RustEmitter(
         if "bytes" in self._helpers:
             array_helpers.append(byte_module())
             self._use_helper("py_check_memory")
+        if "json_rt" in self._helpers:
+            array_helpers.append(json_module())
+            self._use_helper("PyDictMap")
+            self._use_helper("py_float_str")
+        if "regex_rt" in self._helpers:
+            array_helpers.append(regex_module())
         py_blocks += [read for _, read in rows]
+        mirrors = self._mirrors()
+        tracked = {c.name: self._is_tracked(c, self._reads_strictly) for c in mirrors}
+        py_blocks += [self._emit_mirror(c, tracked=tracked[c.name]) for c in mirrors]
         used_keys = [core for core, _ in rows]
+        uses_any = contains_any(self.module)
+        if uses_any:
+            array_helpers.append(PYVAL_CORE)
+        if any(c.keeps_origin for c in mirrors):
+            array_helpers.append(ORIGIN)
+        if any(tracked.values()) or any(f.is_boxed for c in mirrors for f in c.fields):
+            self._use_helper("PyStack")
         core_blocks = [
             *array_helpers,
             *used_keys,
@@ -1113,6 +1164,8 @@ class _RustEmitter(
         body = "\n".join([*core_blocks, *py_blocks])
         if self._writes_back or self._reads_exactly:
             body += IN_PLACE_SUPPORT
+        if mirrors:
+            body += "CoreError::Limit(CoreError::Recursion("
 
         lines: list[str] = [
             "// Generated by py-rs. Do not edit manually.",
@@ -1150,7 +1203,7 @@ class _RustEmitter(
 
         exc_imports = sorted(
             {_VARIANT_TO_PYEXC[v] for v in variants if v != "Custom"}
-            | ({"PyTypeError"} if self._writes_back or self._reads_exactly else set())
+            | ({"PyTypeError"} if self._writes_back or self._reads_exactly or mirrors else set())
         )
         shared = any(
             _is_borrowed_array(p)
@@ -1203,6 +1256,16 @@ class _RustEmitter(
                 lines += ["", SET_IN_PLACE]
             if self._python_sets or (self._python_frozen and self._reads_exactly):
                 lines += ["", KEPT_ORDER]
+        if uses_any:
+            lines += ["", PYVAL_PY]
+            if self._writes_back or self._reads_exactly:
+                lines += ["", PYVAL_IN_PLACE]
+        if mirrors:
+            lines += ["", MIRROR_SUPPORT, *self._emit_forget()]
+        if any(tracked.values()):
+            lines += ["", READING_SUPPORT]
+        if any(f.is_boxed for c in mirrors for f in c.fields):
+            lines += ["", LIMIT_REACHED]
         if self._reads_exactly:
             lines += ["", EXACT_SUPPORT]
             for used, name in (
@@ -1309,7 +1372,9 @@ class _RustEmitter(
             return all(map(self._has_exact_form, ty.variants))
         if isinstance(ty, TupleType):
             return len(ty.elems) <= 6 and all(map(self._has_exact_form, ty.elems))
-        return ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR)
+        if isinstance(ty, ClassType):
+            return self._class_map[ty.name].home is not None
+        return ty in (Type.INT, Type.FLOAT, Type.BOOL, Type.STR, Type.ANY)
 
     def _emit_py_wrapper(self, fn: FunctionIR) -> str:
         changed = [
@@ -1394,6 +1459,31 @@ class _RustEmitter(
                 else:
                     call_arg_list.append(f"&{ident}" if p.mode == ParamMode.BORROW else ident)
 
+        g_written = list(fn.globals_written)
+        g_read_only = [g for g in fn.globals_read if g not in fn.globals_written]
+        g_all = [*g_written, *g_read_only]
+        if g_all:
+            assert self.module.home_module is not None
+            pre_lines.append(
+                f"        let __pyrs_mod = {py}.import({_rust_str(self.module.home_module)})?;"
+            )
+            for g in g_all:
+                gty = self._global_map[g]
+                g_rust = self._py_rust_type(gty)
+                mut_kw = "mut " if g in fn.globals_written else ""
+                key = f"pyo3::intern!({py}, {_rust_str(g)})"
+                if self.module.exact_arguments and self._has_exact_form(gty):
+                    self._reads_exactly = True
+                    read = f"<{g_rust} as InPlace>::read(&__pyrs_mod.getattr({key})?)?"
+                else:
+                    read = f"__pyrs_mod.getattr({key})?.extract::<{g_rust}>()?"
+                pre_lines.append(f"        let {mut_kw}__g_{_rust_ident(g)}: {g_rust} = {read};")
+                call_arg_list.append(
+                    f"&mut __g_{_rust_ident(g)}"
+                    if g in fn.globals_written
+                    else f"&__g_{_rust_ident(g)}"
+                )
+
         params_sig = ", ".join(py_params)
         call_args = ", ".join(call_arg_list)
         ret_rust = (
@@ -1406,18 +1496,33 @@ class _RustEmitter(
         if self.module.nogil_arrays or not any(map(_is_borrowed_array, fn.params)):
             call = f"{py}.detach(|| {call})"
         call_expr = f"{call}.map_err(map_err)"
-        if changed:
+        if changed or g_written:
             others = [p for p in fn.params if p not in changed and is_mutable(p.ty)]
             places = ", ".join(f"&{_rust_ident(p.name)}" for p in changed)
             rest = ", ".join(f"&{_rust_ident(p.name)}" for p in others)
             write = [
                 f"            write_rows(__c_{p.name}, &{_rust_ident(p.name)})?;"
-                if is_rows(p.ty)
+                if is_rows(p.ty) or (type(p.ty) is ListType and mirrored(p.ty, self.module))
                 else f"            __c_{p.name}.write(&{_rust_ident(p.name)})?;"
                 for p in changed
             ]
+            for g in g_written:
+                key = f"pyo3::intern!({py}, {_rust_str(g)})"
+                write.append(f"            __pyrs_mod.setattr({key}, __g_{_rust_ident(g)})?;")
+            if any(mirrored(p.ty, self.module) for p in changed):
+                self._reads_strictly = True
+                pre_lines = [
+                    "        let __reading = Reading::strictly();",
+                    *pre_lines,
+                    "        drop(__reading);",
+                ]
+            distinct = (
+                [f"        check_distinct(&[{places}], &[{rest}]){self._or_mismatch(py)}?;"]
+                if changed
+                else []
+            )
             pre_lines = [
-                f"        check_distinct(&[{places}], &[{rest}]){self._or_mismatch(py)}?;",
+                *distinct,
                 *pre_lines,
                 f"        let __out = {call_expr.removesuffix('.map_err(map_err)')};",
                 "        // After these errors the call may be repeated in Python, which must find",
@@ -1469,6 +1574,8 @@ class _RustEmitter(
         self._cur_param_modes |= dict.fromkeys(fn.cursors, ParamMode.BORROW)
         self._clones = fn.clones
         self._cursors = fn.cursors
+        self._fn_globals_written = set(fn.globals_written)
+        self._fn_globals = set(fn.globals_read) | self._fn_globals_written
         param_parts: list[str] = []
         for p in fn.params:
             ident = _rust_ident(p.name)
@@ -1490,6 +1597,12 @@ class _RustEmitter(
                 else:
                     mut_kw = "mut " if p.is_mut else ""
                     param_parts.append(f"{mut_kw}{ident}: {rty}")
+        g_written = list(fn.globals_written)
+        g_read_only = [g for g in fn.globals_read if g not in fn.globals_written]
+        for g in g_written:
+            param_parts.append(f"__g_{_rust_ident(g)}: &mut {self._global_map[g].rust_type()}")
+        for g in g_read_only:
+            param_parts.append(f"__g_{_rust_ident(g)}: &{self._global_map[g].rust_type()}")
         params_sig = ", ".join(param_parts)
         ret_rust = fn.return_ty.rust_type()
         fname = _function_ident(fn.name)
@@ -1544,6 +1657,7 @@ class _RustEmitter(
         if fn.name in self._recursive_fns and not fn.cached:
             stack = self._use_helper("PyStack")
             args = "".join(f"{_rust_ident(p.name)}, " for p in fn.params)
+            args += "".join(f"__g_{_rust_ident(g)}, " for g in (*g_written, *g_read_only))
             plain = ", ".join(part.removeprefix("mut ") for part in param_parts)
             result = f"Result<{ret_rust}, Box<CoreError>>"
             deep, deep_sig = _deep_ident(fn.name), ", ".join([*param_parts, f"{_STACK}: &{stack}"])
@@ -1622,6 +1736,8 @@ class _RustEmitter(
     def _emit_ref_expr(self, expr: Expr, *, checked: bool) -> str:
         """Emit a borrowed reference (`&expr`) without unnecessary cloning for VarExpr."""
         if isinstance(expr, VarExpr):
+            if expr.name in self._fn_globals:
+                return f"(&*__g_{_rust_ident(expr.name)})"
             mode = self._cur_param_modes.get(expr.name)
             ident = _rust_ident(expr.name)
             if expr.name in self._chars:

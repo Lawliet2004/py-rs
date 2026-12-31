@@ -575,7 +575,8 @@ pub fn py_pow_mod_i64(base: i64, exp: i64, modulus: i64) -> Result<i64, CoreErro
 }
 
 #[inline]
-pub fn py_str_get(s: &str, idx: i64) -> Result<String, CoreError> {
+#[inline]
+pub fn py_str_char(s: &str, idx: i64) -> Result<char, CoreError> {
     if s.is_ascii() {
         let b = s.as_bytes();
         let len = b.len() as i64;
@@ -583,14 +584,32 @@ pub fn py_str_get(s: &str, idx: i64) -> Result<String, CoreError> {
         if norm < 0 || norm >= len {
             return Err(CoreError::Index("string index out of range".to_string()));
         }
-        return Ok((b[norm as usize] as char).to_string());
+        return Ok(b[norm as usize] as char);
     }
     let len = s.chars().count() as i64;
     let norm = if idx < 0 { idx + len } else { idx };
     if norm < 0 || norm >= len {
         return Err(CoreError::Index("string index out of range".to_string()));
     }
-    Ok(s.chars().nth(norm as usize).unwrap().to_string())
+    Ok(s.chars().nth(norm as usize).unwrap())
+}
+
+#[inline]
+pub fn py_str_row(s: &str, stop: i64, high: i64) -> Option<&[u8]> {
+    if !s.is_ascii() {
+        return None;
+    }
+    let end = stop.checked_add(high)?;
+    if end >= 0 && (end as usize) <= s.len() {
+        Some(s.as_bytes())
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn py_str_get(s: &str, idx: i64) -> Result<String, CoreError> {
+    Ok(py_str_char(s, idx)?.to_string())
 }
 
 #[inline]
@@ -5564,7 +5583,11 @@ fn on_deep_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let here = std::ptr::from_ref(&marker) as usize;
     let (start, room) = PYRS_NESTING.get();
     if start == 0 || here > start {
-        PYRS_NESTING.set((here, FIRST));
+        let left = stacker::remaining_stack().unwrap_or(FIRST * 2);
+        if left < 96 * 1024 {
+            return on_new_stack(f);
+        }
+        PYRS_NESTING.set((here, FIRST.min(left / 2)));
         let result = f();
         PYRS_NESTING.set((0, 0));
         return result;
@@ -5607,6 +5630,12 @@ impl<T: Send + Sync + 'static> Link<T> {
     #[inline]
     pub fn take(&mut self) -> Option<T> {
         self.0.take().and_then(|b| *b)
+    }
+
+    /// Consume the link and move the value out without cloning.
+    #[inline]
+    pub fn into_inner(mut self) -> Option<T> {
+        self.take()
     }
 }
 
@@ -5687,6 +5716,12 @@ impl<T: Send + Sync + 'static> Boxed<T> {
     #[inline]
     pub fn new(value: T) -> Self {
         Boxed(Some(Box::new(value)))
+    }
+
+    /// Consume the box and move the value out without cloning.
+    #[inline]
+    pub fn into_inner(mut self) -> T {
+        *self.0.take().expect("a boxed field is never empty")
     }
 }
 

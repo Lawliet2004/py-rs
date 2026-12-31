@@ -84,6 +84,20 @@ def byte_module() -> str:
     return f"    #[allow(dead_code)]\n    pub mod bytes {{\n{_indent(_indent(source))}\n    }}"
 
 
+@lru_cache(maxsize=1)
+def json_module() -> str:
+    """`json.dumps`, as a module inside `core_impl`."""
+    source = (RUNTIME_DIR / "json_rt.rs").read_text(encoding="utf-8")
+    return f"    #[allow(dead_code)]\n    pub mod json_rt {{\n{_indent(_indent(source))}\n    }}"
+
+
+@lru_cache(maxsize=1)
+def regex_module() -> str:
+    """Literal-pattern `re` operations, as a module inside `core_impl`."""
+    source = (RUNTIME_DIR / "regex_rt.rs").read_text(encoding="utf-8")
+    return f"    #[allow(dead_code)]\n    pub mod regex_rt {{\n{_indent(_indent(source))}\n    }}"
+
+
 def used_variants(code: str) -> tuple[str, ...]:
     """CoreError variants mentioned in `code`, in declaration order."""
     found = set(_VARIANT_RE.findall(code)) | set(BASE_VARIANTS)

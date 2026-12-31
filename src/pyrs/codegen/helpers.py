@@ -508,11 +508,8 @@ IN_PLACE_SUPPORT = """\
         }
     }
 
-    /// Write back a list of lists whose rows are the same objects as before.
-    fn write_rows<T: InPlace + for<'py> IntoPyObject<'py>>(
-        rows: Vec<Vec<T>>,
-        ob: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    /// Write back a list whose rows or other elements are the same objects as before.
+    fn write_rows<T: InPlace>(rows: Vec<T>, ob: &Bound<'_, PyAny>) -> PyResult<()> {
         let list = ob.cast::<pyo3::types::PyList>()?;
         list.iter().zip(rows).try_for_each(|(old, row)| row.write(&old))
     }

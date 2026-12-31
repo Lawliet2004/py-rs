@@ -26,7 +26,13 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None  # type: ignore[assignment]
 
-from pyrs.builder.cache import RUNTIME_DIR, CachePaths, get_cache_paths
+from pyrs.builder.cache import (
+    RUNTIME_DIR,
+    CachePaths,
+    get_cache_paths,
+    verify_cache_safety,
+    write_sha256_manifest,
+)
 from pyrs.codegen.rust import emit_module
 from pyrs.errors import PyrsBuildError
 from pyrs.ir import ModuleIR
@@ -239,6 +245,7 @@ def compile_module_ir(
     module_ir: ModuleIR,
     *,
     cache_key: str,
+    prebuilt_key: str | None = None,
     cache_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
     release: bool = True,
@@ -259,7 +266,10 @@ def compile_module_ir(
     crate_dir = paths.module_dir(cache_key)
     cached_so = crate_dir / f"{module_ir.name}{extension_suffix()}"
 
-    if cached_so.is_file():
+    if cached_so.is_file() or cached_so.is_symlink():
+        verify_cache_safety(cached_so)
+        if prebuilt_key is not None:
+            _publish_prebuilt(cached_so, paths, prebuilt_key)
         final_so = _maybe_copy_output(cached_so, output_dir)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return CompiledArtifact(
@@ -280,7 +290,10 @@ def compile_module_ir(
 
     lock_path = paths.modules_dir / f".{cache_key}.lock"
     with _file_lock(lock_path):
-        if cached_so.is_file():
+        if cached_so.is_file() or cached_so.is_symlink():
+            verify_cache_safety(cached_so)
+            if prebuilt_key is not None:
+                _publish_prebuilt(cached_so, paths, prebuilt_key)
             final_so = _maybe_copy_output(cached_so, output_dir)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return CompiledArtifact(
@@ -296,6 +309,11 @@ def compile_module_ir(
         crate_name = _unique_crate_name(cache_key)
         src_dir = crate_dir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(crate_dir, 0o700)
+            except OSError:
+                pass
         (crate_dir / "Cargo.toml").write_text(
             _render_cargo_toml(
                 crate_name,
@@ -337,7 +355,15 @@ def compile_module_ir(
 
         tmp_so = crate_dir / f".{module_ir.name}.{os.getpid()}.tmp{extension_suffix()}"
         shutil.copy2(built_cdylib, tmp_so)
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_so, 0o700)
+            except OSError:
+                pass
         os.replace(tmp_so, cached_so)
+        write_sha256_manifest(cached_so)
+        if prebuilt_key is not None:
+            _publish_prebuilt(cached_so, paths, prebuilt_key)
         _prune_target(paths.target_dir, profile_dir, crate_name)
 
     final_so = _maybe_copy_output(cached_so, output_dir)
@@ -351,6 +377,29 @@ def compile_module_ir(
         cache_hit=False,
         build_time_ms=elapsed_ms,
     )
+
+
+def _publish_prebuilt(cached_so: Path, paths: CachePaths, prebuilt_key: str) -> None:
+    """Copy `cached_so` into the toolchain-independent prebuilt directory with a SHA-256 digest."""
+    dest_dir = paths.prebuilt_module_dir(prebuilt_key)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(dest_dir, 0o700)
+        except OSError:
+            pass
+    dest = dest_dir / cached_so.name
+    if dest.is_file():
+        return
+    tmp = dest_dir / f".{cached_so.name}.{os.getpid()}.tmp"
+    shutil.copy2(cached_so, tmp)
+    if os.name == "posix":
+        try:
+            os.chmod(tmp, 0o700)
+        except OSError:
+            pass
+    os.replace(tmp, dest)
+    write_sha256_manifest(dest)
 
 
 def _maybe_copy_output(cached_so: Path, output_dir: str | Path | None) -> Path:
