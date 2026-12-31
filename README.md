@@ -153,3 +153,11 @@ ruff check src tests benchmarks
 pytest
 python benchmarks/suite/run.py
 ```
+
+---
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists code that comes from CPython.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in py-rs, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
