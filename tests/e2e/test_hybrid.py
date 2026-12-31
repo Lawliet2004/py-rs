@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import subprocess
 import sys
 import textwrap
 import threading
@@ -224,3 +225,39 @@ def test_unknown_keyword_is_a_compile_error() -> None:
     src = "def g(a: int) -> int:\n    return a\ndef f() -> int:\n    return g(b=1)\n"
     with pytest.raises(PyrsCompileError, match="unexpected keyword argument 'b'"):
         pyrs.transpile_source(src)
+
+
+def test_used_keys_go_back_to_python_if_they_do_not_fit(tmp_path: Path) -> None:
+    script = tmp_path / "rows.py"
+    script.write_text(
+        """
+from collections import defaultdict
+import pyrs
+
+
+def add(rows: list[dict[str, float]]) -> float:
+    total = 0.0
+    for row in rows:
+        total = row["a"]
+    return total
+
+
+report = pyrs.accelerate()
+assert report.compiled == ("add",), report
+print(add([{"a": 1.5, "b": "text"}]), add([{"a": 2}]), add([{"a": 2**70}]))
+print(add([defaultdict(lambda: 7.5)]))
+for bad in ([{"b": 1.0}], [3]):
+    try:
+        add(bad)
+    except (KeyError, TypeError) as e:
+        print(type(e).__name__, e)
+""",
+        encoding="utf-8",
+    )
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+    assert done.stdout.splitlines() == [
+        "1.5 2 1180591620717411303424",
+        "7.5",
+        "KeyError 'a'",
+        "TypeError 'int' object is not subscriptable",
+    ], done.stderr

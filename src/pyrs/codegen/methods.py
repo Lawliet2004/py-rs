@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from pyrs.codegen.helpers import (
     _rust_ident,
+    _rust_str,
 )
 from pyrs.ir import (
     ClassType,
@@ -448,7 +449,9 @@ class _MethodsMixin:
             if method == "get":
                 ref_d = self._emit_ref_expr(expr.receiver, checked=checked)
                 pre, k_ref = "", self._emit_ref_expr(expr.args[0], checked=checked)
-                if not isinstance(expr.args[1], (ConstExpr, VarExpr)):  # the key runs first
+                if isinstance(expr.args[0], ConstExpr) and isinstance(expr.args[0].value, str):
+                    k_ref = _rust_str(expr.args[0].value)
+                elif not isinstance(expr.args[1], (ConstExpr, VarExpr)):  # the key runs first
                     key = self._next_tmp("key")
                     pre, k_ref = f"let {key} = {k_ref}; ", key
                 tmp = self._next_tmp("default")

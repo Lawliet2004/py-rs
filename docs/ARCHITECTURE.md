@@ -67,6 +67,7 @@ Lowers `ModuleIR` into self-contained, idiomatic Rust 2024 + PyO3 0.30 code:
   - `ranges.py` works out which values integers can have; `i + 1` of a loop counter needs no check for overflow.
   - `row_loops.py` checks the positions of `xs[i]`, `rows[k][i + 1]` or `text[i]` once before an inner loop. If all exist, a loop without checks runs, which the CPU can often do several steps at a time; otherwise the ordinary loop runs and raises where Python does.
   - Recursive functions look at the stack only in calls that go on to call something.
+- Reads only the keys that a function names, if that is all it does with a `dict[str, ...]` or `list[dict[str, ...]]` argument (`used_keys.py`). As in CPython, what the other keys hold does not matter.
 - Hashes keys of dicts with `foldhash`, which has a new random seed in each process. Unlike SipHash it does not promise to withstand somebody who picks keys to collide, as in a public web service.
 - Wraps exported functions with `#[pyfunction]` and registers them in a `#[pymodule]` entry point.
 

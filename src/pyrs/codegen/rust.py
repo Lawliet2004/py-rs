@@ -43,6 +43,7 @@ from pyrs.codegen.ranges import ValueRanges
 from pyrs.codegen.row_loops import RowLoop, _RowLoopsMixin
 from pyrs.codegen.runtime_source import array_module, byte_module, inline_runtime
 from pyrs.codegen.stmts import _StmtsMixin
+from pyrs.codegen.used_keys import UsedKeys, _UsedKeysMixin
 from pyrs.frontend.effects import field_effects, iteration_changes
 from pyrs.frontend.in_place import is_rows, returned_param
 from pyrs.ir import (
@@ -56,6 +57,7 @@ from pyrs.ir import (
     CallExpr,
     ClassIR,
     ClassType,
+    CmpOpKind,
     CompareExpr,
     ConstDeclIR,
     ConstExpr,
@@ -280,6 +282,7 @@ class _RustEmitter(
     _StmtsMixin,
     _ExprsMixin,
     _RowLoopsMixin,
+    _UsedKeysMixin,
     _MethodsMixin,
     _BuiltinsMixin,
 ):
@@ -303,6 +306,7 @@ class _RustEmitter(
         self._expr_mutated: set[str] = set()
         # Texts that the current loop does not change, and the `PyText` that indexes each.
         self._texts: dict[str, str] = {}
+        self._used_keys: dict[tuple[str, str], UsedKeys] = {}
         self._row_loop: RowLoop | None = None
         self._slow_loops: set[int] = set()  # loops that already have the other form
         # Variables that hold one character and are a `char` in Rust.
@@ -514,7 +518,16 @@ class _RustEmitter(
                 reads += isinstance(node.value, VarExpr) and node.value.name == name
             elif isinstance(node, CallExpr) and node.is_builtin and node.func_name == "len":
                 reads += isinstance(node.args[0], VarExpr) and node.args[0].name == name
+            elif isinstance(node, MethodCallExpr) and node.method == "get":
+                reads += node.receiver == VarExpr(name, ty)
+            elif isinstance(node, CompareExpr) and len(node.ops) == 1:
+                is_in = node.ops[0] in (CmpOpKind.IN, CmpOpKind.NOT_IN)
+                reads += is_in and node.comparators[0] == VarExpr(name, ty)
         return uses == reads
+
+    @staticmethod
+    def _sets_name(body: object, name: str) -> bool:
+        return name in _names_besides_uses(body)
 
     @staticmethod
     def _count_bindings(fn: FunctionIR, changed: set[str]) -> dict[str, int]:
@@ -1055,6 +1068,8 @@ class _RustEmitter(
         self._collect_all_unions()
         self._recursive_fns = self._find_recursive_functions()
         class_blocks = [self._emit_core_class(cls) for cls in self.module.classes]
+        self._used_keys = self._find_used_keys()
+        rows = [self._emit_used_keys(used) for used in self._used_keys.values()]
         func_blocks = [self._emit_core_function(fn) for fn in self.module.functions]
         const_lines = [self._emit_constant(c) for c in self.module.constants]
         exported_constants: list[str] = []
@@ -1086,7 +1101,15 @@ class _RustEmitter(
         if "bytes" in self._helpers:
             array_helpers.append(byte_module())
             self._use_helper("py_check_memory")
-        core_blocks = [*array_helpers, *core_unions, *class_blocks, *func_blocks]
+        py_blocks += [read for _, read in rows]
+        used_keys = [core for core, _ in rows]
+        core_blocks = [
+            *array_helpers,
+            *used_keys,
+            *core_unions,
+            *class_blocks,
+            *func_blocks,
+        ]
         body = "\n".join([*core_blocks, *py_blocks])
         if self._writes_back or self._reads_exactly:
             body += IN_PLACE_SUPPORT
@@ -1348,15 +1371,21 @@ class _RustEmitter(
                 )
                 call_arg_list.append(f"&mut __c_{p.name}")
             else:
+                used = self._used_keys.get((fn.name, p.name))
+                rust_ty = (
+                    used.rust_type("core_impl::") if used is not None else self._py_rust_type(p.ty)
+                )
                 if changed and is_mutable(p.ty):
                     # Look at the object itself first: it must not be one that changes.
                     py_params.append(f"{ident}: Bound<{py_lt}, PyAny>")
-                    rust_ty = self._py_rust_type(p.ty)
                     pre_lines.append(f"        let {ident}: {rust_ty} = {ident}.extract()?;")
                 elif wrapper is not None:
-                    py_params.append(f"{ident}: {wrapper}<{self._py_rust_type(p.ty)}>")
+                    if used is not None and used.in_list:
+                        rust_ty = f"{used.struct}List"
+                        pre_lines.append(f"        let {ident} = {ident}.0;")
+                    py_params.append(f"{ident}: {wrapper}<{rust_ty}>")
                 else:
-                    py_params.append(f"{ident}: {self._py_rust_type(p.ty)}")
+                    py_params.append(f"{ident}: {rust_ty}")
                 if self._contains_class(p.ty):
                     conv = self._py_to_core(p.ty, ident)
                     c_var = f"__c_{p.name}"
@@ -1452,7 +1481,8 @@ class _RustEmitter(
                     mut_kw = "mut " if p.is_mut else ""
                     param_parts.append(f"{mut_kw}{ident}: {p.ty.rust_type()}")
             else:
-                rty = p.ty.rust_type()
+                used = self._used_keys.get((fn.name, p.name))
+                rty = used.rust_type() if used is not None else p.ty.rust_type()
                 if p.mode == ParamMode.BORROW:
                     param_parts.append(f"{ident}: &{rty}")
                 elif p.mode == ParamMode.BORROW_MUT:

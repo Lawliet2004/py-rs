@@ -23,8 +23,9 @@ Updated 2026-12-31, version 1.2.2. "Done" means compiled, tested against CPython
    `accelerate()`, also from other files. Today such functions stay on CPython.
 2. `re` with literal patterns and `json.dumps`.
 3. Module variables that change (`global`).
-4. Cheaper passing of large lists and dicts. A function that only reads a few values of a
-   `list[dict[...]]` is slower than CPython today, because every row is copied on the way in. `s[i]` in
-   a loop is fast for variables, but not yet for fields (`self.text[i]`) or outside of a loop.
+4. Cheaper passing of large lists and dicts, which are copied on the way in. Dicts of which a function
+   only asks for keys written in its source (`row["a"]`) are read just for these keys; others, such as
+   `row[key]`, completely. `s[i]` in a loop is fast for variables, but not yet for fields
+   (`self.text[i]`) or outside of a loop.
 5. Loading prebuilt modules on machines without `rustc`.
 6. An external security review of the build cache, which loads native code.

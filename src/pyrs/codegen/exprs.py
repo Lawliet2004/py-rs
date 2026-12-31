@@ -841,6 +841,9 @@ class _ExprsMixin:
                     l_code = self._emit_expr(expr.left, checked=checked)
                 else:
                     l_code = self._emit_ref_expr(expr.left, checked=checked)
+                if isinstance(comp.ty, DictType) and isinstance(expr.left, ConstExpr):
+                    if isinstance(expr.left.value, str):
+                        l_code = _rust_str(expr.left.value)
                 r_code = self._emit_ref_expr(comp, checked=checked)
                 return self._emit_compare_pair(op, l_code, expr.left.ty, r_code, comp.ty)
             if op in (CmpOpKind.IS, CmpOpKind.IS_NOT):
